@@ -14,7 +14,7 @@ use openduct_expr::{Env, Record, Value};
 use serde_json::{Value as Json, json};
 
 use super::{Done, Effects, Run};
-use crate::model::tables::TableStep;
+use crate::model::tables::{TableAction, TableStep};
 use crate::model::{Defined, Http};
 use crate::tables::{Access, Plan, StatePlan, TableData, Tables};
 
@@ -60,7 +60,13 @@ pub(super) async fn app(
     env: &Env<'_>,
     key: Option<String>,
 ) -> Result<Done, String> {
-    let answer = super::defined::run_keyed(run.effects, &run.files, d, env, key.as_deref()).await?;
+    let sending = super::defined::run_keyed(run.effects, &run.files, d, env, key.as_deref());
+    let (answer, said) = crate::send_guard::noting(sending).await;
+    let answer = answer?;
+    // The send guard: a send held, or one that reached a test customer or had attendees taken off, said beside it.
+    if let Some(note) = crate::send_guard::held_note(&answer).or(said) {
+        return Ok(Done::Noted(answer, note));
+    }
     if run.effects.samples()
         && let Some(request) = not_sent(&answer)
     {
@@ -99,6 +105,9 @@ pub(super) async fn app(
 /// An HTTP step's answer: in a test run, the sample answer the person gave it (`{status: 200, headers, body}`), when
 /// it has one.
 pub(super) fn http(effects: &dyn Effects, http: &Http, answer: Value) -> Done {
+    if let Some(note) = crate::send_guard::held_note(&answer) {
+        return Done::Noted(answer, note); // the send guard: a messaging service reached by its address
+    }
     match (&http.sample, effects.samples(), not_sent(&answer)) {
         (Some(body), true, Some(request)) => noted(
             Value::from_json(&json!({ "status": 200, "headers": {}, "body": body })),
@@ -108,10 +117,34 @@ pub(super) fn http(effects: &dyn Effects, http: &Http, answer: Value) -> Done {
     }
 }
 
+/// An `email` step's message, sent through `effects`: its result, with what the send guard said beside it (held,
+/// or sent to a test customer).
+pub(super) async fn email(effects: &dyn Effects, request: crate::run::EmailRequest) -> Result<Done, String> {
+    let (answer, said) = crate::send_guard::noting(effects.email(request)).await;
+    let answer = answer?;
+    Ok(match crate::send_guard::held_note(&answer).or(said) {
+        Some(note) => Done::Noted(answer, note),
+        None => Done::Value(answer),
+    })
+}
+
 /// A `table` step. In a test run, a table not made yet is an empty one with the step's columns: reads find nothing,
-/// a write is worked out and shown, and the record says the table does not exist yet.
+/// a write is worked out and shown, and the record says the table does not exist yet. A `get` of the rows nearest a
+/// vector a test run did not make (an embedding asks no model there) finds none, and says why.
 pub(super) async fn table(run: &Run<'_>, step: &TableStep, env: &Env<'_>) -> Result<Done, String> {
     let access = run.effects.tables();
+    if run.effects.samples()
+        && let TableAction::Get { nearest: Some(n), .. } = &step.action
+        && super::tree(&n.to, env).is_ok_and(|to| to.is_null())
+    {
+        // A test run asks no model for the vector a step compares with: there is none to rank the rows by.
+        let mut note = Record::new();
+        note.insert(
+            "note".to_owned(),
+            Value::text("a test run makes no vector to compare with, so nearest found no rows"),
+        );
+        return Ok(Done::Noted(Value::list(Vec::new()), Value::record(note)));
+    }
     let failed = match super::tables::table_in(access, step, env).await {
         Ok(result) => return Ok(Done::Value(result)),
         Err(e) => e,

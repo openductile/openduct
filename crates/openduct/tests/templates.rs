@@ -4,7 +4,8 @@
 //! Every template the studio offers works as it comes: it carries a sample event for its trigger, every field it names
 //! of that event is in it, and a test run on it - `openduct workflow test`, with lookup files at hand - goes through
 //! without a step failing. Credentials the workspace does not have yet stand in, as they do in the studio; a template
-//! that runs another finds it in its own folder (`--workflows-dir`).
+//! that runs another finds it in its own folder (`--workflows-dir`). A template with several triggers may carry a
+//! sample for each: a field it names is in one of them, and each trigger's run goes through.
 //!
 //! There are hundreds of templates, and each test run is a program started: they run as many at once as the machine
 //! has processors, and CI splits them between jobs (`OPENDUCT_TEMPLATE_SHARD=i/N`, see [`share`]).
@@ -157,14 +158,19 @@ fn share(total: usize, (i, n): (usize, usize)) -> Range<usize> {
 fn problems_of(template: &Path, files: &Path) -> Vec<String> {
     let text = std::fs::read_to_string(template).unwrap();
     let json = openduct_flow::yaml_to_json(&text).unwrap();
-    let Some(sample) = json.get("sample") else {
+    // Its sample, and each of its several triggers' own.
+    let mut samples: Vec<&Value> = json.get("sample").into_iter().collect();
+    if let Some(triggers) = json.get("triggers").and_then(Value::as_array) {
+        samples.extend(triggers.iter().filter_map(|t| t.get("sample")));
+    }
+    if samples.is_empty() {
         return vec!["no sample: a test of it would run on an event it does not expect".to_owned()];
-    };
+    }
     let mut problems = Vec::new();
     let mut said = Vec::new();
     texts(json.get("steps").unwrap_or(&Value::Null), &mut said);
     for path in said.iter().flat_map(|t| named(t)) {
-        if !found(sample, &path) {
+        if !samples.iter().any(|sample| found(sample, &path)) {
             problems.push(format!(
                 "names value.{} - not in its sample",
                 path.join(".").replace(".[", "[")
@@ -182,19 +188,22 @@ fn problems_of(template: &Path, files: &Path) -> Vec<String> {
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
-    match stdout
+    // Each run it made: one for each of several triggers with a sample of its own.
+    let runs: Vec<Value> = stdout
         .lines()
-        .next()
-        .and_then(|l| serde_json::from_str::<Value>(l).ok())
-    {
-        None => problems.push(format!(
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .collect();
+    if runs.is_empty() {
+        problems.push(format!(
             "did not run: {}",
             String::from_utf8_lossy(&out.stderr).trim()
-        )),
-        Some(run) if run["status"] == "failed" => {
-            problems.push(format!("failed at {}: {}", run["at"], run["error"]));
-        }
-        Some(_) => {}
+        ));
+    }
+    for run in runs.iter().filter(|run| run["status"] == "failed") {
+        let by = run["trigger"]
+            .as_str()
+            .map_or_else(String::new, |t| format!(" (trigger {t})"));
+        problems.push(format!("failed at {}{by}: {}", run["at"], run["error"]));
     }
     problems
 }
@@ -417,5 +426,40 @@ fn each_template_filters_refuses_and_routes_as_its_events_say() {
         }
     }
     std::fs::remove_dir_all(&scratch).ok();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The templates that read e-invoices, each tried on its kept cases (`tests/template_cases/<template>/`): real
+/// e-invoices given as the mail's attachments, the sheet's rows, the order's lines - so each main path runs, through
+/// the e-invoice step, on the apps' recorded answers.
+#[test]
+fn the_e_invoice_templates_run_their_main_paths_on_kept_cases() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let cases = dir.join("tests/template_cases");
+    let mut tried = 0;
+    let mut wrong = Vec::new();
+    for entry in std::fs::read_dir(&cases).unwrap().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let out = Command::new(OPENDUCT)
+            .args(["workflow", "test"])
+            .arg(dir.join(format!("../../templates/{name}.yaml")))
+            .arg("--cases")
+            .arg(entry.path())
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        // "3 of 3 cases passed." - or "1 of 1 case passed.": every case, and the command ended well.
+        let all_passed = said.lines().any(|line| {
+            line.ends_with(" passed.")
+                && line
+                    .split_once(" of ")
+                    .is_some_and(|(passed, rest)| rest.starts_with(&format!("{passed} case")))
+        });
+        if !out.status.success() || !all_passed {
+            wrong.push(format!("{name}:\n{said}{}", String::from_utf8_lossy(&out.stderr)));
+        }
+        tried += 1;
+    }
+    assert!(tried >= 4, "only {tried} templates with cases");
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

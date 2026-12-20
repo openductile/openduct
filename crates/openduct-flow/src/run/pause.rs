@@ -41,6 +41,8 @@ pub(crate) struct Answer {
     pub(crate) failed: Option<String>,
     /// An agent that waited for a person's approval: where its turns stood ([`crate::agent::park`]).
     pub(crate) agent: Option<Json>,
+    /// A step that waited between its checks of a service's job: what it goes on from ([`Waiting::held`]).
+    pub(crate) held: Option<Json>,
 }
 
 /// What a part of a run starts with.
@@ -61,6 +63,9 @@ pub(crate) struct Segment {
     pub(super) key_base: Option<String>,
     /// Where in the run it is: empty for a run's own steps, the step's place for a workflow another one ran.
     pub(super) place: String,
+    /// Whether its steps go inside one a stop waits for (an agent's tools, an AI step's routes): they neither stop
+    /// the run nor are waited for themselves (run/handover.rs).
+    pub(super) within: bool,
 }
 
 impl Segment {
@@ -99,6 +104,7 @@ impl Segment {
             progress: None,
             key_base: None,
             place: String::new(),
+            within: false,
         }
     }
 
@@ -122,6 +128,7 @@ impl Segment {
             progress: None,
             key_base: None,
             place: String::new(),
+            within: false,
         }
     }
 
@@ -140,6 +147,7 @@ impl Segment {
             progress: self.progress.clone(),
             key_base: self.key_base.clone(),
             place,
+            within: self.within,
         }
     }
 
@@ -169,6 +177,7 @@ impl Segment {
                     progress: None,
                     key_base: None,
                     place: String::new(),
+                    within: false,
                 }
             }
             _ => Self::plain(inner, effects),
@@ -176,6 +185,7 @@ impl Segment {
         segment.journal = journal;
         segment.progress.clone_from(&self.progress);
         segment.key_base.clone_from(&self.key_base);
+        segment.within = self.within;
         segment
     }
 
@@ -280,7 +290,7 @@ impl Run<'_> {
             message: &self.event.details,
             names: &names,
         };
-        let form = match &pause.on {
+        let mut form = match &pause.on {
             PauseOn::Form(spec) => Some(spec.render(&env).map_err(fail)?),
             _ => None,
         };
@@ -290,10 +300,19 @@ impl Run<'_> {
             _ => None,
         };
         let now = crate::runner::now_ms();
+        // Working hours: counted when the step says `hours: business`; their zone shows its times.
+        let workspace_hours = crate::working_hours::Hours::of(&self.vars);
+        let hours = match pause.remind.as_ref().filter(|r| r.business) {
+            Some(_) => Some(workspace_hours.clone().map_err(fail)?),
+            None => None,
+        };
+        let zone = workspace_hours.map_or(chrono_tz::Tz::UTC, |h| h.zone());
         let until = match &pause.on {
             PauseOn::Until(at) => time_of(&at.evaluate(&env).map_err(fail)?).map_err(fail)?,
             PauseOn::For(d) => now.saturating_add(ms(*d)),
-            PauseOn::Form(_) | PauseOn::Webhook | PauseOn::Chat(_) => now.saturating_add(ms(pause.timeout)),
+            PauseOn::Form(_) | PauseOn::Webhook | PauseOn::Chat(_) => {
+                crate::working_hours::Hours::after(hours.as_ref(), now, pause.timeout).map_err(fail)?
+            }
         };
         if until > now.saturating_add(ms(MAX_TIMEOUT)) {
             return Err(fail("a run waits at most 90 days".to_owned()));
@@ -319,19 +338,57 @@ impl Run<'_> {
                     .to_owned(),
             ));
         }
+        // Reminders before it expires: their times and words worked out now, sent while it waits.
+        let reminders = match (&pause.remind, &form) {
+            (Some(r), Some(shown)) => {
+                let plan = crate::messenger_wait::remind::Plan {
+                    since: now,
+                    until,
+                    hours: hours.as_ref(),
+                    zone,
+                    title: &shown.title,
+                };
+                r.plan(&plan, &env).map_err(fail)?
+            }
+            _ => Vec::new(),
+        };
         // send and wait in a messenger: the question sent, with its page's address, before the run waits.
-        let sent = match (&pause.via, &form) {
+        let link = self
+            .segment
+            .links
+            .get(&step.name)
+            .map(crate::template::as_text)
+            .unwrap_or_default();
+        let (sent, m, requester) = match (&pause.via, form.as_mut()) {
             (Some(via), Some(shown)) => {
-                let link = self
-                    .segment
-                    .links
-                    .get(&step.name)
-                    .map(crate::template::as_text)
-                    .unwrap_or_default();
-                let answer = crate::messenger_wait::send(self.effects, &self.files, via, shown, &link, &env)
-                    .await
-                    .map_err(fail)?;
-                Some(serde_json::from_str::<Json>(&answer.to_json()).unwrap_or(Json::Null))
+                let asking = crate::messenger_wait::Asking {
+                    link: &link,
+                    workflow: self.workflow,
+                    step: &step.name,
+                    until_ms: until,
+                };
+                let (m, answer) =
+                    crate::messenger_wait::ask(self.effects, &self.files, via, shown, &asking, &env)
+                        .await
+                        .map_err(fail)?;
+                // Answered in the chat the run came from: whose message started it.
+                let run = (
+                    &serde_json::from_str::<Json>(&self.event.value.to_json()).unwrap_or(Json::Null),
+                    &serde_json::from_str::<Json>(&self.event.details.to_json()).unwrap_or(Json::Null),
+                );
+                let requester =
+                    crate::messenger_wait::in_chat::requester(via, &m.to, run, shown.approval.as_mut());
+                let sent = serde_json::from_str::<Json>(&answer.to_json()).unwrap_or(Json::Null);
+                (Some(sent), Some(m), requester)
+            }
+            _ => (None, None, None),
+        };
+        let asked = match (&form, pause.via.as_deref()) {
+            (Some(_), via) if via.is_some() || !reminders.is_empty() => {
+                let mut asked =
+                    crate::messenger_wait::remind::asked(via, m.as_ref(), pause.waits_for(), zone, reminders);
+                asked.requester = requester;
+                Some(Box::new(asked))
             }
             _ => None,
         };
@@ -382,7 +439,9 @@ impl Run<'_> {
                     on_timeout: pause.on_timeout,
                     since: now,
                     sent,
+                    asked,
                     agent: None,
+                    held: None,
                     within: Vec::new(),
                 })))
             }
@@ -423,6 +482,7 @@ mod tests {
             waited_ms: 9,
             failed: None,
             agent: None,
+            held: None,
         })
     }
 

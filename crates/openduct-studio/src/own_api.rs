@@ -89,6 +89,7 @@ fn call_of(request: HttpRequest, workspace: &str) -> Result<Call, String> {
         content_type,
         headers,
         host: String::new(),
+        proxy: None,
     })
 }
 

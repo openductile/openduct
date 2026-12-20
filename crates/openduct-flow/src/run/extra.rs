@@ -11,7 +11,13 @@ use crate::extra_steps::ExtraStep;
 impl Run<'_> {
     /// Runs one of those steps: its result.
     pub(super) async fn extra(&self, step: &ExtraStep, env: &Env<'_>) -> Result<Value, String> {
-        step.run(self.effects, &self.files, &self.event.details, env)
-            .await
+        step.run(
+            self.effects,
+            &self.files,
+            &self.event.details,
+            (self.workflow, &self.at),
+            env,
+        )
+        .await
     }
 }

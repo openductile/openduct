@@ -35,8 +35,10 @@ pub struct ApproveWait {
     /// Whether `approve` gave the page's title: otherwise it names the tool.
     pub titled: bool,
     /// Where each call is also asked: a messenger or e-mail (`approve.via`), with Approve and Reject buttons that open
-    /// its page ([`crate::messenger_wait`]).
+    /// its page ([`crate::messenger_wait`]) - or, with `answer: in_chat`, that answer in the chat.
     pub via: Option<Box<crate::messenger_wait::Via>>,
+    /// The call's arguments its message shows, by name (`approve.show`): none unless named.
+    pub show: Vec<crate::messenger_wait::show::Show>,
 }
 
 /// How an agent's calls of the tools its `approve` names are asked.
@@ -61,6 +63,8 @@ pub(crate) struct Decision {
     pub by: Option<String>,
     pub waited_ms: u64,
     pub timed_out: bool,
+    /// The arguments its message showed, by name: the run's history says what the person saw.
+    pub shown: Vec<String>,
 }
 
 impl Resumed {
@@ -73,10 +77,9 @@ impl Resumed {
             serde_json::from_value(held).map_err(|e| format!("where the agent stood: {e}"))?;
         held.restore()?;
         let result: Json = serde_json::from_str(&answer.result.to_json()).unwrap_or(Json::Null);
-        Ok(Self {
-            held,
-            decision: Decision::of(&result, answer.waited_ms),
-        })
+        let mut decision = Decision::of(&result, answer.waited_ms);
+        decision.shown = std::mem::take(&mut held.shown);
+        Ok(Self { held, decision })
     }
 }
 
@@ -90,6 +93,7 @@ impl Decision {
             by: text("answered_by"),
             waited_ms,
             timed_out: result.get("timed_out").and_then(Json::as_bool) == Some(true),
+            shown: Vec::new(),
         }
     }
 
@@ -118,6 +122,9 @@ impl Decision {
         }
         if self.timed_out {
             crate::apps::put(&mut r, "timed_out", Json::Bool(true));
+        }
+        if !self.shown.is_empty() {
+            crate::apps::put(&mut r, "shown", json!(self.shown));
         }
         r
     }
@@ -185,6 +192,9 @@ pub(crate) struct Held {
     /// topic judged by a model is judged once, and the call a person approved is not refused afterwards.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guard: Option<Json>,
+    /// The call's arguments the person was shown in the message, by name (`approve.show`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shown: Vec<String>,
 }
 
 /// The field a waiting agent's masked values are kept in: what the wait's store seals within its record.
@@ -216,6 +226,7 @@ impl Held {
             masked: false,
             masked_values: None,
             guard,
+            shown: Vec::new(),
         };
         if mask {
             let mut masker = crate::masking::Masker::new();
@@ -346,18 +357,30 @@ pub(crate) struct Shown {
 }
 
 /// The call's page - the agent's own title (or one naming the tool), and what would run - and its message: the same
-/// title and the agent's own words, naming the tool and where it acts, but not its arguments. The arguments may hold
-/// what the run read (a customer's details, an address): they are shown on the page, behind its link, and not posted
-/// to a channel.
+/// title and the agent's own words, naming the tool and where it acts, but not its arguments unless `approve.show`
+/// names some. The arguments may hold what the run read (a customer's details, an address): they are shown on the
+/// page, behind its link, and in the message only the fields named - the values the call runs with.
 pub(crate) fn shown(wait: &ApproveWait, env: &Env<'_>, asked: &Asked) -> Result<Shown, String> {
     let form = wait.form.render(env)?;
     let mut notice = form.clone();
     let page = page(wait, form, asked);
     notice.title.clone_from(&page.title);
-    let what = format!(
-        "An AI agent asks to run {} ({}, on {}). What it would run is on the page each button opens.",
-        asked.tool, asked.kind, asked.place
-    );
+    let in_chat = wait.via.as_ref().is_some_and(|v| v.in_chat);
+    let fields = crate::messenger_wait::show::lines(&wait.show, &asked.arguments, env)?;
+    let what = match (fields.is_empty(), in_chat) {
+        (true, false) => format!(
+            "An AI agent asks to run {} ({}, on {}). What it would run is on the page each button opens.",
+            asked.tool, asked.kind, asked.place
+        ),
+        (true, true) => format!(
+            "An AI agent asks to run {} ({}, on {}).",
+            asked.tool, asked.kind, asked.place
+        ),
+        (false, _) => format!(
+            "{fields}\n\n(An AI agent asks to run {} on {}.)",
+            asked.tool, asked.place
+        ),
+    };
     notice.description = if notice.description.trim().is_empty() {
         what
     } else {
@@ -373,7 +396,7 @@ pub(crate) fn waiting(
     token: String,
     wait: &ApproveWait,
     page: &crate::forms::Form,
-    sent: Option<Json>,
+    (sent, asked): (Option<Json>, Option<Box<crate::messenger_wait::Asked>>),
     parked: &Parked,
 ) -> Result<Waiting, String> {
     let now = crate::runner::now_ms();
@@ -386,8 +409,10 @@ pub(crate) fn waiting(
         on_timeout: OnTimeout::Continue,
         since: now,
         sent,
+        asked,
         within: Vec::new(),
         agent: Some(serde_json::to_value(&parked.held).map_err(|e| e.to_string())?),
+        held: None,
     })
 }
 
@@ -535,6 +560,7 @@ mod tests {
             masked: false,
             masked_values: None,
             guard: Some(json!({ "passed": true, "refused": [], "found": [], "masked": 0 })),
+            shown: vec!["title".to_owned()],
         };
         let back: Held = serde_json::from_value(serde_json::to_value(&held).unwrap()).unwrap();
         assert_eq!(

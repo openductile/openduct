@@ -545,7 +545,14 @@ fn a_test_run_shows_what_would_be_sent_and_sends_nothing() {
         art["request"]["body"]["content"],
         json!({ "model": "paint-1", "prompt": "A red boat" })
     );
-    assert_eq!(art["files"], json!([]));
+    // The picture is a stand-in file in a test run, so that what is done with it is tried too.
+    assert_eq!(art["test"], "not sent");
+    let pictures = art["files"].as_array().unwrap();
+    assert_eq!(pictures.len(), 1, "{art}");
+    assert_eq!(
+        (pictures[0]["name"].as_str(), pictures[0]["type"].as_str()),
+        (Some("picture.png"), Some("image/png"))
+    );
     // What is read aloud is a stand-in file in a test run, so that what is done with it is tried too.
     let voice = result(&record, "voice");
     assert_eq!(voice["test"], "not sent");
@@ -554,6 +561,32 @@ fn a_test_run_shows_what_would_be_sent_and_sends_nothing() {
         (Some("speech.wav"), Some("audio/wav"))
     );
     assert_eq!(result(&record, "reply")["file"]["name"], "speech.wav");
+}
+
+#[test]
+fn a_test_run_takes_text_where_a_recording_would_be_downloaded() {
+    // A step that downloads a recording gives a sample's text in a test run: the words are still "heard".
+    let yaml = "name: t\nsteps:\n  - name: audio\n    set: { body: '{{ \"audio file\" }}' }\n  - name: words\n    transcribe: { credential: openai, file: '{{ steps.audio.body }}', model: listen-1 }\n";
+    let credentials: std::collections::BTreeMap<String, Credential> = [(
+        "openai".to_owned(),
+        Credential {
+            kind: "ai".to_owned(),
+            fields: [("base_url".to_owned(), "https://api.openai.com/v1".to_owned())].into(),
+        },
+    )]
+    .into();
+    let effects = DryRun {
+        credentials,
+        ..DryRun::default()
+    };
+    let record = go(yaml, &effects);
+    assert_eq!(record.outcome, Outcome::Done, "{:?}", record.outcome);
+    let words = result(&record, "words");
+    assert_eq!(words["test"], "not sent");
+    assert_eq!(
+        (words["file"]["name"].as_str(), words["file"]["type"].as_str()),
+        (Some("recording.wav"), Some("audio/wav"))
+    );
 }
 
 #[test]

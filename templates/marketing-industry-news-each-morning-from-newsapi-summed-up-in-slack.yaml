@@ -1,0 +1,76 @@
+format: 2
+name: Industry news each morning from NewsAPI, summed up with sources, in Slack
+description: >-
+  Each weekday morning the last day's articles on your keywords are pulled from NewsAPI. Only the stories that
+  really mention one of them in the title or the description go on - a search alone lets too much through - and one
+  that was already posted is not posted twice. An AI agent sums each up in one line, and the list lands in your
+  Slack channel with each story's source and link, so the team sees what moved in the industry before the day
+  starts. A morning with nothing new posts nothing. Only the articles' titles and descriptions go to the model.
+  Needs: a NewsAPI credential called newsapi, a Slack credential called slack, and an AI credential called model.
+category: Marketing
+trigger:
+  schedule: { every: weekday, at: "07:30", timezone: Europe/London }
+# What a test runs on: the time the schedule was due.
+sample:
+  scheduled_at: "2026-12-18T07:30:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the keywords, the language of the articles, the Slack channel, and how many
+      # stories a morning holds at most.
+      keywords: '{{ ["heat pump", "district heating", "energy retrofit"] }}'
+      language: '{{ "en" }}'
+      channel: '{{ "#industry-news" }}'
+      most: "{{ 10 }}"
+  - name: found
+    newsapi:
+      action: search
+      credential: newsapi
+      q: '{{ Concat(steps.settings.keywords, Char(34) & Value & Char(34), " OR ") }}'
+      from: '{{ format_time(add_time(now(), -1, "days"), "%Y-%m-%dT%H:%M:%S") }}'
+      language: "{{ steps.settings.language }}"
+      sort_by: publishedAt
+      page_size: 50
+    retry: { attempts: 3, wait: 30s }
+  # Only stories that mention a keyword in the title or the description.
+  - name: kept
+    set:
+      list: >-
+        {{ With({ articles: If(IsTable(steps.found), steps.found, []), keywords: steps.settings.keywords },
+        filter(articles, a -> any(keywords, k -> contains(lower(a.title & " " & a.description), lower(k))))) }}
+  - name: fresh
+    only_new:
+      items: "{{ steps.kept.list }}"
+      key: "{{ item.url }}"
+  - name: stories
+    set:
+      list: "{{ FirstN(If(IsTable(steps.fresh), steps.fresh, []), steps.settings.most) }}"
+  - where: "{{ CountRows(steps.stories.list) > 0 }}"
+  - name: summed
+    ai:
+      credential: model
+      system: >-
+        You are given numbered news stories, each a title and a description. For each, write one line of at most 25
+        words that says what happened, from what is given alone. Answer with the lines in the same order.
+      prompt: >-
+        {{ Concat(ForAll(Sequence(CountRows(steps.stories.list)) As n, With({ a: Index(steps.stories.list, n) },
+        n & ". " & a.title & Char(10) & Left(Coalesce(a.description, ""), 500))), Value, Char(10) & Char(10)) }}
+      schema:
+        type: object
+        properties:
+          lines: { type: array, items: { type: string } }
+        required: [lines]
+      temperature: 0
+      max_tokens: 900
+    retry: { attempts: 2, wait: 20s }
+    on_error: continue
+  - name: post
+    slack:
+      action: send
+      credential: slack
+      channel: "{{ steps.settings.channel }}"
+      text: >-
+        {{ "*Industry news, " & format_time(now(), "%A %d %B") & "* - " & CountRows(steps.stories.list) & " stories" & Char(10) &
+        Concat(ForAll(Sequence(CountRows(steps.stories.list)) As n, With({ a: Index(steps.stories.list, n) },
+        "- " & Coalesce(Index(Coalesce(steps.summed.json.lines, []), n), a.title) & " (" & Coalesce(a.source.name, "source") & ") " & a.url)), Value, Char(10)) }}
+    retry: { attempts: 3, wait: 15s }

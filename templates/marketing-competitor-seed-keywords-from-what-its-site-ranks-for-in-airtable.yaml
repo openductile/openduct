@@ -1,0 +1,98 @@
+format: 2
+name: Seed keywords from what a competitor's site ranks for, in Airtable
+description: >-
+  Keyword research needs good seeds, and the best ones are the searches that already bring a competitor its visitors.
+  Give a competitor's domain on the form, and DataForSEO lists up to 1,000 keywords its site is found for on Google
+  in the place and language you choose. Only those with enough searches a month and where the site stands high
+  enough are kept (both set at the top); searches for the competitor's own name are left out; the rest are written
+  the same way whatever their spacing and letters' case, merged, and those of up to three words become seeds, the
+  most searched first. Seeds already in your Seeds table in Airtable are not added again; each new one is a row with
+  its keyword, place and language - which starts "Long-tail keyword ideas for a seed, with volume, difficulty and
+  intent, in Airtable" when that workflow is on, one run per seed. Nothing is sent to a model. Needs: a DataForSEO
+  credential called dataforseo and an Airtable credential called airtable (a Seeds table with Keyword, Location,
+  Language, Source, Volume and Position).
+category: Marketing
+trigger:
+  form:
+    title: Seed keywords from a competitor
+    description: The seeds are in your Seeds table in Airtable within a minute or two.
+    fields:
+      - { name: domain, label: "The competitor's site", type: text, required: true, placeholder: rivalpots.example, max_length: 200 }
+      - { name: location, label: Searched from, type: text, required: true, default: United States, max_length: 100 }
+      - { name: language, label: "The language's code", type: text, required: true, default: en, max_length: 5 }
+    thanks: Thank you - the seeds are on their way to Airtable.
+# What a test runs on: an answer as the form gives it.
+sample:
+  domain: https://www.rivalpots.example/shop
+  location: United States
+  language: en
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the base and table, the fewest searches a month, the lowest place on Google that
+      # counts, and the most seeds a run adds.
+      base: '{{ "appR4nkS33dK3yw0d" }}'
+      seeds: '{{ "Seeds" }}'
+      min_volume: 100
+      max_position: 20
+      max_seeds: 20
+  # The domain alone: no https://, no www., no path.
+  - name: competitor
+    set:
+      domain: '{{ RegexReplace(RegexReplace(Lower(Trim(value.domain)), "^[a-z]+://", ""), "^www\.|[/?#].*$", "") }}'
+      brand: '{{ First(Split(RegexReplace(RegexReplace(Lower(Trim(value.domain)), "^[a-z]+://", ""), "^www\.|[/?#].*$", ""), ".")) }}'
+  - name: ranked
+    dataforseo:
+      action: ranked_keywords
+      credential: dataforseo
+      target: "{{ steps.competitor.domain }}"
+      location_name: "{{ value.location }}"
+      language_code: "{{ value.language }}"
+      limit: 1000
+    retry: { attempts: 3, wait: 1m }
+  - name: kept
+    set:
+      rows: >-
+        {{ ForAll(Filter(Coalesce(steps.ranked, []) As r, And(
+        Coalesce(r.keyword_data.keyword_info.search_volume, 0) >= steps.settings.min_volume,
+        Coalesce(r.ranked_serp_element.serp_item.rank_group, 1000) <= steps.settings.max_position)) As r,
+        { key: Trim(RegexReplace(Lower(r.keyword_data.keyword), "\s+", " ")),
+          volume: r.keyword_data.keyword_info.search_volume,
+          position: r.ranked_serp_element.serp_item.rank_group }) }}
+  - name: candidates
+    set:
+      rows: >-
+        {{ FirstN(SortByColumns(ForAll(GroupBy(Filter(steps.kept.rows As r, And(CountRows(Split(r.key, " ")) <= 3,
+        IsBlank(Find(steps.competitor.brand, Substitute(r.key, " ", ""))))), "key", "Same") As g,
+        { keyword: g.key, volume: Max(g.Same, volume), position: Min(g.Same, position) }), "volume", "desc"),
+        steps.settings.max_seeds * 3) }}
+  - name: there_already
+    airtable:
+      action: list_records
+      credential: airtable
+      base_id: "{{ steps.settings.base }}"
+      table: "{{ steps.settings.seeds }}"
+    retry: { attempts: 3, wait: 30s }
+  - name: new_seeds
+    set:
+      rows: >-
+        {{ FirstN(Filter(steps.candidates.rows As c, IsEmpty(Filter(Coalesce(steps.there_already, []) As s,
+        Trim(RegexReplace(Lower(Coalesce(s.fields.Keyword, "")), "\s+", " ")) = c.keyword))), steps.settings.max_seeds) }}
+  - name: added
+    for_each:
+      items: "{{ steps.new_seeds.rows }}"
+      steps:
+        - name: seed
+          airtable:
+            action: add_record
+            credential: airtable
+            base_id: "{{ steps.settings.base }}"
+            table: "{{ steps.settings.seeds }}"
+            fields:
+              Keyword: "{{ item.keyword }}"
+              Location: "{{ value.location }}"
+              Language: "{{ value.language }}"
+              Source: '{{ "Ranks for: " & steps.competitor.domain }}'
+              Volume: "{{ item.volume }}"
+              Position: "{{ item.position }}"
+          retry: { attempts: 4, wait: 30s }

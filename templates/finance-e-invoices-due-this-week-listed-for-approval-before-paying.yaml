@@ -1,0 +1,110 @@
+format: 2
+name: E-invoices due soon, listed each week for approval before paying
+description: >-
+  XRechnung, ZUGFeRD, Factur-X and Peppol e-invoices carry their due date and the supplier's bank details (IBAN, BIC,
+  payment reference) - yet paying them still means copying each by hand, and a credit note is easily forgotten. Each
+  Monday this reads the Google Sheet the e-invoices are kept in (the template "E-invoices kept in a Google Sheet, the
+  originals in Google Drive" fills it), lists the invoices due in the next seven days or already overdue and not
+  listed before, takes each credit note off the invoice it corrects, and asks a person to approve the list by
+  e-mail. Once approved, the list goes to whoever makes the payments, as a CSV file with each payee, IBAN, BIC, amount,
+  currency and reference, ready to enter in the bank. Nothing is ever paid by this workflow. Nothing goes to a model.
+  Needs: a Google Sheets sign-in called sheets, an SMTP credential called mail, and a data table called
+  einvoices_listed with the text columns key, listed and week.
+category: Finance
+trigger:
+  schedule: { every: week, on: [monday], at: "08:00", timezone: Europe/Berlin }
+# What a test runs on: the schedule's time, as the trigger gives it.
+sample:
+  scheduled_at: "2026-12-14T07:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the spreadsheet's id, who approves the list, who makes the payments.
+      spreadsheet_id: '{{ "1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789" }}'
+      approver: '{{ "owner@example.com" }}'
+      payer: '{{ "accounts@example.com" }}'
+      today: "{{ Left(value.scheduled_at, 10) }}"
+      # The invoices due up to seven days ahead: change the 7 to look further.
+      until: '{{ Text(DateAdd(DateValue(Left(value.scheduled_at, 10)), 7, "days"), "yyyy-MM-dd") }}'
+  - name: sheet
+    google_sheets: { action: read_rows, credential: sheets, spreadsheet_id: "{{ steps.settings.spreadsheet_id }}", range: E-invoices, render: UNFORMATTED_VALUE }
+    retry: { attempts: 3, wait: 30s }
+  - name: listed_before
+    table: { name: einvoices_listed, action: get, limit: 5000 }
+  # The sheet's rows as records (its header row left out), each with what is still to pay on it.
+  - name: rows
+    set:
+      all: >-
+        {{ ForAll(Filter(Coalesce(steps.sheet, []) As r, And(CountRows(r) >= 21, Text(r[20]) <> "Key")) As r, {
+        supplier: Text(r[1]), number: Text(r[3]), type: Text(r[4]), due: Text(r[6]), currency: Text(r[7]),
+        amount: Value(Text(Coalesce(r[11], 0))), iban: Text(r[12]), bic: Text(r[13]), reference: Text(r[14]),
+        corrects: Text(r[15]), key: Text(r[20]) }) }}
+  - name: due
+    set:
+      # Invoices due by the date and not listed before.
+      invoices: >-
+        {{ Filter(steps.rows.all, And(type = "invoice", Not(IsBlank(due)), due <= steps.settings.until,
+        CountRows(Filter(Coalesce(steps.listed_before, []) As l, l.key = key)) = 0)) }}
+      # Credit notes not listed before: each taken off the invoice of the same supplier it names.
+      credits: >-
+        {{ Filter(steps.rows.all, And(type = "credit note",
+        CountRows(Filter(Coalesce(steps.listed_before, []) As l, l.key = key)) = 0)) }}
+  - name: list
+    set:
+      payments: >-
+        {{ ForAll(steps.due.invoices As i, With({ c: Filter(steps.due.credits As k, And(k.supplier = i.supplier, k.corrects = i.number)) }, {
+        payee: i.supplier, iban: i.iban, bic: i.bic, currency: i.currency,
+        amount: Round(i.amount - Sum(c, amount), 2),
+        reference: If(IsBlank(i.reference), i.number, i.reference),
+        due: i.due, overdue: i.due < steps.settings.today,
+        credit_notes: Concat(c, number, ", "),
+        invoice: i.number, listed: Flatten([[{ key: i.key }], ForAll(c As k, { key: k.key })]) })) }}
+      # Credit notes whose invoice is not in this list: to be set off by hand.
+      unmatched_credits: >-
+        {{ Filter(steps.due.credits As k, CountRows(Filter(steps.due.invoices As i, And(k.supplier = i.supplier, k.corrects = i.number))) = 0) }}
+  - where: "{{ CountRows(steps.list.payments) > 0 }}"
+  - name: text
+    set:
+      list: >-
+        {{ Concat(ForAll(steps.list.payments As p, "- " & p.payee & ": " & Text(p.amount, "0.00") & " " & p.currency & ", due " & p.due &
+        If(p.overdue, " (overdue)", "") & ", to " & p.iban & If(IsBlank(p.bic), "", " (" & p.bic & ")") & ", reference " & p.reference &
+        If(IsBlank(p.credit_notes), "", ", less credit note " & p.credit_notes)), Value, Char(10)) &
+        If(CountRows(steps.list.unmatched_credits) = 0, "", Char(10) & Char(10) & "Credit notes with no invoice in this list, to set off by hand: " &
+        Concat(ForAll(steps.list.unmatched_credits As k, k.supplier & " " & k.number & " (" & Text(k.amount, "0.00") & " " & k.currency & ")"), Value, "; ")) }}
+  - name: decide
+    approval:
+      title: "Pay {{ CountRows(steps.list.payments) }} e-invoices due by {{ steps.settings.until }}?"
+      description: "{{ steps.text.list }}"
+      via: { app: email, credential: mail, to: "{{ steps.settings.approver }}", subject: "Payments due by {{ steps.settings.until }}: approve the list" }
+      approvers: ["{{ steps.settings.approver }}"]
+      approve: Approve the list
+      reject: Not this week
+      comment: true
+      timeout: 2d
+      on_timeout: continue
+  - name: approved
+    if:
+      when: "{{ steps.decide.approved }}"
+      then:
+        - name: file
+          convert:
+            format: csv
+            rows: "{{ steps.list.payments }}"
+            columns: [payee, iban, bic, amount, currency, reference, due, invoice, credit_notes]
+            name: "payments-{{ steps.settings.today }}.csv"
+        - name: sent
+          email:
+            credential: mail
+            to: "{{ steps.settings.payer }}"
+            subject: "Approved payments, due by {{ steps.settings.until }}"
+            text: >-
+              {{ "Approved" & If(IsBlank(steps.decide.answered_by), "", " by " & steps.decide.answered_by) & ": enter these payments in the bank." &
+              " Nothing has been paid yet." & Char(10) & Char(10) & steps.text.list &
+              If(IsBlank(steps.decide.comment), "", Char(10) & Char(10) & "Note: " & steps.decide.comment) }}
+            attachments: ["{{ steps.file }}"]
+        - name: remembered
+          table:
+            name: einvoices_listed
+            action: insert
+            rows: >-
+              {{ ForAll(Flatten(ForAll(steps.list.payments As p, p.listed)) As x, { key: x.key, listed: steps.settings.today, week: steps.settings.until }) }}

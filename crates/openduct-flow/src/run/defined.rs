@@ -104,11 +104,58 @@ pub(crate) async fn run_keyed(
         let registration = effects.registration(&d.app.id);
         credential = crate::app_files::oauth::with_registration(sign_in, &credential, registration.as_ref());
     }
-    let (_, action) = d
+    let (named, action) = d
         .app
         .action(Some(&d.action))
         .ok_or_else(|| format!("{} has no action {}", d.app.name, d.action))?;
+    // The header its service takes a key in, when the app says it honours one for this action.
+    let header = d
+        .app
+        .idempotency
+        .as_ref()
+        .filter(|k| k.covers(named))
+        .map(|k| k.header.as_str());
     let inputs = inputs(d, env)?;
+    // The send guard of a development or test workspace: whom the action reaches, checked before anything is sent -
+    // held whole when one is not on the test list. Its requests then go as checked.
+    let guard = effects.send_guard();
+    let inputs = match crate::send_guard::action::check(guard.as_deref(), d.app, action, &credential, inputs)
+    {
+        crate::send_guard::action::Checked::Held(held) => return Ok(held),
+        crate::send_guard::action::Checked::Go(inputs) => inputs,
+    };
+    let asked = Asked {
+        d,
+        action,
+        header,
+        key,
+    };
+    crate::send_guard::raw::checked(sent(effects, files, asked, credential, inputs)).await
+}
+
+/// What an action's requests are made of, besides its credential and inputs.
+struct Asked<'a> {
+    d: &'a Defined,
+    action: &'a crate::app_files::Action,
+    /// The header its service takes a key in.
+    header: Option<&'a str>,
+    key: Option<&'a str>,
+}
+
+/// The action's requests, sent: its token made fresh first, page after page for a list.
+async fn sent(
+    effects: &dyn Effects,
+    files: &crate::files::RunFiles,
+    asked: Asked<'_>,
+    mut credential: Credential,
+    inputs: Value,
+) -> Result<Value, String> {
+    let Asked {
+        d,
+        action,
+        header,
+        key,
+    } = asked;
     let oauth = d.app.sign_in(&credential.kind).filter(|s| s.oauth2.is_some());
     if let Some(sign_in) = oauth
         && crate::app_files::oauth::wanted(sign_in, &credential, false)
@@ -119,49 +166,42 @@ pub(crate) async fn run_keyed(
     if action.mcp.is_some() {
         return crate::app_files::mcp_action::run(effects, d.app, action, &credential, &inputs).await;
     }
+    // Rows by column names: the header row read first, and the record put in its order - the request after it is
+    // the action's own, or the one for a row that has the key (see [`crate::app_files::header_row`]).
+    let (action, inputs) = match &action.header_row {
+        None => (action, inputs),
+        Some(h) => {
+            let make =
+                |c: &Credential| crate::app_files::header_row::first_request(d.app, action, c, &inputs);
+            let answer = ask(effects, files, (d, &h.read, oauth), &mut credential, make).await?;
+            if test_answer(&answer) {
+                return Ok(answer);
+            }
+            let rows = crate::app_files::answer(d.app, &h.read, &credential, &inputs, &answer, &Value::Null)?;
+            let inputs = crate::app_files::header_row::given(d.app, h, &inputs, &rows.result)?;
+            (h.chosen(action, &inputs), inputs)
+        }
+    };
     let mut page = Value::Null;
     let mut items: Vec<Value> = Vec::new();
     let key = key.filter(|_| action.items.is_none());
-    let keyed = |request: &mut super::HttpRequest| {
-        if let Some(key) = key {
-            super::http::with_key(request, key);
-        }
-    };
     for _ in 0..action.max_pages {
-        let mut request = crate::app_files::request(d.app, action, &credential, &inputs, &page)?;
-        crate::app_files::follow_ups::load_file_body(effects, files, &mut request).await?; // messaging
-        keyed(&mut request);
-        let mut answer = send(effects, files, action, request).await?;
-        // A token the vendor no longer takes: a fresh one, and the request once more.
-        if status_of(&answer) == 401
-            && let Some(sign_in) = oauth
-            && crate::app_files::oauth::wanted(sign_in, &credential, true)
-        {
-            credential = fresh(effects, d, &credential).await?;
-            let mut again = crate::app_files::request(d.app, action, &credential, &inputs, &page)?;
-            crate::app_files::follow_ups::load_file_body(effects, files, &mut again).await?;
-            keyed(&mut again);
-            answer = send(effects, files, action, again).await?;
-        }
-        // Too many requests: sent again after the wait the app asks for (a test run does not wait).
-        let mut tries = 0;
-        while let Some(wait) = crate::app_files::again::wait_before_again(&answer, tries) {
-            effects.sleep(wait).await;
-            tries += 1;
-            let mut again = crate::app_files::request(d.app, action, &credential, &inputs, &page)?;
-            crate::app_files::follow_ups::load_file_body(effects, files, &mut again).await?;
-            keyed(&mut again);
-            answer = send(effects, files, action, again).await?;
-        }
+        let make = |c: &Credential| {
+            let mut request = crate::app_files::request(d.app, action, c, &inputs, &page)?;
+            if let Some(key) = key {
+                super::http::with_key(&mut request, key, header);
+            }
+            Ok(request)
+        };
+        let answer = ask(effects, files, (d, action, oauth), &mut credential, make).await?;
         // A test run answers with what it would have sent.
-        if let Value::Record(r) = &answer
-            && r.get("test").is_some()
-        {
+        if test_answer(&answer) {
             return Ok(answer);
         }
         let got = crate::app_files::answer(d.app, action, &credential, &inputs, &answer, &page)?;
         if action.items.is_none() && !action.then.is_empty() {
             let asked = (&credential, &inputs);
+            let key = key.map(|k| (k, header));
             return follow_up(effects, files, d, action, asked, got.result, key).await; // messaging
         }
         if action.items.is_none() {
@@ -176,6 +216,48 @@ pub(crate) async fn run_keyed(
     Ok(Value::list(items))
 }
 
+/// A test run's answer: what it would have sent, sent nowhere.
+fn test_answer(answer: &Value) -> bool {
+    matches!(answer, Value::Record(r) if r.get("test").is_some())
+}
+
+/// One of an action's requests sent (`make` makes it with the credential at hand): again with a fresh token when
+/// the vendor no longer takes the one it had, and again after the wait the app asks for when there were too many.
+async fn ask(
+    effects: &dyn Effects,
+    files: &crate::files::RunFiles,
+    (d, action, oauth): (
+        &Defined,
+        &crate::app_files::Action,
+        Option<&crate::app_files::SignIn>,
+    ),
+    credential: &mut Credential,
+    make: impl Fn(&Credential) -> Result<super::HttpRequest, String>,
+) -> Result<Value, String> {
+    let mut request = make(credential)?;
+    crate::app_files::follow_ups::load_file_body(effects, files, &mut request).await?; // messaging
+    let mut answer = send(effects, files, action, request).await?;
+    if status_of(&answer) == 401
+        && let Some(sign_in) = oauth
+        && crate::app_files::oauth::wanted(sign_in, credential, true)
+    {
+        *credential = fresh(effects, d, credential).await?;
+        let mut again = make(credential)?;
+        crate::app_files::follow_ups::load_file_body(effects, files, &mut again).await?;
+        answer = send(effects, files, action, again).await?;
+    }
+    // Too many requests: sent again after the wait the app asks for (a test run does not wait).
+    let mut tries = 0;
+    while let Some(wait) = crate::app_files::again::wait_before_again(&answer, tries) {
+        effects.sleep(wait).await;
+        tries += 1;
+        let mut again = make(credential)?;
+        crate::app_files::follow_ups::load_file_body(effects, files, &mut again).await?;
+        answer = send(effects, files, action, again).await?;
+    }
+    Ok(answer)
+}
+
 // messaging
 /// The requests that follow an action's own, in order, each reading `input.previous` (what the one before gave):
 /// the last one's result. A test run stops at the first, answered with what it would send.
@@ -186,15 +268,15 @@ async fn follow_up(
     action: &crate::app_files::Action,
     (credential, inputs): (&Credential, &Value),
     first: Value,
-    key: Option<&str>,
+    key: Option<(&str, Option<&str>)>,
 ) -> Result<Value, String> {
     let mut answers = vec![first];
     for (n, next) in action.then.iter().enumerate() {
         let given = crate::app_files::follow_ups::with_previous(inputs, &answers);
         let mut request = crate::app_files::request(d.app, next, credential, &given, &Value::Null)?;
         crate::app_files::follow_ups::load_file_body(effects, files, &mut request).await?;
-        if let Some(key) = key {
-            super::http::with_key(&mut request, &format!("{key}-{}", n + 1));
+        if let Some((key, header)) = key {
+            super::http::with_key(&mut request, &format!("{key}-{}", n + 1), header);
         }
         let mut answer = send(effects, files, next, request).await?;
         if let Value::Record(r) = &answer

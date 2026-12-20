@@ -1,0 +1,129 @@
+format: 2
+name: Customers' order and refund questions answered on WhatsApp through WATI, with the Razorpay status
+description: >-
+  A customer asks on WhatsApp "mera order 1042 kab aayega?" or "refund kab milega?" and an AI agent answers in
+  the language they write in - English, Hindi or Hinglish. The order is looked up in Shopify by the number in
+  their message, with its payments and any refund; when they give a Razorpay payment id (pay_...), the payment's
+  status is read from Razorpay. The facts are worked out by formula - paid or not, where the refund is, and the
+  five working days a processed refund takes to reach the bank - and the agent words the reply from them alone.
+  When the customer is unhappy, or asks for something only a person can do, they are told a team member will
+  reply, and the conversation is put in a hand-over table for your team. The answer holds the order's status only -
+  no names or addresses - and the customer's number is never given to the model. In WATI, point the webhook for
+  received messages at this workflow's address with its token. Needs: a WATI credential called wati, a Shopify
+  credential called shopify, a Razorpay credential called razorpay, an AI credential called model, and a data table
+  called whatsapp_handovers (columns at, number, asked, order).
+category: Support
+trigger:
+  # Left empty here: each workflow made from the template is given a token of its own.
+  webhook: { token: "" }
+# What a test runs on: a message as WATI sends it.
+sample:
+  id: 6582a1f0c2e9b7d4e6f8a3b2
+  waId: "911234567890"
+  senderName: Priya
+  type: text
+  text: "Hi, mera order #1042 cancel ho gaya tha, refund kab milega? Payment id pay_QwErTy12345678"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the shop's name, and how many working days a processed refund takes to arrive.
+      shop: '{{ "Chai & Clay" }}'
+      refund_days: "{{ 5 }}"
+  - where: '{{ And(Coalesce(value.type, "text") = "text", Not(IsBlank(Trim(Coalesce(value.text, ""))))) }}'
+  # The order number and the Razorpay payment id, when the message has them.
+  - name: named
+    set:
+      order: '{{ Coalesce(regex_extract(value.text, "#?\s?(\d{4,})", 1), "") }}'
+      payment: '{{ Coalesce(regex_extract(value.text, "pay_[A-Za-z0-9]{8,}"), "") }}'
+  - name: looked_up
+    if:
+      when: "{{ Not(IsBlank(steps.named.order)) }}"
+      then:
+        - name: orders
+          shopify: { action: find_orders, credential: shopify, search: '{{ "name:" & steps.named.order }}', limit: 1 }
+          retry: { attempts: 2, wait: 10s }
+          on_error: continue
+        - name: has_order
+          if:
+            when: "{{ CountRows(If(IsTable(steps.orders), steps.orders, [])) > 0 }}"
+            then:
+              - name: payments
+                shopify: { action: order_payments, credential: shopify, order_id: "{{ First(steps.orders).id }}" }
+                retry: { attempts: 2, wait: 10s }
+                on_error: continue
+  - name: paid_with
+    if:
+      when: "{{ Not(IsBlank(steps.named.payment)) }}"
+      then:
+        - name: razorpay_payment
+          razorpay: { action: get_payment, credential: razorpay, payment_id: "{{ steps.named.payment }}" }
+          retry: { attempts: 2, wait: 10s }
+          on_error: continue
+  # The facts the answer rests on.
+  - name: facts
+    set:
+      found: "{{ CountRows(If(IsTable(steps.orders), steps.orders, [])) > 0 }}"
+      is: >-
+        {{ With({ order: First(If(IsTable(steps.orders), steps.orders, [])),
+        payment: If(IsBlank(steps.razorpay_payment.status), { status: If(Coalesce(steps.payments.displayFinancialStatus, "") in ["PAID", "PARTIALLY_REFUNDED", "REFUNDED"], "captured", "not captured") }, steps.razorpay_payment),
+        refunds: Filter(Coalesce(steps.payments.transactions, []), kind = "REFUND"), refund_working_days: steps.settings.refund_days },
+        {order: order.name, paid: Or(payment.status = "captured", payment.status = "refunded"), refund: coalesce(first(refunds).status, "none"), refund_days: if(is_empty(refunds), 0, refund_working_days)}) }}
+      more: >-
+        {{ { order_status: Coalesce(First(If(IsTable(steps.orders), steps.orders, [])).displayFulfillmentStatus, ""), cancelled: Not(IsBlank(First(If(IsTable(steps.orders), steps.orders, [])).cancelledAt)),
+        tracking: Coalesce(First(First(First(If(IsTable(steps.orders), steps.orders, [])).fulfillments).trackingInfo).url, ""),
+        refunded_amount: Coalesce(steps.payments.totalRefundedSet.shopMoney.amount, "0"), razorpay_status: Coalesce(steps.razorpay_payment.status, "") } }}
+  - name: agent
+    agent:
+      credential: model
+      instructions: >-
+        {{ "You answer customers of " & steps.settings.shop & " on WhatsApp about their orders and refunds. Write in the language
+        and script the customer uses - English, Hindi, or Hinglish (Hindi in Latin letters) - in two or three short
+        sentences. Use only the facts given with the message: whether the order is paid, where it is, its tracking
+        link, and where the refund is. A refund whose status is SUCCESS has been processed, and reaches the bank
+        within the working days given; one that is PENDING is still being processed; none means no refund has
+        been started. If no order was found, ask for the order number. You cannot refund, cancel or change
+        anything. Set handover to true when the customer is unhappy or angry, asks for a refund that has not been
+        started, or asks for anything the facts do not settle - and tell them a team member will reply here." }}
+      input: >-
+        {{ "Customer: " & Left(regex_replace(value.text, "pay_[A-Za-z0-9]{8,}", "(payment id)"), 1500) & Char(10) & Char(10) &
+        If(steps.facts.found, "Facts: " & JSON(steps.facts.is) & " " & JSON(steps.facts.more), "Facts: no order was found" & If(IsBlank(steps.named.order), " - the message has no order number", " under the number " & steps.named.order)) }}
+      memory: { key: '{{ "wati-" & Left(sha256(value.waId), 16) }}', window: 8, forget_after: 1d }
+      output:
+        schema:
+          type: object
+          properties:
+            reply: { type: string, maxLength: 900 }
+            handover: { type: boolean }
+          required: [reply, handover]
+      max_turns: 2
+      # What a test run plays in place of asking a model.
+      sample:
+        - says: '{"reply": "Hi! Aapke order #1042 ka payment mil gaya tha. Refund abhi shuru nahi hua hai - hamari team yahin reply karegi.", "handover": true}'
+    retry: { attempts: 2, wait: 10s }
+    on_error: continue
+  - name: reply
+    set:
+      text: '{{ Coalesce(steps.agent.json.reply, "Thanks for your message - a team member will reply here shortly.") }}'
+      handover: "{{ Coalesce(steps.agent.json.handover, true) }}"
+  - name: send
+    wati:
+      action: send_text
+      credential: wati
+      to: "{{ value.waId }}"
+      message: "{{ steps.reply.text }}"
+    # Not sent again on a failure: a second try could answer the customer twice.
+    retry: { attempts: 1 }
+  - name: handed
+    if:
+      when: "{{ steps.reply.handover }}"
+      then:
+        - name: queued
+          table:
+            name: whatsapp_handovers
+            action: insert
+            row:
+              at: "{{ Now() }}"
+              number: "{{ value.waId }}"
+              asked: "{{ Left(value.text, 500) }}"
+              order: "{{ steps.named.order }}"
+  - respond: { status: 200, body: { handover: "{{ steps.reply.handover }}" } }

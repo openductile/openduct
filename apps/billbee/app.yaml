@@ -1,0 +1,136 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Billbee: written by hand from Billbee's API description ("Billbee API" V1, Swagger 2.0, at
+# https://app.billbee.io/swagger/docs/v1, shown at https://app.billbee.io/swagger/ui/index), read 2026-12-19:
+# the base address https://api.billbee.io/api/v1; every request with the application's key in X-Billbee-Api-Key
+# and the account's user name and API password as HTTP basic; at most 2 requests a second an address, answered
+# 429 with Retry-After beyond that; every answer wrapped as {Data, Paging: {Page, TotalPages, TotalRows,
+# PageSize}, ErrorMessage, ErrorCode}; orders (GET /orders: minOrderDate, maxOrderDate, orderStateId, shopId,
+# tag, modifiedAtMin, page, pageSize up to 250; GET /orders/{id}), products (GET /products: minCreatedAt, page,
+# pageSize), POST /products/updatestock ({Sku, NewQuantity, Reason, ...}: the absolute stock, by SKU), POST
+# /shipment/shipwithlabel ({OrderId, ProviderId, ProductId, WeightInGram, ChangeStateToSend, ...}) and POST
+# /search ({Type: [order, product, customer], Term}). Labels and descriptions are our own words.
+format: 2
+app: billbee
+name: Billbee
+category: ecommerce
+description: "Orders from every shop and marketplace in Billbee: orders and products listed and looked up, a product's stock set, an order shipped with a label, and orders, products and customers searched."
+docs: "https://app.billbee.io/swagger/ui/index"
+hosts: [api.billbee.io]
+base_url: "https://api.billbee.io/api/v1"
+sign_in:
+  - id: billbee
+    label: An API key with a user name and API password
+    fields:
+      - { name: api_key, label: "The application's API key (asked of Billbee)", secret: true }
+      - { name: username, label: "The Billbee account's user name or email address" }
+      - { name: password, label: "The API password, set where the API is switched on in the account's settings (not the login password)", secret: true }
+    basic: { username: "{{ credential.username }}", password: "{{ credential.password }}" }
+    headers:
+      X-Billbee-Api-Key: "{{ credential.api_key }}"
+error: "status >= 400 && type(value) == map && has(value.ErrorMessage) && value.ErrorMessage != null ? string(value.ErrorMessage) : null"
+actions:
+  list_orders:
+    label: List orders
+    description: "The account's orders, each with its number, state, dates, addresses, items, costs and tags - all of them, or by order date, change date, state, shop or tag; every page."
+    method: GET
+    path: /orders
+    inputs:
+      - { name: min_order_date, label: "Only orders from this date on (2026-01-15)" }
+      - { name: max_order_date, label: "Only orders up to this date" }
+      - { name: modified_at_min, label: "Only orders changed after this date and time" }
+      - { name: order_state_id, label: "Only orders of these states (Billbee's state numbers)", kind: list }
+      - { name: shop_id, label: "Only orders of these shops (their ids)", kind: list }
+      - { name: tag, label: "Only orders with these tags", kind: list }
+    query:
+      minOrderDate: "{{ input.min_order_date }}"
+      maxOrderDate: "{{ input.max_order_date }}"
+      modifiedAtMin: "{{ input.modified_at_min }}"
+      orderStateId: "{{ input.order_state_id }}"
+      shopId: "{{ input.shop_id }}"
+      tag: "{{ input.tag }}"
+      pageSize: "250"
+    items: "has(value.Data) && value.Data != null ? value.Data : []"
+    next: &next "has(value.Paging) && value.Paging != null && value.Paging.Page < value.Paging.TotalPages ? {'page': value.Paging.Page + 1} : null"
+    max_pages: 10
+    output: &order { BillBeeOrderId: number, Id: text, OrderNumber: text, State: number, CreatedAt: text, ConfirmedAt: text, PayedAt: text, ShippedAt: text, UpdatedAt: text, InvoiceNumber: number, InvoiceDate: text, InvoiceAddress: record, ShippingAddress: record, PaymentMethod: number, ShippingCost: number, TotalCost: number, PaidAmount: number, Currency: text, OrderItems: list, Seller: record, Buyer: record, Tags: list, ShippingIds: list, SellerComment: text }
+  get_order:
+    label: Look up an order
+    description: "One order by its Billbee id: items, addresses, costs, payment, shipments and state."
+    method: GET
+    path: "/orders/{{ input.order_id }}"
+    inputs:
+      - { name: order_id, label: "The order's Billbee id (BillBeeOrderId)", required: true }
+    result: value.Data
+    output: *order
+  list_products:
+    label: List products
+    description: "The account's products, each with its titles, SKU, EAN, price, stock and what was sold; every page."
+    method: GET
+    path: /products
+    inputs:
+      - { name: min_created_at, label: "Only products made from this date on" }
+    query:
+      minCreatedAt: "{{ input.min_created_at }}"
+      pageSize: "250"
+    items: "has(value.Data) && value.Data != null ? value.Data : []"
+    next: *next
+    max_pages: 10
+    output: { Id: number, SKU: text, EAN: text, Title: list, Description: list, Manufacturer: text, Price: number, CostPrice: number, StockCurrent: number, StockDesired: number, StockWarning: number, LowStock: boolean, Weight: number, Tags: list, SoldAmount: number, SoldAmountLast30Days: number, IsDigital: boolean }
+  update_stock:
+    label: Set a product's stock
+    description: "A product's stock set to a new quantity - the whole amount now in stock, not a change - by its SKU."
+    write: true
+    method: POST
+    path: /products/updatestock
+    inputs:
+      - { name: sku, label: "The product's SKU", required: true }
+      - { name: new_quantity, label: "The quantity now in stock", kind: number, required: true }
+      - { name: reason, label: "Why the stock changed" }
+      - { name: billbee_id, label: "The product's Billbee id", kind: number }
+      - { name: stock_id, label: "The stock location's id, for an account with several", kind: number }
+    send:
+      Sku: "{{ input.sku }}"
+      BillbeeId: "{{ input.billbee_id }}"
+      StockId: "{{ input.stock_id }}"
+      NewQuantity: "{{ input.new_quantity }}"
+      Reason: "{{ input.reason }}"
+    result: value.Data
+    output: { SKU: text, OldStock: number, CurrentStock: number, UnfulfilledAmount: number, Message: text }
+  create_shipment:
+    label: Ship an order with a label
+    description: "A shipment made for an order with one of your shipping providers and its products; it gives the shipment's id, where to track it and the label as a PDF in Base64."
+    write: true
+    method: POST
+    path: /shipment/shipwithlabel
+    inputs:
+      - { name: order_id, label: "The order's Billbee id", required: true, kind: number }
+      - { name: provider_id, label: "The shipping provider's id", required: true, kind: number }
+      - { name: product_id, label: "The shipping product's id", required: true, kind: number }
+      - { name: weight_in_gram, label: "The weight, in grams", kind: number }
+      - { name: change_state_to_send, label: "Mark the order as sent", kind: boolean }
+      - { name: ship_date, label: "The day it ships" }
+      - { name: client_reference, label: "A reference of your own" }
+    send:
+      OrderId: "{{ input.order_id }}"
+      ProviderId: "{{ input.provider_id }}"
+      ProductId: "{{ input.product_id }}"
+      WeightInGram: "{{ input.weight_in_gram }}"
+      ChangeStateToSend: "{{ input.change_state_to_send }}"
+      ShipDate: "{{ input.ship_date }}"
+      ClientReference: "{{ input.client_reference }}"
+    result: value.Data
+    output: { OrderId: number, OrderReference: text, ShippingId: text, TrackingUrl: text, LabelDataPdf: text, ExportDocsPdf: text, Carrier: text, ShippingDate: text }
+  search:
+    label: Search orders, products and customers
+    description: "The orders, products and customers that match words (Lucene's query syntax is read), each kind as a short list."
+    method: POST
+    path: /search
+    inputs:
+      - { name: term, label: "The words to search for", required: true }
+      - { name: type, label: "Only one kind: order, product or customer (all three when left empty)" }
+    send:
+      Term: "{{ input.term }}"
+      Type: '{{ If(IsBlank(input.type), ["order", "product", "customer"], [input.type]) }}'
+    result: value.Data
+    output: { Orders: list, Products: list, Customers: list }

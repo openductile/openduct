@@ -233,6 +233,23 @@ pub const CREDENTIALS: &[CredentialKind] = &[
         fields: &["host", "from", "port?", "security?", "username?", "password?"],
         secrets: &["password"],
     },
+    // devices
+    CredentialKind {
+        kind: "nats",
+        label: "A NATS server, for devices on Device Connect: nats://host:4222 (or tls://), the tenant (default), and \
+                how it signs in: a .creds file, an NKey seed, a token, or a user and password",
+        fields: &[
+            "url",
+            "tenant?",
+            "creds?",
+            "nkey_seed?",
+            "token?",
+            "username?",
+            "password?",
+            "ca?",
+        ],
+        secrets: &["creds", "nkey_seed", "token", "password"],
+    },
     // storage
     CredentialKind {
         kind: "sftp",
@@ -378,6 +395,14 @@ pub const CREDENTIALS: &[CredentialKind] = &[
         fields: &["url", "bind_dn?", "password?", "security?", "ca?"],
         secrets: &["password"],
     },
+    // Supabase's vector store: the Supabase app's own sign-in, so one credential serves both.
+    CredentialKind {
+        kind: "supabase",
+        label: "Supabase, for its app and vector stores: the project's address (https://<project>.supabase.co) and a \
+                secret key",
+        fields: &["project_url", "api_key"],
+        secrets: &["api_key"],
+    },
     // messaging
     CredentialKind {
         kind: "imap",
@@ -398,6 +423,63 @@ pub const CREDENTIALS: &[CredentialKind] = &[
             "ca?",
         ],
         secrets: &["password", "access_token", "refresh_token", "client_secret"],
+    },
+    // outside stores of secrets: another credential's field reads `secret://<this credential>/<path>#<key>`.
+    CredentialKind {
+        kind: "aws_secrets_manager",
+        label: "A store of secrets: AWS Secrets Manager (region, access key, its secret; an endpoint for a VPC's)",
+        fields: &[
+            "region",
+            "access_key_id",
+            "secret_access_key",
+            "session_token?",
+            "endpoint?",
+        ],
+        secrets: &["secret_access_key", "session_token"],
+    },
+    CredentialKind {
+        kind: "hashicorp_vault",
+        label: "A store of secrets: HashiCorp Vault, KV version 2 (address, a token or an AppRole, mount, namespace)",
+        fields: &[
+            "address",
+            "token?",
+            "role_id?",
+            "secret_id?",
+            "mount?",
+            "namespace?",
+        ],
+        secrets: &["token", "secret_id"],
+    },
+    CredentialKind {
+        kind: "azure_key_vault",
+        label: "A store of secrets: Azure Key Vault (the vault's name, and an app's tenant, client id and secret)",
+        fields: &["vault", "tenant_id", "client_id", "client_secret"],
+        secrets: &["client_secret"],
+    },
+    CredentialKind {
+        kind: "google_secret_manager",
+        label: "A store of secrets: Google Secret Manager (a service account's JSON key; a project if not its own)",
+        fields: &["service_account_key", "project?"],
+        secrets: &["service_account_key"],
+    },
+    CredentialKind {
+        kind: "onepassword_connect",
+        label: "A store of secrets: 1Password Connect (the Connect server's address and token)",
+        fields: &["address", "token"],
+        secrets: &["token"],
+    },
+    CredentialKind {
+        kind: "infisical",
+        label: "A store of secrets: Infisical (a machine identity's client id and secret, project, environment; an \
+                address for a server of your own)",
+        fields: &[
+            "client_id",
+            "client_secret",
+            "project_id",
+            "environment",
+            "address?",
+        ],
+        secrets: &["client_secret"],
     },
 ];
 
@@ -431,9 +513,9 @@ pub const APPS: &[AppKind] = &[
     AppKind {
         kind: "embed",
         credentials: &["ai"],
-        fields: &["model?", "input"],
+        fields: &["model?", "input", "dimensions?"],
     },
-    // transcribe, make_image, speak (see crate::ai_make)
+    // transcribe, make_image, speak, make_video (see crate::ai_make)
     AppKind {
         kind: "transcribe",
         credentials: &["ai"],
@@ -448,6 +530,23 @@ pub const APPS: &[AppKind] = &[
         kind: "speak",
         credentials: &["ai"],
         fields: &["text", "model", "voice?", "instructions?", "format?", "name?"],
+    },
+    AppKind {
+        kind: "make_video",
+        credentials: &["ai"],
+        fields: &[
+            "prompt?",
+            "model",
+            "image?",
+            "last_image?",
+            "aspect_ratio?",
+            "resolution?",
+            "duration?",
+            "audio?",
+            "negative_prompt?",
+            "name?",
+            "timeout?",
+        ],
     },
 ];
 

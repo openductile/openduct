@@ -1,0 +1,181 @@
+format: 2
+name: A supplier invoice matched against its delivery notes
+description: >-
+  One of four templates that match supplier invoices against delivery notes with nothing silently lost; "Supplier
+  invoices from Gmail, read and logged for matching" and "Delivery note photos from Google Drive, read and logged for
+  matching" call it with "Run a workflow" for the order a document names, so it runs inside their run, whichever
+  comes last. It takes the order's invoice and every delivery note read for that order from the data table
+  supplier_documents, and adds up what was delivered for each product across all the notes - a delivery in several
+  parts counts as one. Lines are paired by the product's code first, without a model; only lines left over, whose
+  descriptions differ in wording, go to a model, which is given their descriptions, quantities and units alone -
+  never prices, names or company details - and says which pair up and whether it is sure. Each pair is compared
+  within the tolerance you set for its unit (none for pieces, a little for kilograms or metres). All lines agreeing
+  makes every document matched; a difference makes them mismatch, and anything the model was not sure of needs
+  review. A mismatch or a doubt goes to the person you name, by e-mail, with both documents linked and each line
+  side by side; their answer is kept in the ledger. An invoice whose notes have not come yet stays read until they
+  do - filter the ledger on read and an old date to find those waiting. Needs: an AI credential called model and
+  second-model as its fallback, a mail server credential called mail, and the data table supplier_documents.
+category: Finance
+trigger: manual
+# What a test runs on: what the two reading workflows give it.
+sample:
+  order_ref: PO1188
+steps:
+  - name: settings
+    set:
+      # Change these to your own: each unit, how it may be written, and how far (in %) a delivered quantity may be
+      # from the invoiced one; and who checks a mismatch.
+      units: >-
+        {{ [
+        {unit: "pcs", spellings: ["pcs", "pc", "piece", "pieces", "stk", "st", "ea", "each", "h87", "c62", "pce", "x", ""], tolerance: 0},
+        {unit: "kg", spellings: ["kg", "kgs", "kgm", "kilo", "kilos"], tolerance: 2},
+        {unit: "m", spellings: ["m", "mtr", "metre", "metres", "meter", "meters", "lm"], tolerance: 1},
+        {unit: "m2", spellings: ["m2", "m²", "mtk", "sqm"], tolerance: 1},
+        {unit: "l", spellings: ["l", "ltr", "litre", "litres", "liter", "liters"], tolerance: 1}
+        ] }}
+      checker: '{{ "accounts@pots.example" }}'
+  - name: documents
+    table:
+      name: supplier_documents
+      action: get
+      where: >-
+        {{ And(row.order_ref = value.order_ref, Or(row.status in ["read", "matched", "mismatch"],
+        And(row.status = "needs review", StartsWith(Coalesce(row.note, ""), "matching")))) }}
+      sort: -at
+  - name: found
+    set:
+      invoice: '{{ First(Filter(Coalesce(steps.documents, []) As d, d.kind = "invoice")) }}'
+      notes: '{{ Filter(Coalesce(steps.documents, []) As d, d.kind = "delivery_note") }}'
+  # Both are needed: until the other comes, the document waits as read.
+  - name: both_here
+    where: "{{ And(Not(IsBlank(steps.found.invoice)), Not(IsEmpty(steps.found.notes))) }}"
+  - name: lines
+    set:
+      # Each line with its unit as one name, and its code without spaces or marks.
+      invoiced: >-
+        {{ ForAll(Sequence(CountRows(Coalesce(steps.found.invoice.lines, []))) As n, With({ l: Index(steps.found.invoice.lines, n) },
+        { n: n, code: Upper(RegexReplace(Coalesce(l.code, ""), "[^A-Za-z0-9]", "")), description: Coalesce(l.description, ""),
+          quantity: Coalesce(l.quantity, 0),
+          unit: Coalesce(First(Filter(steps.settings.units As u, Lower(Trim(Coalesce(l.unit, ""))) in u.spellings)).unit, Lower(Trim(Coalesce(l.unit, "")))) })) }}
+      each_delivered: >-
+        {{ Flatten(ForAll(steps.found.notes As d, ForAll(Coalesce(d.lines, []) As l,
+        { code: Upper(RegexReplace(Coalesce(l.code, ""), "[^A-Za-z0-9]", "")), description: Coalesce(l.description, ""),
+          quantity: Coalesce(l.quantity, 0), note: Coalesce(d.number, d.file_name),
+          unit: Coalesce(First(Filter(steps.settings.units As u, Lower(Trim(Coalesce(l.unit, ""))) in u.spellings)).unit, Lower(Trim(Coalesce(l.unit, "")))) }))) }}
+  # What was delivered of each product, added up across all the notes for the order.
+  - name: delivered
+    set:
+      products: >-
+        {{ ForAll(Sequence(CountRows(GroupBy(ForAll(steps.lines.each_delivered As l, Patch(l, { product:
+        If(IsBlank(l.code), "#" & Lower(Trim(l.description)), l.code) & "|" & l.unit })), "product", "Lines"))) As k,
+        With({ g: Index(GroupBy(ForAll(steps.lines.each_delivered As l, Patch(l, { product:
+        If(IsBlank(l.code), "#" & Lower(Trim(l.description)), l.code) & "|" & l.unit })), "product", "Lines"), k) },
+        { k: k, code: First(g.Lines).code, description: First(g.Lines).description, unit: First(g.Lines).unit,
+          quantity: Sum(g.Lines, quantity), notes: Concat(Distinct(g.Lines, note), Value, ", ") })) }}
+  # By code first: no model.
+  - name: by_code
+    set:
+      pairs: >-
+        {{ Filter(ForAll(steps.lines.invoiced As i, { n: i.n, k: If(IsBlank(i.code), Blank(),
+        First(Filter(steps.delivered.products As p, And(p.code = i.code, p.unit = i.unit))).k) }) As x, Not(IsBlank(x.k))) }}
+  - name: left_over
+    set:
+      invoiced: "{{ Filter(steps.lines.invoiced As i, IsEmpty(Filter(steps.by_code.pairs As x, x.n = i.n))) }}"
+      delivered: "{{ Filter(steps.delivered.products As p, IsEmpty(Filter(steps.by_code.pairs As x, x.k = p.k))) }}"
+  - name: wording
+    if:
+      when: "{{ And(Not(IsEmpty(steps.left_over.invoiced)), Not(IsEmpty(steps.left_over.delivered))) }}"
+      then:
+        - name: paired
+          ai:
+            credential: model
+            fallback: [second-model]
+            system: >-
+              You pair invoice lines with delivered lines that are the same product written in other words. Pair only
+              when the words show it is the same product; a different size, colour or model is not the same. Say
+              whether you are sure. Leave a line unpaired rather than guess.
+            prompt: >-
+              {{ "Invoice lines:" & Char(10) & Concat(steps.left_over.invoiced, n & ". " & description & " - " & quantity & " " & unit, Char(10)) &
+              Char(10) & Char(10) & "Delivered lines:" & Char(10) & Concat(steps.left_over.delivered, k & ". " & description & " - " &
+              quantity & " " & unit, Char(10)) }}
+            schema:
+              type: object
+              properties:
+                pairs:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      invoice_line: { type: integer }
+                      delivered_line: { type: integer }
+                      sure: { type: boolean }
+                    required: [invoice_line, delivered_line, sure]
+              required: [pairs]
+          retry: { attempts: 2, wait: 30s }
+  # Each invoice line with the delivered product it pairs with: by code, else by wording, else none.
+  - name: pairing
+    set:
+      lines: >-
+        {{ ForAll(steps.lines.invoiced As i, With({ c: First(Filter(steps.by_code.pairs As x, x.n = i.n)),
+        w: First(Filter(Coalesce(steps.paired.json.pairs, []) As x, x.invoice_line = i.n)) },
+        Patch(i, { k: Coalesce(c.k, w.delivered_line), how: If(Not(IsBlank(c)), "code", If(Not(IsBlank(w)), "wording", "not delivered")),
+          sure: If(Not(IsBlank(c)), true, If(IsBlank(w), true, Coalesce(w.sure, false))),
+          tolerance: Coalesce(First(Filter(steps.settings.units As u, u.unit = i.unit)).tolerance, 0) }))) }}
+  - name: compared
+    set:
+      lines: >-
+        {{ ForAll(steps.pairing.lines As i, With({ d: First(Filter(steps.delivered.products As p, p.k = i.k)) },
+        { line: i.n, description: i.description, unit: i.unit, invoiced: i.quantity,
+          delivered: Coalesce(d.quantity, 0), delivered_as: Coalesce(d.description, ""), notes: Coalesce(d.notes, ""),
+          how: If(IsBlank(d), "not delivered", i.how), sure: i.sure,
+          agrees: And(Not(IsBlank(d)), d.unit = i.unit, Abs(Coalesce(d.quantity, 0) - i.quantity) <= Abs(i.quantity) * i.tolerance / 100) })) }}
+      not_invoiced: >-
+        {{ Filter(steps.delivered.products As p, And(IsEmpty(Filter(steps.by_code.pairs As x, x.k = p.k)),
+        IsEmpty(Filter(Coalesce(steps.paired.json.pairs, []) As x, x.delivered_line = p.k)))) }}
+  - name: outcome
+    set:
+      status: >-
+        {{ If(CountIf(steps.compared.lines, Not(sure)) > 0, "needs review",
+        If(Or(CountIf(steps.compared.lines, Not(agrees)) > 0, Not(IsEmpty(steps.compared.not_invoiced))), "mismatch", "matched")) }}
+      table: >-
+        {{ Concat(steps.compared.lines, line & ". " & description & ": invoiced " & invoiced & " " & unit & ", delivered " & delivered & " " & unit &
+        If(how = "wording", " (as """ & delivered_as & """" & If(sure, "", ", not sure") & ")", If(how = "not delivered", " (on no delivery note)", "")) &
+        If(agrees, "", " - DIFFERS") & If(IsBlank(notes), "", " - notes " & notes), Char(10)) &
+        If(IsEmpty(steps.compared.not_invoiced), "", Char(10) & "Delivered, not on the invoice:" & Char(10) &
+        Concat(steps.compared.not_invoiced, "- " & description & ": " & quantity & " " & unit & " (notes " & notes & ")", Char(10))) }}
+      documents: >-
+        {{ Concat(Flatten([[steps.found.invoice], steps.found.notes]), If(kind = "invoice", "Invoice ", "Delivery note ") &
+        Coalesce(number, file_name) & ": " & Coalesce(link, "no link"), Char(10)) }}
+  - name: kept
+    table:
+      name: supplier_documents
+      action: update
+      where: "{{ row.doc_key in ForAll(Flatten([[steps.found.invoice], steps.found.notes]) As d, d.doc_key) }}"
+      set:
+        status: "{{ steps.outcome.status }}"
+        note: '{{ "matching: " & Left(steps.outcome.table, 2000) }}'
+        at: "{{ Now() }}"
+  - name: checked
+    if:
+      when: '{{ steps.outcome.status <> "matched" }}'
+      then:
+        - name: asked
+          approval:
+            title: '{{ "Order " & value.order_ref & ": the invoice and its delivery notes " & If(steps.outcome.status = "mismatch", "differ", "need a look") }}'
+            description: '{{ steps.outcome.documents & Char(10) & Char(10) & steps.outcome.table & Char(10) & Char(10) & "Approve to accept the invoice as it is." }}'
+            comment: true
+            via: { app: email, credential: mail, to: "{{ steps.settings.checker }}" }
+            timeout: 14d
+            on_timeout: continue
+        - name: answered
+          table:
+            name: supplier_documents
+            action: update
+            where: "{{ row.doc_key in ForAll(Flatten([[steps.found.invoice], steps.found.notes]) As d, d.doc_key) }}"
+            set:
+              status: '{{ If(steps.asked.approved, "matched", steps.outcome.status) }}'
+              note: >-
+                {{ "matching: " & If(steps.asked.approved, "accepted by " & Coalesce(steps.asked.answered_by, "the checker"),
+                If(steps.asked.decision = "timed_out", "not answered in 14 days", "rejected by " & Coalesce(steps.asked.answered_by, "the checker"))) &
+                If(IsBlank(steps.asked.comment), "", ": " & steps.asked.comment) & Char(10) & Left(steps.outcome.table, 1800) }}
+              at: "{{ Now() }}"

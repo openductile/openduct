@@ -1,0 +1,112 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Bonjoro: written by hand from the API description embedded in https://vimily.github.io/bonjoro-api-docs/
+# (OpenAPI 3.0.0, "Bonjoro API V2" 1.0.0, read 2026-12-19): the server https://www.bonjoro.com/; a token of type
+# Bearer (the answer of POST /api/v2/oauth/2/token; the operations name a security scheme "OAuth" that the
+# description does not define); GET /api/v2/greets (profile_id, assignee_id, status open|closed|sent, search, sort;
+# {data, current_page, last_page, next_page_url, per_page}), POST /api/v2/greets ({profiles: [email or id], up to
+# 200, assignee_id, note, campaign_id, template_id, custom_attributes}; answered {message, data}), GET
+# /api/v2/greets/{greet_id}/events, GET /api/v2/campaigns (limit), GET /api/v2/profiles, GET /api/v2/stats/team
+# ({data}); refusals as {message} (401) or {error: {message, status_code}} (400, 404). Labels are our own words.
+format: 2
+app: bonjoro
+name: Bonjoro
+category: email
+description: "Bonjoro personal video messages: a greet (a video to record for someone) added and listed, its events, campaigns, profiles and the team's numbers."
+docs: https://vimily.github.io/bonjoro-api-docs/
+hosts: [www.bonjoro.com]
+base_url: https://www.bonjoro.com/api/v2
+sign_in:
+  - id: bonjoro
+    label: An API token
+    fields:
+      - { name: api_token, label: "A Bonjoro API access token", secret: true }
+    headers: { Authorization: "Bearer {{ credential.api_token }}" }
+# Bonjoro refuses with {"error": {"message", "status_code"}}, or {"message"} for a token it does not take.
+error: >-
+  status < 400 || type(value) != map ? null
+  : (has(value.error) && type(value.error) == map && has(value.error.message) ? string(value.error.message)
+  : (has(value.message) ? string(value.message) : null))
+check: get_stats
+actions:
+  list_greets:
+    label: List greets
+    description: >-
+      The team's greets - each a personal video to record for one or more people - every page, with who it is for,
+      who records it, its status and its latest event; only open, closed or sent ones, one person's, or those matching a search, if you say.
+    method: GET
+    path: /greets
+    inputs:
+      - { name: status, label: "Only open, closed or sent greets" }
+      - { name: assignee_id, label: "Only greets this team member records (their id)" }
+      - { name: profile_id, label: "Only greets for this profile (its id)" }
+      - { name: search, label: "Only greets for people whose email or name matches" }
+      - { name: sort, label: "Sorted by created_at, updated_at, uploaded_at, awaiting_reply, last_modified or last_replied_at" }
+    query:
+      status: "{{ input.status }}"
+      assignee_id: "{{ input.assignee_id }}"
+      profile_id: "{{ input.profile_id }}"
+      search: "{{ input.search }}"
+      sort: "{{ input.sort }}"
+    items: "has(value.data) ? value.data : []"
+    next: "has(value.next_page_url) && type(value.next_page_url) == string && value.next_page_url != '' ? value.next_page_url : null"
+    max_pages: 10
+    output: &greet { id: text, status: text, draft: boolean, link_id: text, profiles: list, assignee: record, event: record, message_template: record, self_url: text, events_url: text, record_url: text, thumb_url: text, created_at: text, updated_at: text }
+  create_greet:
+    label: Add a greet
+    description: A greet added to the task list - a video for a team member to record - for one or more people by their email, with a note, a campaign and a message template if you like.
+    write: true
+    method: POST
+    path: /greets
+    inputs:
+      - { name: profiles, label: "Who it is for: emails (or profile ids), up to 200", required: true, kind: list, recipient: email }
+      - { name: assignee_id, label: "The team member who records it (their id)" }
+      - { name: note, label: "A note for whoever records it, such as New signup" }
+      - { name: campaign_id, label: "The campaign to put it in (its id)" }
+      - { name: template_id, label: "The message template to use (its id)" }
+      - { name: custom_attributes, label: "More about the person, as names and values", kind: record }
+    send:
+      profiles: "{{ input.profiles }}"
+      assignee_id: "{{ input.assignee_id }}"
+      note: "{{ input.note }}"
+      campaign_id: "{{ input.campaign_id }}"
+      template_id: "{{ input.template_id }}"
+      custom_attributes: "{{ input.custom_attributes }}"
+    result: value.data
+    output: *greet
+  get_greet_events:
+    label: List a greet's events
+    description: What has happened to one greet, by its id.
+    method: GET
+    path: "/greets/{{ input.greet_id }}/events"
+    inputs:
+      - { name: greet_id, label: "The greet's id", required: true }
+    items: "has(value.data) ? value.data : []"
+    next: "has(value.next_page_url) && type(value.next_page_url) == string && value.next_page_url != '' ? value.next_page_url : null"
+    max_pages: 10
+  list_campaigns:
+    label: List campaigns
+    description: The team's campaigns, every page, each with its id, name, kind, who made it and who is in it.
+    method: GET
+    path: /campaigns
+    items: "has(value.data) ? value.data : []"
+    next: "has(value.next_page_url) && type(value.next_page_url) == string && value.next_page_url != '' ? value.next_page_url : null"
+    max_pages: 10
+    output: { id: number, uuid: text, slug: text, name: text, goal: text, type: text, is_default: boolean, is_private: boolean, archived_at: text, creator: record, users: list }
+  list_profiles:
+    label: List profiles
+    description: The people the team has greets for, each with their email, name, work and whether they unsubscribed.
+    method: GET
+    path: /profiles
+    # The description titles this "paginated" and gives one profile as its answer: both are read.
+    items: "type(value) == map && has(value.data) && type(value.data) == list ? value.data : (type(value) == list ? value : [value])"
+    next: "type(value) == map && has(value.next_page_url) && type(value.next_page_url) == string && value.next_page_url != '' ? value.next_page_url : null"
+    max_pages: 10
+    output: { id: text, email: text, name: text, first_name: text, last_name: text, image: text, work: record, demographic: record, unsubscribed: boolean, self_url: text, events_url: text, created_at: text, updated_at: text }
+  get_stats:
+    label: Look up the team's numbers
+    description: "The team's totals: greets made, and how many were opened, viewed, clicked and reacted to, in all and by distinct people."
+    method: GET
+    path: /stats/team
+    result: value.data
+    output: { greet_total: number, greet_opens: text, greet_views: text, greet_clicks: text, greet_reactions: text, unique_opens: text, unique_views: text, unique_clicks: text, unique_reactions: text }

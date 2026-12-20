@@ -126,23 +126,7 @@ pub(super) fn arguments(
     inputs: &Value,
 ) -> Result<Json, String> {
     let sign_in = super::engine::sign_in_of(app, credential)?;
-    for input in action.inputs.iter().filter(|i| i.required) {
-        let given = match inputs {
-            Value::Record(r) => r.get(&input.name),
-            _ => None,
-        };
-        let empty = match given {
-            None | Some(Value::Null) => true,
-            Some(Value::Text(t)) => t.trim().is_empty(),
-            Some(_) => false,
-        };
-        if empty {
-            return Err(format!(
-                "{}'s {} needs {} ({}): it came empty",
-                app.name, action.label, input.name, input.label
-            ));
-        }
-    }
+    super::refuse::before_sending(app, action, &sign_in.id, inputs)?;
     let value = match &action.send {
         Some(tree) => super::engine::tree_value(tree, &names(sign_in, credential, inputs))?,
         None => inputs.clone(),

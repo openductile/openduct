@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Turning keeping off, confirmed: what was kept of runs' values is taken from the broker's disk at once - every
-//! workflow's history and set-aside failures, the data tables and workflows' state, agents' memories, the files runs
-//! made - the runs still waiting written again sealed, and every other topic trimmed as Keep nothing trims it. The
+//! workflow's history and set-aside failures, the keys of its webhook's calls and their answers, the data tables and
+//! workflows' state, agents' memories, the files runs made - the runs still waiting written again sealed, and every other topic trimmed as Keep nothing trims it. The
 //! runs' traces and lineage beside the log, which hold the words of their errors, are emptied too. Configuration
 //! (workflows, credentials, files uploaded, settings), the audit log and the program's own log are not touched.
 //!
@@ -16,7 +16,7 @@ use crate::State;
 /// Whether `topic` holds what runs kept of their values.
 fn holds_kept_values(topic: &str) -> bool {
     let a_workflows = topic.strip_prefix(PREFIX).is_some_and(|rest| {
-        [".runs", ".failed", ".steps"]
+        [".runs", ".failed", ".steps", ".keys"]
             .iter()
             .any(|end| rest.ends_with(end))
     });
@@ -24,10 +24,13 @@ fn holds_kept_values(topic: &str) -> bool {
         || topic == crate::tables::store::TOPIC
         || topic == openduct_flow::agent::MEMORY_TOPIC
         || topic.starts_with("__openduct.run-files.")
+        || topic.starts_with(crate::file_links::INDEX)
 }
 
 /// Deletes what was kept: how many partitions it emptied.
 pub(super) async fn delete_kept(state: &State) -> Result<usize, String> {
+    // Files shared by link: every link revoked, its file's topic deleted, the index emptied.
+    let links = state.file_links.forget_all().await?;
     let mut client = state
         .shared
         .lend()
@@ -54,8 +57,12 @@ pub(super) async fn delete_kept(state: &State) -> Result<usize, String> {
     state.waits.compact_now().await?;
     let readers = super::readers(state).await;
     openduct_flow::keep_values::trim::sweep(&state.shared, crate::workflows::now_ms(), &readers).await?;
-    tracing::warn!(partitions = emptied, "what runs kept of their values is deleted");
-    Ok(emptied)
+    tracing::warn!(
+        partitions = emptied,
+        links,
+        "what runs kept of their values is deleted"
+    );
+    Ok(emptied + links)
 }
 
 /// Empties every file in `dir` (one still being written to goes on from nothing): how many.
@@ -92,9 +99,12 @@ mod tests {
             "__openduct.flow.orders.runs",
             "__openduct.flow.orders.failed",
             "__openduct.flow.orders.steps",
+            "__openduct.flow.orders.keys",
             "__openduct.model.tables",
             "__openduct.memory",
             "__openduct.run-files.ws-1",
+            "__openduct.file-links",
+            "__openduct.file-links.5f2c0a9e1b7d4c3a",
         ] {
             assert!(holds_kept_values(deleted), "{deleted}");
         }

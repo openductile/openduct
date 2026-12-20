@@ -1,0 +1,155 @@
+format: 2
+name: "News to social posts: publish one platform's post"
+description: >-
+  One piece of "News to social posts, approved in Telegram, published once", which calls it with "Run a workflow" for
+  each platform, and of "News to social posts: the report's buttons in Telegram", which calls it when a post is to be
+  sent again: an approved draft's post published on one platform - X, a Facebook Page, Bluesky, LinkedIn, a Telegram
+  channel, or Instagram when the story has a picture - and its outcome kept in the data table social_posts. A post
+  that table already holds as sent is not sent again. The publishing steps are never tried again on their own: X,
+  Facebook and Bluesky take no idempotency key, so a try after a timeout could post twice. A post the service
+  confirms is sent, with its id and link; any error leaves it unknown - posted or not, the error alone does not say -
+  for a person to check on the profile. Nothing is sent to a model. Needs: the credentials of the platforms you post
+  to - x, facebook (a Page token, also for Instagram), bluesky, linkedin, telegram (a bot that is an admin of the
+  channel).
+category: Marketing
+trigger: manual
+# What a test runs on: what the other two workflows give it.
+sample:
+  draft_id: 3f9c0a7e51d24b88
+  platform: facebook
+  text: >-
+    Heat pumps now outsell gas boilers in Germany for the first time, the country's heating industry association
+    reports - a turning point after two years of subsidies. Source: Clean Energy Wire.
+  link: https://www.cleanenergywire.org/news/heat-pumps-outsell-gas-boilers
+  title: Heat pumps outsell gas boilers in Germany for the first time
+  image: https://www.cleanenergywire.org/sites/default/files/heat-pump.jpg
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the Facebook Page, the Instagram account, a LinkedIn company page (empty: as
+      # yourself), and the Telegram channel (@name).
+      page_id: '{{ "104857600000001" }}'
+      instagram_account_id: '{{ "17841400000000001" }}'
+      linkedin_organization: '{{ "" }}'
+      channel: '{{ "@greenheat_news" }}'
+  - name: kept
+    table:
+      name: social_posts
+      action: get
+      where: { draft_id: "{{ value.draft_id }}", platform: "{{ value.platform }}" }
+      limit: 1
+  # Never twice: a post already confirmed is left as it is.
+  - name: not_sent_yet
+    where: '{{ Coalesce(First(Coalesce(steps.kept, [])).status, "") <> "sent" }}'
+  - name: publish
+    switch:
+      cases:
+        - label: x
+          when: '{{ value.platform = "x" }}'
+          steps:
+            - name: on_x
+              x: { action: post, credential: x, text: '{{ value.text & " " & value.link }}' }
+              on_error: continue
+        - label: facebook
+          when: '{{ value.platform = "facebook" }}'
+          steps:
+            - name: on_facebook
+              facebook:
+                action: post_to_page
+                credential: facebook
+                page_id: "{{ steps.settings.page_id }}"
+                message: "{{ value.text }}"
+                link: "{{ value.link }}"
+              on_error: continue
+        - label: bluesky
+          when: '{{ value.platform = "bluesky" }}'
+          steps:
+            - name: on_bluesky
+              bluesky:
+                action: post
+                credential: bluesky
+                text: '{{ If(Len(value.text & " " & value.link) <= 300, value.text & " " & value.link, value.text) }}'
+              on_error: continue
+        - label: linkedin
+          when: '{{ value.platform = "linkedin" }}'
+          steps:
+            - name: on_linkedin
+              linkedin:
+                action: post
+                credential: linkedin
+                text: "{{ value.text }}"
+                organization_id: "{{ steps.settings.linkedin_organization }}"
+                link: "{{ value.link }}"
+                link_title: "{{ value.title }}"
+              on_error: continue
+        - label: telegram
+          when: '{{ value.platform = "telegram" }}'
+          steps:
+            - name: on_telegram
+              telegram: { action: send, credential: telegram, chat_id: "{{ steps.settings.channel }}", text: '{{ value.text & Char(10) & Char(10) & value.link }}' }
+              on_error: continue
+        - label: instagram
+          when: '{{ value.platform = "instagram" }}'
+          steps:
+            - name: prepared
+              facebook:
+                action: make_instagram_media
+                credential: facebook
+                instagram_account_id: "{{ steps.settings.instagram_account_id }}"
+                image_url: "{{ value.image }}"
+                caption: "{{ value.text }}"
+              on_error: continue
+            - name: on_instagram
+              if:
+                when: "{{ IsBlank(steps.prepared.error) }}"
+                then:
+                  - name: instagram_post
+                    facebook:
+                      action: publish_instagram_media
+                      credential: facebook
+                      instagram_account_id: "{{ steps.settings.instagram_account_id }}"
+                      container_id: "{{ steps.prepared.id }}"
+                    on_error: continue
+  - name: outcome
+    set:
+      # What the service answered: a post's id, or the error.
+      id: >-
+        {{ Switch(value.platform, "x", steps.on_x.id, "facebook", steps.on_facebook.id, "bluesky", steps.on_bluesky.uri,
+        "linkedin", steps.on_linkedin.id, "telegram", Text(steps.on_telegram.message.message_id), "instagram",
+        steps.instagram_post.id, Blank()) }}
+      error: >-
+        {{ Switch(value.platform, "x", steps.on_x.error, "facebook", steps.on_facebook.error, "bluesky", steps.on_bluesky.error,
+        "linkedin", steps.on_linkedin.error, "telegram", steps.on_telegram.error, "instagram",
+        Coalesce(steps.prepared.error, steps.instagram_post.error), Blank()) }}
+  - name: result
+    set:
+      platform: "{{ value.platform }}"
+      status: '{{ If(And(IsBlank(steps.outcome.error), Not(IsBlank(steps.outcome.id))), "sent", "unknown") }}'
+      post_id: '{{ Coalesce(steps.outcome.id, "") }}'
+      link: >-
+        {{ If(IsBlank(steps.outcome.id), "", Switch(value.platform,
+        "x", "https://x.com/i/web/status/" & steps.outcome.id,
+        "facebook", "https://www.facebook.com/" & steps.outcome.id,
+        "bluesky", "https://bsky.app/profile/" & Mid(steps.outcome.id, 6, Find("/", steps.outcome.id, 6) - 6) & "/post/" & RegexReplace(steps.outcome.id, "^.*/", ""),
+        "linkedin", "https://www.linkedin.com/feed/update/" & steps.outcome.id,
+        "telegram", If(StartsWith(steps.settings.channel, "@"), "https://t.me/" & Mid(steps.settings.channel, 2) & "/" & steps.outcome.id, ""),
+        "")) }}
+      error: '{{ Left(Coalesce(steps.outcome.error, ""), 300) }}'
+  - name: kept_outcome
+    table:
+      name: social_posts
+      action: update
+      where: { draft_id: "{{ value.draft_id }}", platform: "{{ value.platform }}" }
+      set:
+        status: "{{ steps.result.status }}"
+        post_id: "{{ steps.result.post_id }}"
+        link: "{{ steps.result.link }}"
+        error: "{{ steps.result.error }}"
+        at: "{{ Now() }}"
+  # What the workflow that ran this one reads: this, the last step.
+  - name: published
+    set:
+      platform: "{{ steps.result.platform }}"
+      status: "{{ steps.result.status }}"
+      link: "{{ steps.result.link }}"
+      error: "{{ steps.result.error }}"

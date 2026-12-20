@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The stores a `vector_store` or `ask_documents` step keeps its pieces in, beside PostgreSQL with pgvector: Qdrant,
-//! Weaviate, Milvus (and Zilliz), Chroma, Pinecone, Redis's vector search, MongoDB Atlas Vector Search - and a store
-//! in the run's own memory, for small sets and tests.
+//! Weaviate, Milvus (and Zilliz), Chroma, Pinecone, Redis's vector search, MongoDB Atlas Vector Search, Supabase
+//! through its REST API - and a store in the run's own memory, for small sets and tests.
 //!
 //! Every store does the same five things - make its collection when asked (its vectors' width taken from the first
 //! pieces), add pieces (a piece added again by its id replaces the old one), remove what a document added again no
@@ -38,6 +38,7 @@ mod pinecone;
 mod qdrant;
 pub(crate) mod read;
 mod redis;
+mod supabase; // Supabase's vector store, through its REST API
 mod weaviate;
 
 pub(crate) use filter::{Cond, Scalar, check as check_filter, conditions, holds};
@@ -57,11 +58,12 @@ pub enum StoreKind {
     Pinecone,
     Redis,
     Mongodb,
+    Supabase,
     Memory,
 }
 
 impl StoreKind {
-    pub(crate) const ALL: [Self; 9] = [
+    pub(crate) const ALL: [Self; 10] = [
         Self::Postgres,
         Self::Qdrant,
         Self::Weaviate,
@@ -70,6 +72,7 @@ impl StoreKind {
         Self::Pinecone,
         Self::Redis,
         Self::Mongodb,
+        Self::Supabase,
         Self::Memory,
     ];
 
@@ -84,6 +87,7 @@ impl StoreKind {
             Self::Pinecone => "pinecone",
             Self::Redis => "redis",
             Self::Mongodb => "mongodb",
+            Self::Supabase => "supabase",
             Self::Memory => "memory",
         }
     }
@@ -105,7 +109,7 @@ impl StoreKind {
     /// The store's word for what holds the pieces.
     pub(crate) fn holder(self) -> &'static str {
         match self {
-            Self::Postgres => "table",
+            Self::Postgres | Self::Supabase => "table",
             Self::Pinecone | Self::Redis => "index",
             _ => "collection",
         }
@@ -115,7 +119,13 @@ impl StoreKind {
     pub(crate) fn nested(self) -> bool {
         matches!(
             self,
-            Self::Postgres | Self::Memory | Self::Qdrant | Self::Milvus | Self::Redis | Self::Mongodb
+            Self::Postgres
+                | Self::Memory
+                | Self::Qdrant
+                | Self::Milvus
+                | Self::Redis
+                | Self::Mongodb
+                | Self::Supabase
         )
     }
 
@@ -140,7 +150,7 @@ impl StoreKind {
                     .all(|c| c.is_ascii_alphanumeric() || c == '_' || extra.contains(&c))
         };
         let ok = match self {
-            Self::Postgres | Self::Memory | Self::Redis | Self::Mongodb => {
+            Self::Postgres | Self::Memory | Self::Redis | Self::Mongodb | Self::Supabase => {
                 !name.is_empty() && name.len() <= 200 && !name.starts_with('$')
             }
             Self::Weaviate => plain(&[]) && name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_'),
@@ -169,6 +179,12 @@ impl StoreKind {
         let starts_alnum = name.starts_with(|c: char| c.is_ascii_alphanumeric());
         let (ok, rule): (bool, &str) = match self {
             Self::Postgres => return super::table_name(name, at).map(|_| ()),
+            Self::Supabase => (
+                name.len() <= 63
+                    && name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                    && chars(&[]),
+                "letters, digits and _, starting with a letter, at most 63",
+            ),
             Self::Qdrant | Self::Memory => (
                 starts_alnum && chars(&['-']),
                 "letters, digits, _ and -, starting with a letter or a digit",
@@ -238,6 +254,7 @@ pub(crate) fn label(kind: StoreKind) -> &'static str {
         StoreKind::Pinecone => "Pinecone",
         StoreKind::Redis => "Redis",
         StoreKind::Mongodb => "MongoDB",
+        StoreKind::Supabase => "Supabase",
         StoreKind::Memory => "the run's memory",
     }
 }
@@ -283,6 +300,7 @@ pub(crate) enum Backend<'a> {
     Pinecone(pinecone::Pinecone<'a>),
     Redis(redis::Redis<'a>),
     Mongodb(mongo::Mongo<'a>),
+    Supabase(supabase::Supabase<'a>),
     Memory(memory::InRun<'a>),
 }
 
@@ -301,6 +319,8 @@ pub struct Target {
     pub namespace: Option<String>,
     /// MongoDB's vector search index (`vector_index` unless said).
     pub index: Option<String>,
+    /// Supabase's search function (`match_<table>` unless said).
+    pub function: Option<String>,
 }
 
 impl Target {
@@ -377,6 +397,7 @@ impl<'a> Backend<'a> {
             StoreKind::Pinecone => Self::Pinecone(pinecone::Pinecone::open(effects, &credential, target)?),
             StoreKind::Redis => Self::Redis(redis::Redis::open(effects, credential, target)),
             StoreKind::Mongodb => Self::Mongodb(mongo::Mongo::open(effects, credential, target)?),
+            StoreKind::Supabase => Self::Supabase(supabase::Supabase::open(effects, &credential, target)?),
             StoreKind::Memory => Self::Memory(memory::InRun::new(held, &target.name, target.distance)),
         };
         Ok((backend, kind))
@@ -396,7 +417,7 @@ impl<'a> Backend<'a> {
         match self {
             Self::Pinecone(p) => flat_check(pieces).and_then(|()| p.check(pieces)),
             Self::Mongodb(_) => mongo::check(pieces),
-            Self::Weaviate(_) | Self::Chroma(_) => flat_check(pieces),
+            Self::Weaviate(_) | Self::Chroma(_) | Self::Supabase(_) => flat_check(pieces),
             _ => Ok(()),
         }
     }
@@ -413,6 +434,7 @@ impl<'a> Backend<'a> {
             Self::Pinecone(s) => s.ensure(dimensions).await,
             Self::Redis(s) => s.ensure(dimensions).await,
             Self::Mongodb(s) => s.ensure(dimensions).await,
+            Self::Supabase(s) => s.ensure(dimensions).await,
             Self::Memory(s) => Ok(Got::Done(s.ensure())),
         }
     }
@@ -428,6 +450,7 @@ impl<'a> Backend<'a> {
             Self::Pinecone(s) => s.upsert(pieces).await,
             Self::Redis(s) => s.upsert(pieces).await,
             Self::Mongodb(s) => s.upsert(pieces).await,
+            Self::Supabase(s) => s.upsert(pieces).await,
             Self::Memory(s) => s.upsert(pieces).map(Got::Done),
         }
     }
@@ -447,6 +470,7 @@ impl<'a> Backend<'a> {
             Self::Pinecone(s) => s.remove(sources, Some(keep)).await,
             Self::Redis(s) => s.remove(sources, Some(keep)).await,
             Self::Mongodb(s) => s.remove(sources, Some(keep)).await,
+            Self::Supabase(s) => s.remove(sources, Some(keep)).await,
             Self::Memory(s) => Ok(Got::Done(Some(s.remove(sources, Some(keep))))),
         }
     }
@@ -462,6 +486,7 @@ impl<'a> Backend<'a> {
             Self::Pinecone(s) => s.remove(sources, None).await,
             Self::Redis(s) => s.remove(sources, None).await,
             Self::Mongodb(s) => s.remove(sources, None).await,
+            Self::Supabase(s) => s.remove(sources, None).await,
             Self::Memory(s) => Ok(Got::Done(Some(s.remove(sources, None)))),
         }
     }
@@ -482,6 +507,7 @@ impl<'a> Backend<'a> {
             Self::Pinecone(s) => s.search(vector, k, filter).await,
             Self::Redis(s) => s.search(vector, k, filter).await,
             Self::Mongodb(s) => s.search(vector, k, filter).await,
+            Self::Supabase(s) => s.search(vector, k, filter).await,
             Self::Memory(s) => s.search(vector, k, filter).map(Got::Done),
         }
     }

@@ -9,7 +9,12 @@
 //! A workflow with a respond step answers its caller itself: the hook waits for the run (30 seconds, or as long as
 //! its respond steps say, at most 5 minutes), and answers with the status, headers and body - or file - the respond
 //! step gave: 500 if the run failed, 202 as before if no respond step ran or the run took longer. A webhook whose
-//! trigger says `stream` sends an AI step's or an agent's words as they are written instead (see hook_stream.rs).
+//! trigger says `stream` sends an AI step's or an agent's words as they are written instead (see hook_stream.rs). A
+//! webhook whose trigger says `idempotency` answers a repeat of a call as it answered the call (see hook_repeats.rs).
+//!
+//! A workflow with several triggers has an address for each that takes deliveries: `/hooks/<hook>/<name>`, by the
+//! trigger's name - and `/hooks/<hook>` too when it has only one such trigger. Each checks its own token, sign-in and
+//! addresses, and its runs say which trigger they came by (`trigger.name`).
 
 use std::time::{Duration, Instant};
 
@@ -18,7 +23,7 @@ use http_body_util::{BodyExt, Full};
 use hyper::header::{HeaderName, HeaderValue};
 use hyper::{Response, StatusCode};
 use openduct_flow::runner::{self, Topics};
-use openduct_flow::{Kind, Step, Trigger};
+use openduct_flow::{HookStream, Kind, Named, Step, Trigger, Workflow};
 use serde_json::{Value, json};
 
 use openduct_flow::ip_range::{IpRange, any_contains};
@@ -28,7 +33,7 @@ use crate::history::end_of;
 use crate::hook_guard::Why;
 use crate::http::{Answer, Call, Streamed, json as answer_json, problem};
 use crate::model::{PRODUCTION, WorkflowRecord};
-use crate::workflows::{definition_of, now_ms, queue, queued};
+use crate::workflows::{definition_of, now_ms};
 
 /// Headers a respond step may not set: the hook answers from the studio's own address, so no cookies; and those
 /// the server sets itself.
@@ -50,22 +55,75 @@ pub(crate) struct Taken {
     pub(crate) workflow: openduct_flow::Workflow,
     pub(crate) value: Value,
     pub(crate) details: Value,
+    /// Its webhook's `stream`, when it says one: a webhook's answer as it is written.
+    pub(crate) stream: Option<HookStream>,
+    /// Its webhook's `idempotency`, when it says one: a call sent again, by its key, answered as the first was.
+    pub(crate) idempotency: Option<openduct_flow::Idempotency>,
+    /// contract: the workflow and version its answers say they came from - none without a contract.
+    pub(crate) stamp: Option<crate::contract::Stamp>,
 }
 
 pub(crate) async fn deliver(state: &State, call: &Call, hook: &str) -> Streamed {
-    let taken = match take(state, call, hook).await {
+    let mut taken = match take(state, call, hook).await {
         Ok(taken) => taken,
         Err(answer) => return answer.map(BodyExt::boxed),
     };
-    // a webhook's answer as it is written
-    if let Trigger::Webhook {
-        stream: Some(stream), ..
-    } = &taken.workflow.trigger
-    {
-        let stream = stream.clone();
-        return crate::hook_stream::answer(state, taken, &stream).await;
+    // contract: every answer says the workflow and version; the run where it is known (a repeat's, the one it repeats).
+    let stamp = taken.stamp.clone();
+    let mut answer = if let Some(stream) = taken.stream.take() {
+        // a webhook's answer as it is written
+        crate::hook_stream::answer(state, taken, &stream).await
+    } else if let Some(setting) = taken.idempotency.take() {
+        // a webhook's repeats taken as one: the setting of the trigger the call was for
+        crate::hook_repeats::answered(state, call, taken, &setting)
+            .await
+            .map(BodyExt::boxed)
+    } else {
+        answered(state, taken).await.map(BodyExt::boxed)
+    };
+    let repeat_of = answer
+        .headers()
+        .get(crate::hook_repeats::REPEAT_OF)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    if answer.headers().get(crate::contract::RUN_HEADER).is_none() {
+        crate::contract::stamp(&mut answer, stamp.as_ref(), repeat_of.as_deref());
     }
-    answered(state, taken).await.map(BodyExt::boxed)
+    answer
+}
+
+/// Which of a workflow's triggers a call to one of its addresses is for, and the rest of the address after it, by
+/// what follows the hook (`rest`): its one trigger; of several, the one `rest` begins with the name of - or the only
+/// one of them `takes` is true for. None: the address is no trigger's.
+pub(crate) fn addressed<'w>(
+    workflow: &'w Workflow,
+    rest: &str,
+    takes: impl Fn(&Trigger) -> bool,
+) -> Option<(&'w Named, String)> {
+    if !workflow.several() {
+        return workflow
+            .triggers
+            .first()
+            .filter(|t| takes(&t.trigger))
+            .map(|t| (t, rest.to_owned()));
+    }
+    let (first, after) = rest.split_once('/').unwrap_or((rest, ""));
+    let mut taking = workflow.triggers_where(&takes);
+    if let Some(named) = workflow
+        .triggers_where(&takes)
+        .find(|t| t.name.as_deref() == Some(first))
+    {
+        return Some((named, after.to_owned()));
+    }
+    match (taking.next(), taking.next()) {
+        (Some(only), None) => Some((only, rest.to_owned())),
+        _ => None,
+    }
+}
+
+/// Whether a trigger takes deliveries at `/hooks/`: a webhook, or an app's.
+pub(crate) fn hooked(trigger: &Trigger) -> bool {
+    matches!(trigger, Trigger::Webhook { .. }) || crate::app_hooks::takes_deliveries(trigger)
 }
 
 /// The delivery checked and read; or the answer its caller gets at once.
@@ -85,16 +143,33 @@ async fn take(state: &State, call: &Call, hook: &str) -> Result<Taken, Answer> {
     let Ok(workflow) = crate::custom_apps::workflow(&record.workspace, &definition, Some(&record.id)) else {
         return Err(problem(StatusCode::NOT_FOUND, "no such webhook"));
     };
+    // After the hook: the trigger's name, of several, and the rest of the address.
+    let after = call
+        .path
+        .trim_start_matches('/')
+        .splitn(3, '/')
+        .nth(2)
+        .unwrap_or_default();
+    // One trigger alone: an app's that polls says it takes no deliveries. Of several, only those that do have one.
+    let several = workflow.several();
+    let found = addressed(&workflow, after, |t| match t {
+        Trigger::App(_) if !several => true,
+        t => hooked(t),
+    });
+    let Some((named, rest)) = found else {
+        return Err(problem(StatusCode::NOT_FOUND, "no such webhook"));
+    };
     // app triggers: an app's own delivery, checked against the app's signature.
-    if let Trigger::App(t) = &workflow.trigger {
-        return Err(crate::app_hooks::deliver(state, call, &record, t).await);
+    if let Trigger::App(t) = &named.trigger {
+        return Err(crate::app_hooks::deliver(state, call, &record, t, named).await);
     }
     let Trigger::Webhook {
         token,
         credential,
         allow_from,
-        ..
-    } = &workflow.trigger
+        stream,
+        idempotency,
+    } = &named.trigger
     else {
         return Err(problem(StatusCode::NOT_FOUND, "no such webhook"));
     };
@@ -137,6 +212,12 @@ async fn take(state: &State, call: &Call, hook: &str) -> Result<Taken, Answer> {
     } else {
         Value::String(String::from_utf8_lossy(&call.raw).into_owned())
     };
+    // contract: the input checked before anything runs - 422 with every problem.
+    if let Some(mut refused) = crate::contract::refused(&workflow, &value) {
+        let stamp = crate::contract::Stamp::of(&workflow, &record);
+        crate::contract::stamp(&mut refused, stamp.as_ref(), None);
+        return Err(refused);
+    }
     let shown: serde_json::Map<String, Value> = call
         .headers
         .iter()
@@ -147,12 +228,6 @@ async fn take(state: &State, call: &Call, hook: &str) -> Result<Taken, Answer> {
         })
         .map(|(k, v)| (k.clone(), Value::String(v.clone())))
         .collect();
-    let rest = call
-        .path
-        .trim_start_matches('/')
-        .splitn(3, '/')
-        .nth(2)
-        .unwrap_or_default();
     let query: serde_json::Map<String, Value> = form(&call.query)
         .into_iter()
         .filter(|(k, _)| k != "token")
@@ -164,36 +239,60 @@ async fn take(state: &State, call: &Call, hook: &str) -> Result<Taken, Answer> {
     if let (Some(claims), Some(fields)) = (claims, details.as_object_mut()) {
         fields.insert("jwt".to_owned(), claims);
     }
+    // Who sent it, when its trigger says: one sender's runs in order, gathered, one at a time (model/lane.rs).
+    let details = named.keyed(&value, runner::named_json(details, named.name.as_deref()));
+    let (stream, idempotency) = (stream.clone(), idempotency.clone());
+    let stamp = crate::contract::Stamp::of(&workflow, &record);
     Ok(Taken {
         record,
         workflow,
         value,
         details,
+        stream,
+        idempotency,
+        stamp,
     })
 }
 
 /// Kept on the workflow's topic and answered 202 at once - or, with a respond step, its run waited for and its answer
 /// given.
-async fn answered(state: &State, taken: Taken) -> Answer {
+pub(crate) async fn answered(state: &State, taken: Taken) -> Answer {
     let Taken {
         record,
         workflow,
         value,
         details,
+        stamp,
+        ..
     } = taken;
     // installation: while runs are held, nobody waits for a run - the delivery is kept, and answered at once.
     let Some(wait) = answers(&workflow.steps).filter(|_| !state.installation.is_held()) else {
-        return queue(state, &record.id, &value, &details).await;
+        let queued = crate::workflows::queued(state, &record.id, &value, &details).await;
+        let run = queued.as_ref().ok().cloned();
+        let mut answer = crate::workflows::queued_answer(state, queued);
+        crate::contract::stamp(&mut answer, stamp.as_ref(), run.as_deref());
+        return answer;
     };
     let (runs, from, run) = match started(state, &record, &value, &details).await {
         Ok(started) => started,
         Err(answer) => return answer,
     };
     let deadline = Instant::now() + wait;
-    match kept(&state.shared, &runs, from, &run, deadline).await {
+    let mut answer = match kept(
+        &state.shared,
+        &runs,
+        from,
+        &run,
+        deadline,
+        state.stopping.subscribe(),
+    )
+    .await
+    {
         Some(kept) => reply(state, &record.workspace, &kept, &run).await,
         None => answer_json(StatusCode::ACCEPTED, &json!({ "accepted": true, "run": run })),
-    }
+    };
+    crate::contract::stamp(&mut answer, stamp.as_ref(), Some(&run));
+    answer
 }
 
 /// The delivery kept, for a run its caller waits for: the runs' topic, where its runs ended before, and the run's id.
@@ -202,6 +301,17 @@ pub(crate) async fn started(
     record: &WorkflowRecord,
     value: &Value,
     details: &Value,
+) -> Result<(String, i64, String), Answer> {
+    started_with(state, record, value, details, Vec::new()).await
+}
+
+/// As [`started`], the event carrying `headers`.
+pub(crate) async fn started_with(
+    state: &State,
+    record: &WorkflowRecord,
+    value: &Value,
+    details: &Value,
+    headers: Vec<(String, Bytes)>,
 ) -> Result<(String, i64, String), Answer> {
     let runs = Topics::of(&record.id).runs;
     let id = record.id.clone();
@@ -216,24 +326,31 @@ pub(crate) async fn started(
         })
         .await
         .map_err(|e| problem(StatusCode::SERVICE_UNAVAILABLE, &e))?;
-    let run = queued(state, &record.id, value, details)
+    let run = crate::workflows::queued_with(state, &record.id, value, details, headers)
         .await
         .map_err(|e| problem(StatusCode::SERVICE_UNAVAILABLE, &e))?;
     Ok((runs, from, run))
 }
 
-/// The record of run `run`, kept on `runs` from offset `next` on; none when `deadline` comes first.
+/// The record of run `run`, kept on `runs` from offset `next` on; none when `deadline` comes first, or the studio
+/// stops (`stopping`).
 pub(crate) async fn kept(
     shared: &openduct_broker::client::Shared,
     runs: &str,
     mut next: i64,
     run: &str,
     deadline: Instant,
+    mut stopping: tokio::sync::watch::Receiver<bool>,
 ) -> Option<Value> {
     loop {
         // Waits with every other reader of the node, in one request (Shared::fetch): answered the moment a run is
         // kept, so the caller hears as soon as its run is done - not at the next look.
-        let found = match tokio::time::timeout_at(deadline.into(), shared.fetch(runs, &[(0, next)])).await {
+        let from = [(0, next)];
+        let fetched = tokio::select! {
+            fetched = tokio::time::timeout_at(deadline.into(), shared.fetch(runs, &from)) => fetched,
+            _ = stopping.wait_for(|s| *s) => return None,
+        };
+        let found = match fetched {
             Ok(Ok(fetched)) => fetched
                 .into_iter()
                 .filter(|f| f.partition == 0)
@@ -293,7 +410,8 @@ fn guarded(
     }
     let mut signed = (None, None);
     let wrong = if let Some(name) = credential {
-        let Some(credential) = state.vault.get(&record.workspace, PRODUCTION, name) else {
+        // credential sharing: a delivery acts as no one, so it is checked with no one's personal credential.
+        let Some(credential) = state.vault.usable(&record.workspace, PRODUCTION, name, None) else {
             return Err(problem(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "the workflow's credential is missing",
@@ -382,7 +500,15 @@ pub(crate) async fn reply(state: &State, workspace: &str, kept: &Value, run: &st
     if kept["status"] == "failed" {
         return problem(StatusCode::INTERNAL_SERVER_ERROR, "the workflow failed");
     }
-    let given = kept["steps"]
+    let Some(given) = given_of(kept) else {
+        return answer_json(StatusCode::ACCEPTED, &json!({ "accepted": true, "run": run }));
+    };
+    given_answer(state, workspace, given).await
+}
+
+/// What a finished run's last respond step gave.
+pub(crate) fn given_of(kept: &Value) -> Option<&Value> {
+    kept["steps"]
         .as_array()
         .and_then(|steps| {
             steps
@@ -390,10 +516,11 @@ pub(crate) async fn reply(state: &State, workspace: &str, kept: &Value, run: &st
                 .rev()
                 .find(|s| s["kind"] == "respond" && s["error"].is_null())
         })
-        .map(|s| &s["result"]);
-    let Some(given) = given else {
-        return answer_json(StatusCode::ACCEPTED, &json!({ "accepted": true, "run": run }));
-    };
+        .map(|s| &s["result"])
+}
+
+/// The answer a respond step gave, as its caller gets it: its status, headers and body - or file.
+pub(crate) async fn given_answer(state: &State, workspace: &str, given: &Value) -> Answer {
     let status = given["status"]
         .as_u64()
         .and_then(|s| u16::try_from(s).ok())
@@ -577,6 +704,35 @@ mod tests {
             steps("  - for_each:\n      items: value.a\n      steps: [{ respond: { within: 5m } }]\n"),
             Ok(Some(Duration::from_secs(300)))
         );
+    }
+
+    #[test]
+    fn each_of_several_triggers_has_its_own_address_and_one_alone_the_hook_s_too() {
+        let parse = |text: &str| openduct_flow::Workflow::parse(text).unwrap_or_else(|e| panic!("{e}"));
+        let at = |w: &openduct_flow::Workflow, rest: &str| {
+            addressed(w, rest, hooked).map(|(t, rest)| (t.name.clone().unwrap_or_default(), rest))
+        };
+        let pair = |name: &str, rest: &str| Some((name.to_owned(), rest.to_owned()));
+        // One trigger alone: the whole address after the hook is the run's path, as always.
+        let one = parse("name: W\ntrigger: webhook\n");
+        assert_eq!(at(&one, "orders/7"), pair("", "orders/7"));
+        // Two webhooks: each by its name, the rest after it the run's path; the hook alone is neither's.
+        let two = parse(
+            "name: W\ntriggers:\n  - { name: shop, webhook: {} }\n  - { name: desk, webhook: {} }\n  \
+             - { name: beat, schedule: { every: 1h } }\n",
+        );
+        assert_eq!(at(&two, "shop"), pair("shop", ""));
+        assert_eq!(at(&two, "desk/tickets/9"), pair("desk", "tickets/9"));
+        assert_eq!(at(&two, ""), None, "two webhooks: the hook alone is neither's");
+        assert_eq!(at(&two, "beat"), None, "a schedule takes no deliveries");
+        assert_eq!(at(&two, "other"), None);
+        // One webhook beside a schedule: by its name, and at the hook alone too.
+        let alone = parse(
+            "name: W\ntriggers:\n  - { name: shop, webhook: {} }\n  - { name: beat, schedule: { every: 1h } }\n",
+        );
+        assert_eq!(at(&alone, "shop/x"), pair("shop", "x"));
+        assert_eq!(at(&alone, ""), pair("shop", ""));
+        assert_eq!(at(&alone, "orders/7"), pair("shop", "orders/7"));
     }
 
     #[test]

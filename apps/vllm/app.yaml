@@ -1,0 +1,140 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# vLLM: written by hand from vLLM's own documentation (read 2026-12-19): OpenAI-Compatible Server
+# (https://docs.vllm.ai/en/latest/serving/online_serving/openai_compatible_server/: /v1/completions,
+# /v1/chat/completions, /v1/embeddings, --api-key and which paths it guards, http://localhost:8000) and Online Serving
+# (https://docs.vllm.ai/en/latest/serving/online_serving/: /version, /v1/models, /health, /tokenize, /detokenize). The
+# documentation names those last addresses without their bodies, so their shapes are from the code it is generated
+# from (vllm-project/vllm, main): entrypoints/serve/tokenize/protocol.py (TokenizeCompletionRequest, TokenizeResponse,
+# DetokenizeRequest, DetokenizeResponse), entrypoints/serve/instrumentator/basic.py and health.py, and
+# entrypoints/serve/engine/protocol.py (ModelCard, ErrorResponse). Labels are our own words.
+format: 2
+app: vllm
+name: vLLM
+category: ai
+description: "Your own vLLM server: an answer or a completion from the model it serves, embeddings, a text counted in tokens, and whether the server is up and what it serves."
+docs: "https://docs.vllm.ai/en/latest/serving/online_serving/openai_compatible_server/"
+base_url_field: url
+sign_in:
+  - id: vllm
+    label: "Your vLLM server's address"
+    fields:
+      - { name: url, label: "Its address, such as http://localhost:8000" }
+      - { name: api_key, label: "Its API key (--api-key or VLLM_API_KEY), when one is set", secret: true, optional: true }
+    headers: { Authorization: '{{ If(IsBlank(credential.api_key), Blank(), "Bearer " & credential.api_key) }}' }
+# vLLM's refusals: {error: {message, type, param, code}}.
+error: >-
+  status >= 400 && type(value) == map && has(value.error) && type(value.error) == map && has(value.error.message)
+  ? string(value.error.message) : null
+check: list_models
+default_action: chat
+actions:
+  chat:
+    label: Ask the model
+    description: "A conversation sent to the model the server serves, answered with its reply and the tokens used."
+    write: true
+    method: POST
+    path: /v1/chat/completions
+    timeout: 300
+    inputs:
+      - &model { name: model, label: "The model's name, as List models gives it (such as NousResearch/Meta-Llama-3-8B-Instruct)", required: true }
+      - { name: messages, label: "The messages so far, each a record with role (system, user, assistant) and content", required: true, kind: list }
+      - &max_tokens { name: max_tokens, label: "At most this many tokens in the reply", kind: number }
+      - &temperature { name: temperature, label: "Randomness (lower is more predictable)", kind: number }
+      - &top_p { name: top_p, label: "Top-p sampling (0 to 1)", kind: number }
+      - &stop { name: stop, label: "Stop when any of these texts appear", kind: list }
+      - { name: structured_outputs, label: "Hold the answer to a form, such as a record with choice and a list of allowed answers", kind: record }
+    send:
+      model: "{{ input.model }}"
+      messages: "{{ input.messages }}"
+      max_tokens: "{{ input.max_tokens }}"
+      temperature: "{{ input.temperature }}"
+      top_p: "{{ input.top_p }}"
+      stop: "{{ input.stop }}"
+      structured_outputs: "{{ input.structured_outputs }}"
+    output: { id: text, object: text, created: number, model: text, choices: list, usage: record }
+  complete:
+    label: Continue a text
+    description: "A text continued by the model (the completions shape), with the tokens used."
+    write: true
+    method: POST
+    path: /v1/completions
+    timeout: 300
+    inputs:
+      - *model
+      - { name: prompt, label: "The text to continue from", required: true }
+      - *max_tokens
+      - *temperature
+      - *top_p
+      - *stop
+    send:
+      model: "{{ input.model }}"
+      prompt: "{{ input.prompt }}"
+      max_tokens: "{{ input.max_tokens }}"
+      temperature: "{{ input.temperature }}"
+      top_p: "{{ input.top_p }}"
+      stop: "{{ input.stop }}"
+    output: { id: text, object: text, created: number, model: text, choices: list, usage: record }
+  embed:
+    label: Embed text
+    description: "Vectors for one text or a list of them, from a server that serves an embedding model."
+    write: true
+    method: POST
+    path: /v1/embeddings
+    timeout: 120
+    inputs:
+      - { name: model, label: "The embedding model's name, as List models gives it", required: true }
+      - { name: input, label: "The text, or a list of texts", required: true, kind: list }
+    send:
+      model: "{{ input.model }}"
+      input: "{{ input.input }}"
+    output: { object: text, data: list, model: text, usage: record }
+  tokenize:
+    label: Count a text's tokens
+    description: "A text cut into the model's tokens: how many, the most the model takes, and the tokens' ids - to check a prompt fits before it is sent."
+    method: POST
+    path: /tokenize
+    inputs:
+      - { name: prompt, label: "The text", required: true }
+      - { name: model, label: "The model's name (the served one when empty)" }
+      - { name: add_special_tokens, label: "Add the model's special tokens, such as the start token (yes when empty)", kind: boolean }
+      - { name: return_token_strs, label: "Give each token's text too", kind: boolean }
+    send:
+      model: "{{ input.model }}"
+      prompt: "{{ input.prompt }}"
+      add_special_tokens: "{{ input.add_special_tokens }}"
+      return_token_strs: "{{ input.return_token_strs }}"
+    output: { count: number, max_model_len: number, tokens: list, token_strs: list }
+  detokenize:
+    label: Turn tokens into text
+    description: "The text a list of the model's token ids stands for."
+    method: POST
+    path: /detokenize
+    inputs:
+      - { name: tokens, label: "The token ids", required: true, kind: list }
+      - { name: model, label: "The model's name (the served one when empty)" }
+    send:
+      model: "{{ input.model }}"
+      tokens: "{{ input.tokens }}"
+    output: { prompt: text }
+  list_models:
+    label: List models
+    description: "The models the server serves, each with its name and the longest text it takes, in tokens."
+    method: GET
+    path: /v1/models
+    items: value.data
+    max_pages: 1
+    output: { id: text, object: text, created: number, owned_by: text, root: text, parent: text, max_model_len: number }
+  health:
+    label: Is the server up
+    description: "Whether the server and its engine are alive. It answers with no words: up is true when it answered 200. This address asks for no key."
+    method: GET
+    path: /health
+    result: "{'up': status == 200}"
+    output: { up: boolean }
+  version:
+    label: The server's version
+    description: "The version of vLLM the server runs."
+    method: GET
+    path: /version
+    output: { version: text }

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { useEffect, useState, type FormEvent } from "react";
-import { api, setWorkspace, type Session } from "./api";
+import { api, setWorkspace, type Permission, type Provider, type Session, type Status } from "./api";
 import { Credentials } from "./Credentials";
 import { Files } from "./Files";
 import { Tables } from "./Tables"; // data tables
@@ -23,9 +23,15 @@ import { Approvals } from "./Approvals"; // approvals
 import { HoldNotice } from "./HoldNotice"; // the installation's hold
 import { ComputerSessions } from "./StepsComputer"; // computer use
 import { TabBar, useTabs } from "./Tabs";
+import { CodeStep } from "./TwoFactor"; // two-factor sign-in
 import { Templates, Workflows } from "./Workflows";
 
-type View = { kind: "loading" } | { kind: "setup"; token: boolean } | { kind: "sign-in" } | { kind: "elsewhere" } | { kind: "studio"; session: Session };
+type View =
+  | { kind: "loading" }
+  | { kind: "setup"; token: boolean }
+  | { kind: "sign-in"; status?: Status }
+  | { kind: "elsewhere" }
+  | { kind: "studio"; session: Session };
 
 export function App() {
   const [view, setView] = useState<View>({ kind: "loading" });
@@ -38,8 +44,10 @@ export function App() {
         if (status.setup) return setView({ kind: "setup", token: status.setup_token === true });
         const session = await api.session();
         if (session) return setView({ kind: "studio", session });
-        // unattended setup: a studio that takes no passwords is opened from the site it is part of.
-        setView({ kind: status.password_sign_in === false ? "elsewhere" : "sign-in" });
+        // unattended setup: a studio that takes no passwords, and offers no identity provider, is opened from the site
+        // it is part of.
+        const providers = status.providers ?? [];
+        setView(status.password_sign_in === false && providers.length === 0 ? { kind: "elsewhere" } : { kind: "sign-in", status });
       } catch (e) {
         setTrouble(e instanceof Error ? e.message : "the studio does not answer");
       }
@@ -53,7 +61,7 @@ export function App() {
     case "setup":
       return <Setup token={view.token} onDone={(session) => setView({ kind: "studio", session })} />;
     case "sign-in":
-      return <SignIn onDone={(session) => setView({ kind: "studio", session })} />;
+      return <SignIn status={view.status} onDone={(session) => setView({ kind: "studio", session })} />;
     case "elsewhere": // unattended setup
       return (
         <Card title="Sign in elsewhere">
@@ -81,7 +89,7 @@ function Card(props: { title: string; lead?: string; children: React.ReactNode }
 }
 
 /** A form that sends once, shows the server's reason when it refuses, and hands the session on. */
-function useSend(send: () => Promise<Session>, onDone: (s: Session) => void) {
+function useSend<T = Session>(send: () => Promise<T>, onDone: (s: T) => void) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const submit = async (event: FormEvent) => {
@@ -146,13 +154,49 @@ function Setup(props: { token: boolean; onDone: (s: Session) => void }) {
   );
 }
 
-function SignIn(props: { onDone: (s: Session) => void }) {
+function SignIn(props: { status?: Status; onDone: (s: Session) => void }) {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
-  const { busy, error, submit } = useSend(() => api.signIn(email, password), props.onDone);
+  // two-factor sign-in: the password was right, a code is still to come.
+  const [ticket, setTicket] = useState("");
+  const { busy, error, submit } = useSend(
+    async () => {
+      const answer = await api.signIn(email, password);
+      if ("ticket" in answer) {
+        setTicket(answer.ticket);
+        return null;
+      }
+      return answer;
+    },
+    (s) => s && props.onDone(s),
+  );
+  const providers = props.status?.providers ?? [];
+  if (ticket)
+    return (
+      <Card title="Sign in" lead="Enter the code your authenticator app shows for OpenDuct.">
+        <CodeStep ticket={ticket} onDone={props.onDone} onBack={() => setTicket("")} />
+      </Card>
+    );
+  const elsewhere = providers.filter((p) => p.kind !== "ldap");
+  const directories = providers.filter((p) => p.kind === "ldap");
+  const passwords = props.status?.password_sign_in !== false;
   return (
     <Card title="Sign in" lead="Welcome back. Sign in to your studio.">
-      <form onSubmit={submit}>
+      {elsewhere.length > 0 && (
+        <div className="providers">
+          {elsewhere.map((p) => (
+            // The provider's own page: the browser goes there, and comes back signed in.
+            <a key={p.id} className="provider" href={`/sso/${encodeURIComponent(p.id)}/start`}>
+              Sign in with {p.name}
+            </a>
+          ))}
+        </div>
+      )}
+      {directories.map((p) => (
+        <Directory key={p.id} provider={p} onDone={props.onDone} onTicket={setTicket} />
+      ))}
+      {passwords && providers.length > 0 && <p className="or">or with this studio's own password</p>}
+      {passwords && <form onSubmit={submit}>
         <label>
           E-mail address
           <input
@@ -169,8 +213,41 @@ function SignIn(props: { onDone: (s: Session) => void }) {
         <button className="primary" disabled={busy}>
           {busy ? "Signing in…" : "Sign in"}
         </button>
-      </form>
+      </form>}
     </Card>
+  );
+}
+
+/** A directory's sign-in (LDAP, Active Directory): its user name and password, checked by the directory. With
+ * two-factor sign-in on, the code is still to come (`onTicket`). */
+function Directory(props: { provider: Provider; onDone: (s: Session) => void; onTicket: (ticket: string) => void }) {
+  const [username, setUsername] = useState("");
+  const [password, setPassword] = useState("");
+  const { busy, error, submit } = useSend(
+    async () => {
+      const answer = await api.signInWith(props.provider.id, username, password);
+      if ("ticket" in answer) {
+        props.onTicket(answer.ticket);
+        return null;
+      }
+      return answer;
+    },
+    (s) => s && props.onDone(s),
+  );
+  return (
+    <form onSubmit={submit} aria-label={props.provider.name}>
+      <label>
+        <span className="label-line">
+          User name <span className="hint">{props.provider.name}</span>
+        </span>
+        <input value={username} onChange={(e) => setUsername(e.target.value)} autoComplete="username" spellCheck={false} required />
+      </label>
+      <PasswordInput label="Password" value={password} onChange={(e) => setPassword(e.target.value)} autoComplete="current-password" required />
+      {error && <p className="error">{error}</p>}
+      <button className="primary" disabled={busy}>
+        {busy ? "Signing in…" : `Sign in with ${props.provider.name}`}
+      </button>
+    </form>
   );
 }
 
@@ -253,8 +330,10 @@ function Studio(props: { session: Session; onSignedOut: () => void }) {
     choose(id);
   };
   const signOut = async () => {
-    await api.signOut().catch(() => undefined);
-    props.onSignedOut();
+    const elsewhere = await api.signOut().catch(() => null);
+    // Signed in through an identity provider that signs people out too: there next, and back to the sign-in page.
+    if (elsewhere) window.location.assign(elsewhere);
+    else props.onSignedOut();
   };
   const [chosenFold, setFolded] = useFolded();
   const narrow = useNarrow();
@@ -270,8 +349,11 @@ function Studio(props: { session: Session; onSignedOut: () => void }) {
       go("/workflows");
     }
   };
-  const role = session.workspaces.find((w) => w.id === workspace)?.role ?? "viewer";
-  const canEdit = role !== "viewer";
+  const current = session.workspaces.find((w) => w.id === workspace);
+  const role = current?.role ?? "viewer";
+  // custom roles: what the person may do here, as the studio says; a built-in role's, from older studios.
+  const may = (p: Permission) => (current?.permissions ? current.permissions.includes(p) : role !== "viewer");
+  const canEdit = may("edit_workflows");
   const tabs = useTabs(workspace);
   const here = route.id ? `/workflows/${route.id}` : `/${route.page}`;
   // What each workflow has to look at before it goes live, by id: the list's counts, read again on each move, and
@@ -336,7 +418,7 @@ function Studio(props: { session: Session; onSignedOut: () => void }) {
         onSignOut={session.embedded ? undefined : signOut}
         page={route.page}
         inWorkflow={!!route.id}
-        admin={role === "admin"}
+        admin={role === "admin" || may("manage_members") || may("read_audit")}
         canEdit={canEdit}
         folded={folded}
         narrow={narrow}
@@ -379,11 +461,11 @@ function Studio(props: { session: Session; onSignedOut: () => void }) {
 
   function page() {
     return route.page === "credentials" ? (
-        <Credentials key={workspace} canEdit={canEdit} hash={location.hash} />
+        <Credentials key={workspace} canEdit={may("edit_credentials")} hash={location.hash} workspace={workspace} />
       ) : route.page === "files" ? (
-        <Files key={workspace} canEdit={canEdit} />
+        <Files key={workspace} canEdit={may("edit_data")} />
       ) : route.page === "tables" ? ( // data tables
-        <Tables key={workspace} canEdit={canEdit} />
+        <Tables key={workspace} canEdit={may("edit_data")} />
       ) : route.page === "apps" ? ( // app generator
         <Apps key={workspace} canEdit={canEdit} />
       ) : route.page === "members" ? (

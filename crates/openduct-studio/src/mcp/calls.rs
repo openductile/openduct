@@ -31,6 +31,8 @@ pub(crate) struct Offered {
     pub active: bool,
     /// The workflow whose tool already has this name, when one does: this one is then not offered.
     pub taken_by: Option<String>,
+    /// contract: what the workflow takes and answers, when it says - its answers then say which version gave them.
+    pub contract: Option<openduct_flow::contract::Contract>,
 }
 
 /// Every workflow of the workspace offered as a tool, in the order they were made; a name used twice is the first's.
@@ -63,6 +65,7 @@ pub(crate) async fn offered(state: &State, workspace: &str) -> Vec<Offered> {
             record,
             tool,
             taken_by,
+            contract: workflow.contract,
         });
         if out.len() >= MAX_OFFERED {
             break;
@@ -80,14 +83,27 @@ pub(crate) async fn callable(state: &State, token: &McpToken) -> Vec<Offered> {
         .collect()
 }
 
-/// A tool as `tools/list` shows it.
+/// A tool as `tools/list` shows it: a workflow whose contract is not strict takes arguments it does not name too.
 pub(crate) fn listed(o: &Offered) -> Value {
+    let mut schema = o.tool.input_schema();
+    if loose(o)
+        && let Some(fields) = schema.as_object_mut()
+    {
+        fields.remove("additionalProperties");
+    }
     json!({
         "name": o.tool.name,
         "title": o.record.name,
         "description": o.tool.description,
-        "inputSchema": o.tool.input_schema(),
+        "inputSchema": schema,
     })
+}
+
+/// Whether the workflow's contract says what it takes and lets fields it does not name through (`strict: false`).
+fn loose(o: &Offered) -> bool {
+    o.contract
+        .as_ref()
+        .is_some_and(|c| !c.strict && c.input.is_some())
 }
 
 /// A tool's answer as MCP gives it: its text, and the record itself when it is one.
@@ -160,7 +176,12 @@ pub(crate) async fn call(
     token: &McpToken,
     client: &str,
 ) -> Value {
-    if let Err(why) = o.tool.check(arguments) {
+    // contract: a contract that is not strict lets fields it does not name through; the others are the tool's.
+    let fits = match o.contract.as_ref().filter(|_| loose(o)) {
+        Some(contract) => contract.check_input(arguments).map_err(|p| p.join("; ")),
+        None => o.tool.check(arguments),
+    };
+    if let Err(why) = fits {
         return failed(&format!("the arguments do not fit: {why}"));
     }
     let Some(_running) = state.mcp.start(&token.workspace) else {
@@ -183,7 +204,18 @@ pub(crate) async fn call(
         return failed("runs are on hold just now: this tool cannot run until they resume");
     }
     match run_and_wait(state, &o.record.id, &value, &details, o.tool.timeout).await {
-        Ok((_, Some(kept))) => answer_of(&kept),
+        // contract: the answer says the workflow, the version and the run that gave it.
+        Ok((run, Some(kept))) => {
+            let mut answer = answer_of(&kept);
+            let stamp = o
+                .contract
+                .as_ref()
+                .map(|_| crate::contract::meta(&o.record, &run));
+            if let (Some(stamp), Some(fields)) = (stamp, answer.as_object_mut()) {
+                fields.insert("_meta".to_owned(), stamp);
+            }
+            answer
+        }
         Ok((run, None)) => failed(&format!(
             "the workflow did not finish within {}s: its run ({run}) goes on, and its history shows how it ends",
             o.tool.timeout.as_secs()
@@ -200,7 +232,7 @@ pub(crate) async fn call(
 }
 
 /// Queues the run and reads the workflow's history until it is there: the run's id, and its record if it came in time.
-async fn run_and_wait(
+pub(crate) async fn run_and_wait(
     state: &State,
     id: &str,
     value: &Value,

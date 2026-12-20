@@ -1,0 +1,81 @@
+format: 2
+name: File each AssemblyAI transcript in Google Drive, beside the meeting's recording
+description: >-
+  When AssemblyAI finishes transcribing a recording, the transcript is read back and saved as a text file in the
+  Google Drive folder the recording sits in - named by the meeting's date and title, as "2026-12-18 Weekly sales
+  sync.txt" - with who spoke, when in the recording, and what they said, turn by turn, and a first line giving its
+  length in minutes, words and speakers. Nobody downloads, renames or drags files, and every meeting's words can
+  be searched in Drive. Whatever starts the transcription says where the file goes by adding the meeting's title,
+  date and Drive folder to the webhook address it gives AssemblyAI (...?token=...&title=Weekly%20sales%20sync&created=2026-12-18&folder=<folder id>);
+  left out, the file is named after the audio file and goes to the folder set below. A transcription that failed is
+  shown as a failed run with AssemblyAI's reason. This workflow sends nothing to a model: the recording was sent to
+  AssemblyAI by whoever started the transcription. Needs: an AssemblyAI credential called assemblyai (the same
+  account's API key), a Google Drive sign-in called google_drive, and transcriptions started with this workflow's
+  address, with its token, as their webhook_url.
+category: AI
+trigger:
+  webhook:
+    token: ""
+    # AssemblyAI tries a delivery up to ten times: one transcript is filed once.
+    idempotency: { key: "{{ value.transcript_id }}", keep: 24h }
+# What a test runs on: the notice AssemblyAI posts when a transcript is ready.
+sample:
+  transcript_id: 5552493-16d8-42d8-8feb-c2a16b56f6e8
+  status: completed
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the Drive folder for transcripts whose webhook address names none (its id, the
+      # end of its address), and what a speaker is called before their letter.
+      folder_id: '{{ "1AbCdEfGhIjKlMnOpQrStUvWxYz012345" }}'
+      speaker: '{{ "Speaker " }}'
+  - name: failed
+    if:
+      when: '{{ value.status <> "completed" }}'
+      then:
+        - name: why
+          assemblyai: { action: get_transcript, credential: assemblyai, transcript_id: "{{ transcript_id }}" }
+          on_error: continue
+        - stop: { error: '{{ "AssemblyAI could not transcribe " & transcript_id & ": " & Coalesce(steps.why.error, value.status) }}' }
+  - name: transcript
+    assemblyai: { action: get_transcript, credential: assemblyai, transcript_id: "{{ transcript_id }}" }
+    retry: { attempts: 3, wait: 30s }
+  # The meeting, as the webhook address said it - or the audio file's own name and today.
+  - name: recording
+    set:
+      title: >-
+        {{ Coalesce(trigger.query.title,
+        With({ n: DecodeUrl(Last(Split(First(Split(Coalesce(steps.transcript.audio_url, ""), "?")), "/"))) },
+        join(FirstN(Split(n, "."), Max(1, CountRows(Split(n, ".")) - 1)), ".")),
+        "Recording " & transcript_id) }}
+      created: "{{ Coalesce(trigger.query.created, format_time(now())) }}"
+      folder: "{{ Coalesce(trigger.query.folder, steps.settings.folder_id) }}"
+      utterances: "{{ Coalesce(steps.transcript.utterances, []) }}"
+      text: '{{ Coalesce(steps.transcript.text, "") }}'
+  # What the next step needs: the file's name, and how long the meeting was in words and speakers.
+  - name: file
+    set:
+      name: '{{ format_time(parse_time(steps.recording.created), "%Y-%m-%d") & " " & regex_replace(steps.recording.title, "[/\\:*?<>|]", "-") & ".txt" }}'
+      words: '{{ If(IsBlank(steps.recording.text), 0, length(split(trim(steps.recording.text), " "))) }}'
+      speakers: "{{ CountRows(unique(map(steps.recording.utterances, u -> u.speaker))) }}"
+  - name: page
+    set:
+      content: >-
+        {{ steps.recording.title & Char(10) &
+        format_time(parse_time(steps.recording.created), "%A %d %B %Y") & " - " & Text(Round(Coalesce(steps.transcript.audio_duration, 0) / 60, 0)) & " minutes, " &
+        steps.file.words & " words" & If(steps.file.speakers > 0, ", " & steps.file.speakers & " speakers", "") & Char(10) & Char(10) &
+        If(IsEmpty(steps.recording.utterances), steps.recording.text,
+        join(map(steps.recording.utterances, u -> "[" & Text(Int(u.start / 60000), "00") & ":" & Text(Mod(Int(u.start / 1000), 60), "00") & "] " &
+        steps.settings.speaker & u.speaker & ": " & u.text), Char(10) & Char(10))) }}
+  - name: filed
+    google_drive:
+      action: upload_file
+      credential: google_drive
+      content: "{{ steps.page.content }}"
+      name: "{{ steps.file.name }}"
+      folder_id: "{{ steps.recording.folder }}"
+    retry: { attempts: 3, wait: 30s }
+  - name: answered
+    respond:
+      status: 200
+      body: { transcript: "{{ transcript_id }}", file: "{{ steps.file.name }}", link: "{{ steps.filed.webViewLink }}" }

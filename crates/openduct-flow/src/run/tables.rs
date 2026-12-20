@@ -21,8 +21,10 @@ use crate::model::Tree;
 use crate::model::tables::{Filter, NewRows, Op, StateAction, StateKeys, TableAction, TableStep, Test};
 use crate::tables::{
     Access, Changes, ColumnType, MAX_CHANGED, Row, StatePlan, TableData, check_changes, check_state, coerce,
-    now_ms, row_values,
+    now_ms, row_values, vectors,
 };
+
+pub(super) mod agent_tool; // a data table an agent's model reads and writes itself
 
 /// How often a script given the state runs, at most, when other runs keep changing the same values meanwhile.
 const SCRIPT_TRIES: u32 = 10;
@@ -64,16 +66,35 @@ pub(super) async fn table_in(access: Access<'_>, step: &TableStep, env: &Env<'_>
             sort,
             limit,
             offset,
+            nearest,
+            vectors,
         } => {
             let data = read(access, &step.table).await?;
             let mut found = matching(filter, &data, env)?;
+            if let Some(n) = nearest {
+                let to = tree(&n.to, env).map_err(|e| format!("nearest.to: {e}"))?;
+                if to.is_null() {
+                    return Err(
+                        "nearest.to gave nothing: the vector to compare with, as {{ steps.vector.embedding }}"
+                            .to_owned(),
+                    );
+                }
+                let asked = vectors::Asked {
+                    column: &n.column,
+                    to: &to,
+                    limit: n.limit,
+                    min_score: n.min_score,
+                    vectors: *vectors,
+                };
+                return Ok(Value::list(vectors::nearest(&data, found, asked)?));
+            }
             sort_rows(&mut found, sort, &data)?;
             Ok(Value::list(
                 found
                     .into_iter()
                     .skip(*offset)
                     .take(*limit)
-                    .map(|(_, shown)| shown)
+                    .map(|(_, shown)| vectors::shown_with(&data, shown, *vectors))
                     .collect(),
             ))
         }
@@ -162,7 +183,16 @@ fn plan(
             updated: now,
         });
     };
-    let shown = |changes: &Changes| Value::list(changes.put.iter().map(|r| r.shown(&data.columns)).collect());
+    // The rows written, as a get gives them: without their vectors.
+    let shown = |changes: &Changes| {
+        Value::list(
+            changes
+                .put
+                .iter()
+                .map(|r| vectors::shown_with(data, r.shown(&data.columns), false))
+                .collect(),
+        )
+    };
     let mut out = Record::new();
     match action {
         TableAction::Insert(_) => {
@@ -236,7 +266,11 @@ fn plan(
             changes.delete = gone.iter().map(|(r, _)| r.id).collect();
             out.insert(
                 "rows".to_owned(),
-                Value::list(gone.into_iter().map(|(_, s)| s).collect()),
+                Value::list(
+                    gone.into_iter()
+                        .map(|(_, s)| vectors::shown_with(data, s, false))
+                        .collect(),
+                ),
             );
             return Ok((changes, Value::record(out)));
         }
@@ -320,14 +354,22 @@ fn ready(t: &Test, data: &TableData, env: &Env<'_>) -> Result<Ready, String> {
             let given = template
                 .value(env)
                 .map_err(|e| format!("where {}: {e}", t.column))?;
-            if matches!(t.op, Op::Contains | Op::StartsWith | Op::EndsWith) {
-                Value::text(crate::template::as_text(&given).to_lowercase().as_str())
-            } else {
-                coerce(kind, &given).map_err(|e| format!("where {}: {e}", t.column))?
-            }
+            typed(kind, t.op, &given).map_err(|e| format!("where {}: {e}", t.column))?
         }
     };
     Ok((t.column.clone(), t.op, kind, value))
+}
+
+/// A value a column of `kind` is compared with: of the column's type - or, for contains, starts_with and ends_with,
+/// text whatever its letters' case.
+fn typed(kind: ColumnType, op: Op, given: &Value) -> Result<Value, String> {
+    if matches!(op, Op::Contains | Op::StartsWith | Op::EndsWith) {
+        Ok(Value::text(
+            crate::template::as_text(given).to_lowercase().as_str(),
+        ))
+    } else {
+        coerce(kind, given)
+    }
 }
 
 fn empty(v: &Value) -> bool {

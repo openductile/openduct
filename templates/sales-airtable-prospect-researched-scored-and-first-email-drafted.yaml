@@ -1,0 +1,218 @@
+format: 2
+name: Research each new prospect, score the fit in Airtable and leave a first email in Gmail drafts
+description: >-
+  Add a company to your Airtable prospects table - its name and website, and the person you want to reach - and an
+  AI agent researches it on the web with Brave Search: what it does, its field, size and place, and its news of the
+  last twelve months, every fact with the page it came from. It scores from 0 to 100 how well the company fits the
+  customer you describe in the first step, says why in two lines, and writes all of it on the company's row. A
+  company that fits gets a first email of about ninety words, opening with one true thing the research found, left
+  in your Gmail drafts for you to read, change and send - nothing is sent. The model is given the company and the
+  research only: the person's name and address are added to the email afterwards, never sent to it. Needs: an Airtable credential called airtable, a
+  Brave Search credential called brave, an AI credential called model and a Gmail credential called gmail. The table
+  needs the fields Company, Website, Contact first name, Contact email, Status, Fit score, Why, What they do,
+  Industry, Size, Recent news, Sources, Email opener, Researched on and Gmail draft.
+category: Sales
+trigger:
+  airtable: { when: new_record, credential: airtable, base_id: appR4nD0mBaSe1d2, table: Prospects }
+# What a test runs on: a row as the trigger gives it.
+sample:
+  id: recP7k2mQ9xLr4sTn
+  createdTime: "2026-12-14T15:05:00.000Z"
+  fields:
+    Company: Northwind Ceramics
+    Website: https://www.northwind-ceramics.example/about
+    Contact first name: Ana
+    Contact email: ana@northwind-ceramics.example
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the same base and table as the trigger's, what you sell, and who buys it best.
+      base: '{{ "appR4nD0mBaSe1d2" }}'
+      table: '{{ "Prospects" }}'
+      we_sell: '{{ "Scheduling and online booking software for workshops and studios that teach classes" }}'
+      best_fit: >-
+        {{ "Studios, workshops and makers that run paid classes or courses - 5 to 200 people - who still take
+        bookings by phone, e-mail or a form, in Europe or North America." }}
+      # A company scoring this or more gets a first email in drafts.
+      min_score: '{{ 60 }}'
+      # Added under every first email: your name and role, as you sign.
+      sign_off: '{{ "Best regards," & Char(10) & "Your name" }}'
+  - where: "{{ Or(Not(IsBlank(fields.Company)), Not(IsBlank(fields.Website))) }}"
+  # northwind-ceramics.example from https://www.northwind-ceramics.example/about: the company's own site.
+  - name: site
+    set:
+      domain: >-
+        {{ If(IsBlank(fields.Website), "", RegexReplace(RegexReplace(Lower(TrimEnds(fields.Website)),
+        "^https?://(www\.)?", ""), "[/?#].*$", "")) }}
+  # THE AGENT: it decides what to search and read, and when it knows enough. Only the company goes to the model.
+  - name: research
+    agent:
+      credential: model
+      instructions: >-
+        You research a company for a salesperson before a first email. Search the web, read the company's own pages
+        first, then its news of the last twelve months. Keep to what the pages say: no guesses, and every fact with
+        the address it came from; answer unknown when no page says. Then score from 0 to 100 how well the company
+        fits the customer described, and say why in two short lines. Pick one specific, recent and true thing about
+        the company that a first email could open with - something it did, made, won or announced - with its source.
+      input: >-
+        {{ "Company: " & If(IsBlank(fields.Company), steps.site.domain, fields.Company) & Char(10) &
+           "Website: " & If(IsBlank(fields.Website), "not given", fields.Website) & Char(10) &
+           "We sell: " & steps.settings.we_sell & Char(10) &
+           "Our best customers: " & steps.settings.best_fit & Char(10) &
+           "Today: " & format_time(Now(), "%Y-%m-%d") }}
+      tools:
+        - think
+        - name: web_search
+          description: Web results for a search - title, address and a line of each page.
+          brave_search: { action: web_search, credential: brave, count: 8, safesearch: moderate }
+          retry: { attempts: 3, wait: 5s }
+        - name: news_search
+          description: News articles of the last twelve months for a search - title, address, date and a line of each.
+          brave_search: { action: news_search, credential: brave, count: 8, freshness: py }
+          retry: { attempts: 3, wait: 5s }
+        - name: read_page
+          description: The text of one web page, by its address.
+          parameters:
+            type: object
+            properties:
+              url: { type: string, description: "The page's address, starting with https://" }
+            required: [url]
+          http:
+            url: "{{ args.url }}"
+            response: text
+            timeout: 30s
+            sample: >-
+              Northwind Ceramics - pottery studio and shop in Leeds. Wheel-throwing and hand-building classes for
+              adults, six-week courses and one-day taster sessions; 14 teachers. New: a second studio opened in York,
+              October 2026.
+      allow: [think, web_search, news_search, read_page]
+      output:
+        schema:
+          type: object
+          properties:
+            found: { type: boolean, description: "false when the company could not be found" }
+            what_they_do: { type: string, maxLength: 500 }
+            industry: { type: string, maxLength: 80 }
+            size: { type: string, maxLength: 120, description: "people, sites or revenue, as a page says; unknown otherwise" }
+            place: { type: string, maxLength: 120 }
+            news:
+              type: array
+              maxItems: 5
+              items:
+                type: object
+                properties:
+                  what: { type: string, maxLength: 300 }
+                  date: { type: string, maxLength: 20 }
+                  source: { type: string }
+                required: [what, source]
+            score: { type: integer, minimum: 0, maximum: 100 }
+            why: { type: string, maxLength: 400 }
+            opener: { type: string, maxLength: 300, description: "one true, specific thing to open a first email with" }
+            opener_source: { type: string }
+            sources: { type: array, items: { type: string }, maxItems: 12 }
+          required: [found, what_they_do, score, why, sources]
+      max_turns: 10
+      max_tool_calls: 14
+      # What a test run plays in place of asking a model: the turns a model took on the sample row.
+      sample:
+        - calls: [{ tool: web_search, args: { q: "Northwind Ceramics pottery studio" } }]
+        - calls: [{ tool: read_page, args: { url: "https://www.northwind-ceramics.example/about" } }]
+        - calls: [{ tool: news_search, args: { q: "Northwind Ceramics" } }]
+        - says: '{"found": true, "what_they_do": "A pottery studio and shop in Leeds teaching wheel-throwing and hand-building to adults, in six-week courses and one-day taster sessions.", "industry": "Craft classes and studio", "size": "14 teachers, two studios", "place": "Leeds and York, United Kingdom", "news": [{"what": "Opened a second studio in York", "date": "2026-10", "source": "https://www.northwind-ceramics.example/news/york"}], "score": 82, "why": "Runs paid courses across two studios and takes bookings by e-mail and a form. Growing: a second studio opened in October.", "opener": "Northwind Ceramics opened a second studio in York in October.", "opener_source": "https://www.northwind-ceramics.example/news/york", "sources": ["https://www.northwind-ceramics.example/about", "https://www.northwind-ceramics.example/news/york"]}'
+    retry: { attempts: 2, wait: 1m }
+    # Research that fails is written on the row as failed; the run does not stop there.
+    on_error: continue
+  - name: result
+    set:
+      ok: '{{ And(IsBlank(steps.research.error), steps.research.json.found = true) }}'
+      score: '{{ If(IsBlank(steps.research.json.score), 0, steps.research.json.score) }}'
+      news: >-
+        {{ If(CountRows(If(IsBlank(steps.research.json.news), [], steps.research.json.news)) = 0, "Nothing in the last twelve months.",
+           Concat(steps.research.json.news, "- " & If(IsBlank(date), "", date & ": ") & what & " (" & source & ")", Char(10))) }}
+      sources: '{{ Concat(If(IsBlank(steps.research.json.sources), [], steps.research.json.sources), Value, Char(10)) }}'
+      has_address: >-
+        {{ IsMatch(If(IsBlank(fields.'Contact email'), "", TrimEnds(fields.'Contact email')), "^[^@\s]+@[^@\s]+\.[^@\s]+$") }}
+  - name: fits
+    set:
+      yes: '{{ And(steps.result.ok, steps.result.score >= steps.settings.min_score) }}'
+      status: >-
+        {{ If(Not(IsBlank(steps.research.error)), "Research failed - check by hand",
+           If(Not(steps.result.ok), "Not found on the web",
+             If(steps.result.score < steps.settings.min_score, "Researched - not a fit",
+               If(steps.result.has_address, "Researched - drafting the first email", "Researched - no contact email")))) }}
+  - name: save
+    airtable:
+      action: update_record
+      credential: airtable
+      base_id: "{{ steps.settings.base }}"
+      table: "{{ steps.settings.table }}"
+      record_id: "{{ id }}"
+      fields:
+        Status: "{{ steps.fits.status }}"
+        Fit score: "{{ If(steps.result.ok, steps.result.score, Blank()) }}"
+        Why: '{{ If(IsBlank(steps.research.json.why), If(IsBlank(steps.research.error), "", Left(steps.research.error, 500)), steps.research.json.why) }}'
+        What they do: '{{ If(IsBlank(steps.research.json.what_they_do), "", steps.research.json.what_they_do) }}'
+        Industry: '{{ If(IsBlank(steps.research.json.industry), "unknown", steps.research.json.industry) }}'
+        Size: '{{ If(IsBlank(steps.research.json.size), "unknown", steps.research.json.size) }}'
+        Recent news: "{{ Left(steps.result.news, 90000) }}"
+        Sources: "{{ Left(steps.result.sources, 90000) }}"
+        Email opener: >-
+          {{ If(IsBlank(steps.research.json.opener), "",
+             steps.research.json.opener & If(IsBlank(steps.research.json.opener_source), "", " (" & steps.research.json.opener_source & ")")) }}
+        Researched on: '{{ format_time(Now(), "%Y-%m-%d") }}'
+    retry: { attempts: 3, wait: 30s }
+  # THE FIRST EMAIL: written from the research alone, then addressed and signed here - not by the model.
+  - name: outreach
+    if:
+      when: "{{ And(steps.fits.yes, steps.result.has_address) }}"
+      then:
+        - name: write
+          ai:
+            credential: model
+            system: >-
+              You write a first email from one business to another. About ninety words. Plain and warm: no flattery,
+              no exclamation marks, no "I hope this finds you well". Open with the one specific thing given about
+              their company, in your own words, and never add a fact that is not given. Then one sentence on what we
+              do and why it could matter to them, and end with one easy question. No greeting line and no signature:
+              they are added after. The subject: under eight words, plain, no clickbait.
+            prompt: >-
+              {{ "Their company: " & If(IsBlank(fields.Company), steps.site.domain, fields.Company) & Char(10) &
+                 "What they do: " & steps.research.json.what_they_do & Char(10) &
+                 "Open with: " & If(IsBlank(steps.research.json.opener), steps.research.json.what_they_do, steps.research.json.opener) & Char(10) &
+                 "Why they could fit: " & steps.research.json.why & Char(10) &
+                 "What we sell: " & steps.settings.we_sell }}
+            schema:
+              type: object
+              properties:
+                subject: { type: string, maxLength: 80 }
+                text: { type: string, maxLength: 900 }
+              required: [subject, text]
+            max_tokens: 500
+          retry: { attempts: 2, wait: 30s }
+        - name: letter
+          set:
+            subject: >-
+              {{ If(steps.write.json.subject <> Blank(), steps.write.json.subject,
+                 "A question for " & If(IsBlank(fields.Company), steps.site.domain, fields.Company)) }}
+            text: '{{ If(steps.write.json.text <> Blank(), steps.write.json.text, steps.write.text) }}'
+        - name: draft
+          gmail:
+            action: create_draft
+            credential: gmail
+            to: "{{ TrimEnds(fields.'Contact email') }}"
+            subject: "{{ steps.letter.subject }}"
+            text: >-
+              {{ "Hi" & If(IsBlank(fields.'Contact first name'), "", " " & TrimEnds(fields.'Contact first name')) & "," &
+                 Char(10) & Char(10) & steps.letter.text & Char(10) & Char(10) & steps.settings.sign_off }}
+          retry: { attempts: 3, wait: 30s }
+        - name: drafted
+          airtable:
+            action: update_record
+            credential: airtable
+            base_id: "{{ steps.settings.base }}"
+            table: "{{ steps.settings.table }}"
+            record_id: "{{ id }}"
+            fields:
+              Status: First email in Gmail drafts
+              Gmail draft: "{{ steps.draft.id }}"
+          retry: { attempts: 3, wait: 30s }

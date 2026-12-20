@@ -45,6 +45,11 @@ resource "docker_network" "openduct" {
   name = "${var.name}-network"
 }
 
+# Everything OpenDuct keeps: its workspace (docs/workspace.md).
+resource "docker_volume" "workspace" {
+  name = "${var.name}-workspace"
+}
+# Where an earlier release of this module kept the installation: used where it is while it holds one.
 resource "docker_volume" "openduct" {
   name = "${var.name}-data"
 }
@@ -206,6 +211,10 @@ resource "docker_container" "openduct" {
     internal = 9092
     external = var.kafka_port
     ip       = "127.0.0.1"
+  }
+  volumes {
+    volume_name    = docker_volume.workspace.name
+    container_path = "/opt/openduct/workspace"
   }
   volumes {
     volume_name    = docker_volume.openduct.name

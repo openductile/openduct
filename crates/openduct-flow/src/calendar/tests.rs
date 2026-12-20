@@ -235,8 +235,14 @@ fn an_interval_stays_an_interval() {
         assert_eq!(Calendar::from_settings(settings.as_object().unwrap()), Ok(None));
     }
     let every = Workflow::parse("name: t\ntrigger:\n  schedule:\n    every: 15m\n").unwrap();
-    assert_eq!(every.trigger, Trigger::Every(Duration::from_secs(900)));
-    let runs: Vec<String> = next_runs(&every.trigger, ms("2026-11-27T10:07:00Z"), 3)
+    assert_eq!(
+        every.triggers[0].trigger,
+        Trigger::Every(Interval {
+            every: Duration::from_secs(900),
+            spread: Duration::ZERO
+        })
+    );
+    let runs: Vec<String> = next_runs(&every.triggers[0].trigger, ms("2026-11-27T10:07:00Z"), 3)
         .into_iter()
         .map(utc)
         .collect();
@@ -257,13 +263,16 @@ fn a_workflow_reads_set_times_from_its_trigger() {
         "name: t\ntrigger:\n  schedule:\n    every: weekday\n    at: '09:00'\n    timezone: Europe/London\n",
     )
     .unwrap();
-    let Trigger::Calendar(c) = &w.trigger else {
-        panic!("not set times: {:?}", w.trigger);
+    let Trigger::Calendar(c) = &w.triggers[0].trigger else {
+        panic!("not set times: {:?}", w.triggers[0].trigger);
     };
     assert_eq!(c.says(), "every weekday at 09:00 (Europe/London)");
-    assert_eq!(next_runs(&w.trigger, ms("2026-11-27T10:00:00Z"), 1).len(), 1);
+    assert_eq!(
+        next_runs(&w.triggers[0].trigger, ms("2026-11-27T10:00:00Z"), 1).len(),
+        1
+    );
     let w = Workflow::parse("name: t\ntrigger: { schedule: { cron: '30 6 * * *' } }\n").unwrap();
-    assert!(matches!(&w.trigger, Trigger::Calendar(c) if c.says() == "cron 30 6 * * * (UTC)"));
+    assert!(matches!(&w.triggers[0].trigger, Trigger::Calendar(c) if c.says() == "cron 30 6 * * * (UTC)"));
     let wrong = Workflow::parse("name: t\ntrigger: { schedule: { cron: '30 6 * *' } }\n").unwrap_err();
     assert!(
         wrong.starts_with("trigger: schedule.cron: \"30 6 * *\" has 4 fields"),
@@ -406,6 +415,8 @@ fn how_often_a_trigger_starts_runs_at_the_most() {
     let trigger = |t: serde_json::Value| {
         Workflow::from_json(&json!({ "name": "w", "trigger": t }), Some("w"))
             .unwrap()
+            .triggers
+            .remove(0)
             .trigger
     };
     assert_eq!(

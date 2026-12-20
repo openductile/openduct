@@ -1,0 +1,62 @@
+format: 2
+name: Draft a reply to a chosen email with a model in LM Studio on your laptop, left in Gmail's drafts
+description: >-
+  Pick an email - run this by hand with its id, or its link's last part - and a model running in LM Studio on your
+  own laptop drafts the reply: it answers what was asked, in the sender's language, in your tone, and marks what it
+  could not know for you to fill in. The draft is left in Gmail's Drafts, in the same conversation, with Re: before
+  the subject; nothing is sent, and you read it before it goes. Nothing leaves your machine for an outside model -
+  and even so, email addresses and phone numbers in the email are masked before the local model reads it. Needs: a
+  Gmail credential called gmail, and an LM Studio credential called lm_studio (its local server started, with a
+  model downloaded).
+category: AI
+trigger: manual
+# What a test runs on: the email chosen.
+sample:
+  message_id: 19b2c4d6e8f0a1b3
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the model, by its key in LM Studio, and how your replies should sound.
+      model: '{{ "google/gemma-3-12b" }}'
+      tone: '{{ "Friendly and brief, first names, no filler." }}'
+      sign_off: '{{ "Best, Ada" }}'
+  - name: email
+    gmail: { action: read_email_text, credential: gmail, message_id: "{{ value.message_id }}" }
+    retry: { attempts: 3, wait: 10s }
+  - name: about
+    set:
+      subject: '{{ With({ subject: Trim(Coalesce(steps.email.subject, "")) }, If(StartsWith(subject, "Re:"), subject, "Re: " & subject)) }}'
+      # The sender's address, out of "Name <address>".
+      to: '{{ Coalesce(regex_extract(steps.email.from, "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+[.][A-Za-z]{2,}"), steps.email.from) }}'
+  - name: masked
+    guard:
+      text: '{{ "Subject: " & steps.email.subject & Char(10) & Char(10) & Left(Coalesce(steps.email.text, ""), 8000) }}'
+      mask: personal
+  - name: draft
+    lm_studio:
+      action: chat
+      credential: lm_studio
+      model: "{{ steps.settings.model }}"
+      system_prompt: >-
+        {{ "You draft email replies for the person who received the email below. Write only the reply's text: no
+        subject, no notes about it. Answer what was asked, in the language of the email. Where you would need a fact
+        you do not have - a date, a price, a decision - write it in square brackets for the person to fill in, as
+        [date]. Tone: " & steps.settings.tone & " End with: " & steps.settings.sign_off }}
+      input: "{{ steps.masked.text }}"
+      temperature: 0.3
+      max_output_tokens: 700
+      store: false
+    retry: { attempts: 2, wait: 15s }
+  - name: reply
+    set:
+      text: '{{ Trim(Concat(Filter(Coalesce(steps.draft.output, []), type = "message"), content, Char(10))) }}'
+  - where: "{{ Not(IsBlank(steps.reply.text)) }}"
+  - name: saved
+    gmail:
+      action: create_draft
+      credential: gmail
+      to: "{{ steps.about.to }}"
+      subject: "{{ steps.about.subject }}"
+      text: "{{ steps.reply.text }}"
+      thread_id: "{{ steps.email.thread_id }}"
+    retry: { attempts: 3, wait: 10s }

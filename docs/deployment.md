@@ -9,13 +9,16 @@ or a small device.
 - [Running a cluster](cluster.md): several brokers, moving partitions, and what to do when a copy is lost.
 - [Logs, traces, lineage and metrics](observability.md): what a running OpenDuct writes down about itself.
 - [CI/CD for workflows](cicd.md): workflows as files in Git, checked, tested and promoted.
+- [Where OpenDuct keeps your work](workspace.md): the workspace folder, and an installation from before it.
+- [Backup and restore](backup.md): a whole installation in one file, and back on a new machine.
+- [Running OpenDuct at home](tunnels.md): webhooks, forms and chats reached from the internet through a tunnel.
 
 ## Picking a store
 
 | Where | Store | Why |
 |---|---|---|
 | Tests, development, CI | `--memory` | nothing to clean up |
-| One node that must not lose data: an edge gateway, a robot, a single server | `--data-dir /var/lib/openduct` | durable on local disk, `fsync` before every acknowledgement |
+| One node that must not lose data: an edge gateway, a robot, a single server | its workspace (`/opt/openduct/workspace` unless `--workspace` says), or `--data-dir /var/lib/openduct` as before | durable on local disk, `fsync` before every acknowledgement; [backed up](backup.md) whole |
 | Several brokers sharing one log, so losing one loses nothing | `--data-dir` and `--brokers` (see [A cluster](cluster.md#a-cluster)) | a write is acknowledged once most brokers have it on disk; the cluster carries on while most brokers are up |
 
 ## A single node
@@ -24,7 +27,7 @@ or a small device.
 
 ```sh
 openduct start \
-  --data-dir /var/lib/openduct \
+  --workspace /opt/openduct/workspace \
   --studio-listen 0.0.0.0:5480 --studio-host flows.example.com \
   --studio-tls-cert /etc/openduct/studio.pem --studio-tls-key /etc/openduct/studio.key
 ```
@@ -49,7 +52,9 @@ address clients can reach.
 The studio's own settings: `--studio-listen` (`127.0.0.1:5480` unless set), `--studio-host` (the names it answers
 to), `--studio-url` (the address people reach it by), `--studio-tls-cert` and `--studio-tls-key`
 ([the studio over HTTPS](security.md#the-studio-over-https)), `--trusted-proxy`, and what runs keep (`--keep-runs`,
-[runs](studio/runs.md)). `openduct start --help` lists them all.
+[runs](studio/runs.md)). `openduct start --help` lists them all. Everything it keeps is in its workspace
+([where OpenDuct keeps your work](workspace.md)); `--backup-every 1d` backs it up every day
+([backup and restore](backup.md)).
 
 ### As a systemd service
 
@@ -61,7 +66,8 @@ Wants=network-online.target
 
 [Service]
 User=openduct
-Environment=OPENDUCT_DATA_DIR=/var/lib/openduct
+Environment=OPENDUCT_WORKSPACE=/opt/openduct/workspace
+Environment=OPENDUCT_BACKUP_EVERY=1d
 Environment=OPENDUCT_STUDIO_LISTEN=0.0.0.0:5480
 Environment=OPENDUCT_STUDIO_HOSTS=flows.example.com
 Environment=OPENDUCT_STUDIO_TLS_CERT=/etc/openduct/studio.pem
@@ -96,7 +102,7 @@ WantedBy=multi-user.target
 
   | Tag | What it has | Pick it when |
   |---|---|---|
-  | `<version>`, `latest` | OpenDuct, with Python 3 (and venv) and Node.js (and npm) for [code steps](studio/code-steps.md) that run on them and the packages they name, kept under `/data/packages` | Workflows use packages from PyPI or npm, or might |
+  | `<version>`, `latest` | OpenDuct, with Python 3 (and venv) and Node.js (and npm) for [code steps](studio/code-steps.md) that run on them and the packages they name, kept in the workspace's `data/packages` | Workflows use packages from PyPI or npm, or might |
   | `<version>-slim`, `latest-slim` | OpenDuct alone: built-in JavaScript and Python steps only, about 180 MB smaller | Nothing needs a package: a broker, pipelines, workflows without `runtime` |
 
   `docker build --target slim` builds the slim one from this repository. A code step on the machine's interpreters
@@ -105,6 +111,9 @@ WantedBy=multi-user.target
   either is missing - Docker Desktop on macOS, for one, whose Linux kernel is built without Landlock - such steps do
   not run unless the admin allows them with `--allow-unconfined-code-steps`, and then they can read OpenDuct's own
   files; an installation started with `--installation-token-file` refuses that setting.
+- **Where it keeps its work.** The image keeps its workspace in the volume at `/opt/openduct/workspace`; a volume
+  an earlier image used at `/data` is used where it is while it is mounted there. The Kubernetes manifest and the
+  chart keep `/data` as before ([workspace](workspace.md#in-a-container-on-a-server-on-kubernetes)).
 - **One machine on a cloud**: the OpenTofu modules `deploy/opentofu/aws-vm`, `gcp-vm` and `azure-vm` start Debian
   with the released program as a systemd service, every port closed but to the addresses given
   ([their README](../deploy/opentofu/README.md)).
@@ -115,7 +124,9 @@ OpenDuct reads no secret from the environment: an environment variable is seen b
 in crash reports and in `docker inspect`. Each secret is a file instead - the cluster secret
 (`--cluster-secret-file`), tiered storage's keys (`--tier-s3-access-key-file`, `--tier-s3-secret-key-file`; or a
 role on AWS, which needs none), TLS keys, the users file, a client's `--password-file`, the studio's admin token
-and key (`--admin-token-file`, `--studio-key-file`: [unattended setup](studio/unattended-setup.md)). Docker and
+and key (`--admin-token-file`, `--studio-key-file`: [unattended setup](studio/unattended-setup.md)), and the identity
+providers' client secrets, bind passwords and keys that `--sign-in-file` names
+([signing in with an identity provider](studio/sign-in.md)). Docker and
 Kubernetes give secrets as files under `/run/secrets` (see `deploy/compose` and `deploy/kubernetes`). A pipeline's
 secrets are the studio's credentials, or on the command line a secrets file only its owner may read
 ([connectors](connectors.md)).
@@ -217,7 +228,8 @@ the brokers: a node asked to stop hands its partitions over first, so restarting
 without a leader, and the studio keeps answering on the other nodes.
 
 1. Stop one node (SIGTERM, and give it 30 seconds).
-2. Start it again with the new release: same data directory, same settings.
+2. Start it again with the new release: same workspace (or data directory), same settings. On one node, an
+   `openduct backup` first keeps the way back open whatever happens ([backup and restore](backup.md)).
 3. Wait until `openduct health --ready` says yes on it - joined, every partition it holds led and level - then the
    next node.
 

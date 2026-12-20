@@ -85,6 +85,7 @@ export const STORES: StoreLook[] = [
   { id: "pinecone", name: "Pinecone", holder: "Index", placeholder: "doc-pieces", hint: "Small letters, digits and -, at most 45." },
   { id: "redis", name: "Redis", holder: "Index", placeholder: "doc_pieces", hint: "Redis 8 or Redis Stack: the pieces' keys begin with the index's name." },
   { id: "mongodb", name: "MongoDB Atlas", holder: "Collection", placeholder: "shop.pieces", hint: "database.collection; its vector search index is vector_index unless named." },
+  { id: "supabase", name: "Supabase", holder: "Table", placeholder: "documents", hint: "A table with content, metadata and embedding, and its search function (match_ and the table's name unless named): made once in Supabase's SQL editor." },
   { id: "memory", name: "This run's memory", holder: "Collection", placeholder: "default", hint: "Kept for this run only, for small sets and trying a workflow out: gone when the run ends." },
 ];
 
@@ -98,7 +99,8 @@ export function storeOf(fields: Fields, kindOfCredential: (name: string) => stri
 function TableFields({ fields, set, setBody }: { fields: Fields; set: Put; setBody: (v: unknown) => void }) {
   const credentials = useContext(CredentialsContext);
   const store = storeOf(fields, (name) => credentials.find((c) => c.name === name)?.kind);
-  const holderField = store.id === "postgres" ? "table" : "collection";
+  const tables = store.id === "postgres" || store.id === "supabase";
+  const holderField = tables ? "table" : "collection";
   const name = String(fields.table ?? fields.collection ?? "");
   const choose = (id: string) => {
     const next: Fields = { ...fields, store: id };
@@ -107,7 +109,8 @@ function TableFields({ fields, set, setBody }: { fields: Fields; set: Put; setBo
     delete next.collection;
     delete next.namespace;
     delete next.index;
-    if (kept) next[id === "postgres" ? "table" : "collection"] = kept;
+    delete next.function;
+    if (kept) next[id === "postgres" || id === "supabase" ? "table" : "collection"] = kept;
     // A credential is of its store's kind: another store's is let go.
     const had = credentials.find((c) => c.name === fields.credential)?.kind;
     if (id === "memory" || (had !== undefined && had !== id)) delete next.credential;
@@ -135,13 +138,16 @@ function TableFields({ fields, set, setBody }: { fields: Fields; set: Put; setBo
           Nearness
           <select value={String(fields.distance ?? "cosine")} onChange={(e) => set("distance", e.target.value === "cosine" ? undefined : e.target.value)}>
             <option value="cosine">cosine</option>
-            <option value="l2">distance (L2)</option>
+            {store.id !== "supabase" && <option value="l2">distance (L2)</option>}
             <option value="inner_product">inner product</option>
           </select>
         </label>
       </div>
       {store.id === "pinecone" && (
         <Text label="Namespace" value={String(fields.namespace ?? "")} onChange={(v) => set("namespace", v || undefined)} placeholder="the default" />
+      )}
+      {store.id === "supabase" && (
+        <Text label="Search function" value={String(fields.function ?? "")} onChange={(v) => set("function", v || undefined)} placeholder={`match_${name || "documents"}`} />
       )}
       {store.id === "mongodb" && (
         <Text label="Vector search index" value={String(fields.index ?? "")} onChange={(v) => set("index", v || undefined)} placeholder="vector_index" />
@@ -160,8 +166,9 @@ export function EmbedFields({ fields, set, what }: { fields: Fields; set: Put; w
   );
 }
 
-/** How many to find, which metadata they hold, how near they must be, and an optional rerank model. */
-function SearchFields({ fields, set, k }: { fields: Fields; set: Put; k: number }) {
+/** How many to find, which metadata they hold, how near they must be, and an optional rerank model; with a query, a
+ * model that rewords it and one that cuts the passages to what answers (on a search, its own credential and model). */
+function SearchFields({ fields, set, setBody, k, ownModel = false }: { fields: Fields; set: Put; setBody: (v: unknown) => void; k: number; ownModel?: boolean }) {
   const rerank = (fields.rerank ?? undefined) as { model?: string } | undefined;
   const filter = fields.filter && typeof fields.filter === "object" ? (fields.filter as Record<string, string>) : {};
   return (
@@ -178,6 +185,39 @@ function SearchFields({ fields, set, k }: { fields: Fields; set: Put; k: number 
       </label>
       {rerank !== undefined && (
         <Text label="Rerank model" value={String(rerank.model ?? "")} onChange={(v) => set("rerank", { ...rerank, model: v })} placeholder="the model's name" />
+      )}
+      {!("vector" in fields) && <Helpers fields={fields} set={set} setBody={setBody} ownModel={ownModel} />}
+    </>
+  );
+}
+
+/** A model that words the question other ways, each searched too, and one that cuts each passage to what answers. */
+function Helpers({ fields, set, setBody, ownModel }: { fields: Fields; set: Put; setBody: (v: unknown) => void; ownModel: boolean }) {
+  const helped = Number(fields.queries ?? 0) > 0 || fields.compress === true;
+  // One change for all: a search no model helps any more keeps no model's settings.
+  const setHelp = (name: string, v: unknown) => {
+    const next: Fields = { ...fields, [name]: v };
+    if (v === undefined) delete next[name];
+    if (!(Number(next.queries ?? 0) > 0 || next.compress === true) && ownModel) {
+      delete next.model_with;
+      delete next.model;
+    }
+    setBody(next);
+  };
+  return (
+    <>
+      <div className="row">
+        <NumberField label="Other wordings" value={fields.queries} min={0} max={5} hint="a model rewords the question" onChange={(v) => setHelp("queries", v || undefined)} />
+      </div>
+      <label className="check">
+        <input type="checkbox" checked={fields.compress === true} onChange={(e) => setHelp("compress", e.target.checked || undefined)} />
+        Cut each passage to the sentences that answer (a model reads them)
+      </label>
+      {helped && ownModel && (
+        <div className="row top">
+          <Picker label="Model's credential" kinds={["ai"]} value={String(fields.model_with ?? "")} optional="the embedding credential's" onChange={(v) => set("model_with", v || undefined)} />
+          <Text label="Model" value={String(fields.model ?? "")} onChange={(v) => set("model", v || undefined)} placeholder="the model that rewords and cuts" />
+        </div>
       )}
     </>
   );
@@ -238,7 +278,7 @@ function SplitBody({ fields, set, setBody }: { fields: Fields; set: Put; setBody
 
 const ACTION_FIELDS: Record<string, string[]> = {
   add: ["pieces", "embeddings", "create", "dimensions", "replace"],
-  search: ["query", "vector", "top_k", "filter", "min_score", "rerank"],
+  search: ["query", "vector", "top_k", "filter", "min_score", "rerank", "queries", "compress", "model_with", "model"],
   delete: ["source"],
 };
 
@@ -282,7 +322,7 @@ function StoreBody({ fields, set, setBody }: { fields: Fields; set: Put; setBody
       {action === "search" && (
         <>
           <Text label="Find pieces about" value={String(fields.query ?? "")} onChange={(v) => set("query", v)} wide />
-          <SearchFields fields={fields} set={set} k={5} />
+          <SearchFields fields={fields} set={set} setBody={setBody} k={5} ownModel />
         </>
       )}
       {action === "delete" && <Expr label="Document (or a list of them)" value={String(fields.source ?? "")} onChange={(v) => set("source", v)} />}
@@ -301,7 +341,7 @@ function AskBody({ fields, set, setBody }: { fields: Fields; set: Put; setBody: 
         <Picker label="Answer from" kinds={["ai"]} optional="optional" value={String(fields.answer_with ?? "")} onChange={(v) => set("answer_with", v || undefined)} />
         <ModelPicker credential={answering} value={String(fields.model ?? "")} onChange={(v) => set("model", v || undefined)} />
       </div>
-      <SearchFields fields={fields} set={set} k={4} />
+      <SearchFields fields={fields} set={set} setBody={setBody} k={4} />
       <Area label="Instructions" hint="optional: how to answer, beside using the passages only" value={String(fields.instructions ?? "")} onChange={(v) => set("instructions", v || undefined)} />
       <div className="row">
         <Text label="When nothing is found" value={String(fields.no_answer ?? "")} onChange={(v) => set("no_answer", v || undefined)} placeholder="No passage of the documents answers this question." wide />

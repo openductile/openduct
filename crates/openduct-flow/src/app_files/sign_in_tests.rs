@@ -692,3 +692,85 @@ fn a_sign_in_may_give_the_vendor_a_redirect_uri_of_its_own() {
     );
     assert!(e.contains("only a person's sign-in"), "{e}");
 }
+
+/// A vendor that names the client's id its own way (TikTok's `client_key`), where a person signs in and at its
+/// token address, and takes its scopes joined by commas (one entry).
+const CLIP: &str = r#"
+app: clip_test
+name: Clip
+hosts: [open.clip.example, www.clip.example]
+base_url: https://open.clip.example
+sign_in:
+  - id: clip_test
+    label: Connect Clip
+    oauth2:
+      authorize: https://www.clip.example/v2/auth/authorize/
+      token: https://open.clip.example/v2/oauth/token/
+      scopes: ["user.info.basic,video.publish"]
+      client_id_name: client_key
+    headers: { Authorization: "Bearer {{ credential.access_token }}" }
+actions:
+  me: { label: Me, method: GET, path: /v2/user/info/ }
+"#;
+
+#[test]
+fn a_client_id_under_the_vendor_s_own_name_goes_where_a_person_signs_in_and_to_the_token_address() {
+    let app = AppDef::parse(CLIP, "clip.yaml").unwrap();
+    let sign_in = app.sign_in("clip_test").unwrap();
+    let o = sign_in.oauth2.as_ref().unwrap();
+    assert!(o.own_client);
+    let c = credential("clip_test", &[("client_id", "ck1"), ("client_secret", "cs1")]);
+    let url = oauth::authorize_url(
+        o,
+        &c,
+        "ck1",
+        "https://flows.example.com/oauth/callback",
+        "s",
+        "ch",
+    )
+    .unwrap();
+    assert!(
+        url.starts_with("https://www.clip.example/v2/auth/authorize/?response_type=code&client_key=ck1&"),
+        "{url}"
+    );
+    assert!(!url.contains("client_id="), "{url}");
+    assert!(url.contains("scope=user.info.basic%2Cvideo.publish"), "{url}");
+    let r = oauth::exchange(
+        o,
+        &c,
+        "ck1",
+        "cs1",
+        "code-1",
+        "https://flows.example.com/oauth/callback",
+        "v",
+    )
+    .unwrap();
+    let body = body_of(&r);
+    assert!(
+        body.contains("client_key=ck1") && body.contains("client_secret=cs1"),
+        "{body}"
+    );
+    assert!(!body.contains("client_id="), "{body}");
+    let mut connected = c.clone();
+    connected
+        .fields
+        .insert("refresh_token".to_owned(), "r1".to_owned());
+    let body = body_of(&oauth::refresh(sign_in, &connected, None).unwrap());
+    assert!(
+        body.contains("grant_type=refresh_token")
+            && body.contains("refresh_token=r1")
+            && body.contains("client_key=ck1"),
+        "{body}"
+    );
+    // Only a name, and only where the client goes in the form.
+    for (from, to) in [
+        ("client_id_name: client_key\n", "client_id_name: \"client key\"\n"),
+        (
+            "client_id_name: client_key\n",
+            "client_id_name: client_key\n      client_auth: basic\n",
+        ),
+    ] {
+        let e = AppDef::parse(&CLIP.replace(from, to), "clip.yaml").err().unwrap();
+        assert!(e.contains("client_id_name"), "{e}");
+    }
+}

@@ -80,6 +80,7 @@ export function McpSettings(props: { workspace: string; onGo: (path: string) => 
                   <span>{t.name}</span> <code className="hint">…{t.hint}</code>{" "}
                   <span className="hint">
                     {t.tools ? t.tools.map(named).join(", ") : "every tool"}, {t.per_minute} a minute
+                    {t.workflows === "run" ? ", sees and runs workflows" : t.workflows === "read" ? ", sees workflows" : ""}
                   </span>
                   {server.manage && (
                     <button
@@ -130,12 +131,13 @@ function NewToken(props: { tools: McpServerInfo["tools"]; onMade: (t: McpToken) 
   const [every, setEvery] = useState(true);
   const [chosen, setChosen] = useState<string[]>([]);
   const [perMinute, setPerMinute] = useState(60);
+  const [workflows, setWorkflows] = useState<"" | "read" | "run">(""); // beside the tools: the workflows themselves
   const [note, setNote] = useState("");
   const submit = async (e: FormEvent) => {
     e.preventDefault();
     setNote("");
     try {
-      const t = await api.issueMcpToken({ name: name.trim(), tools: every ? null : chosen, per_minute: perMinute });
+      const t = await api.issueMcpToken({ name: name.trim(), tools: every ? null : chosen, per_minute: perMinute, ...(workflows ? { workflows } : {}) });
       setName("");
       setChosen([]);
       props.onMade(t);
@@ -161,6 +163,17 @@ function NewToken(props: { tools: McpServerInfo["tools"]; onMade: (t: McpToken) 
             {t.name}
           </label>
         ))}
+      <label
+        className="narrow"
+        title="Beside the tools: whether the assistant may also list the workflows this token reaches, read one, try it in a test run that sends nothing and read its runs - or run one that is on, for real."
+      >
+        Workflows
+        <select aria-label="Workflows themselves" value={workflows} onChange={(e) => setWorkflows(e.target.value as "" | "read" | "run")}>
+          <option value="">only as tools</option>
+          <option value="read">see and try</option>
+          <option value="run">see, try and run</option>
+        </select>
+      </label>
       <label className="narrow">
         A minute
         <input type="number" min={1} max={1000} aria-label="Requests a minute" value={perMinute} onChange={(e) => setPerMinute(Number(e.target.value))} />

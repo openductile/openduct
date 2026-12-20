@@ -13,6 +13,7 @@ import { api, type Definition, type Run, type Step } from "../api";
 import { names } from "../Steps";
 import { partsOf } from "./Output";
 import { listAt, type StepPath } from "./paths";
+import { triggersOf } from "../triggers"; // several triggers
 
 /** A box a field may be put in: one of text. */
 export type Box = HTMLInputElement | HTMLTextAreaElement;
@@ -140,8 +141,12 @@ export function triggerShape(trigger: unknown): Record<string, unknown> {
   switch (kind) {
     case "webhook":
       return { trigger: "webhook", method: "POST", path: "/", query: {}, headers: { "content-type": "application/json" }, at };
-    case "schedule":
-      return { trigger: "schedule", at, slot: at };
+    case "schedule": {
+      // A give or take: the time each run was planned for, too.
+      const spread = (trigger as { schedule?: { spread?: unknown } }).schedule?.spread;
+      const planned = typeof spread === "string" && spread.trim() ? { planned_at: "2026-11-16T09:37:12Z", planned: "2026-11-16T09:37:12Z" } : {};
+      return { trigger: "schedule", at, slot: at, ...planned };
+    }
     case "topic":
       return { trigger: "topic", topic: "orders", partition: 0, offset: 42, key: "A-100" };
     case "chat": // chat trigger
@@ -254,7 +259,12 @@ export function InputPane(props: {
   const loop = loopOf(props.definition, props.at, { value: props.input, steps: results });
   // How the last preview or run really started, once there is one; until then, what a real run gives.
   const real = props.run?.trigger;
-  const trigger = real && typeof real === "object" ? real : triggerShape(props.definition.trigger);
+  // several triggers: each one's name, and the fields each one's own sample has.
+  const all = triggersOf(props.definition);
+  const triggerNames = all.map((t) => t.name).filter((n): n is string => !!n);
+  const first = all[0];
+  const trigger = real && typeof real === "object" ? real : { ...triggerShape(first?.trigger), ...(first?.name ? { name: first.name } : {}) };
+  const samples = triggerNames.length > 1 ? all.filter((t) => t.name && t.sample !== undefined && t.sample !== null) : [];
 
   const pick = (path: string) => {
     const box = props.box.current;
@@ -273,7 +283,9 @@ export function InputPane(props: {
   const missing: string[] = [];
   for (const ref of textsOf(props.step).flatMap(namedIn)) {
     let why = "";
-    if (ref.base === "value" && props.input !== undefined && !lookup(props.input, ref.path).found) why = "is not in what the trigger gave";
+    // Of several triggers, a field another one's sample has is that one's: not missing.
+    const elsewhere = samples.some((t) => lookup(t.sample, ref.path).found);
+    if (ref.base === "value" && props.input !== undefined && !lookup(props.input, ref.path).found && !elsewhere) why = "is not in what the trigger gave";
     if (ref.base === "item" && loop.item !== undefined && !lookup(loop.item, ref.path).found) why = "is not in the list's first item";
     if (ref.base === "steps") {
       const [name, ...rest] = ref.path;
@@ -307,10 +319,16 @@ export function InputPane(props: {
           <Root name="value" what="the record it started with" pick={pick} />
         </div>
         {props.input === undefined ? (
-          <p className="hint">Preview to see what the trigger really gives.</p>
+          samples.length === 0 && <p className="hint">Preview to see what the trigger really gives.</p>
         ) : (
           <Fields data={props.input} path="value" pick={pick} />
         )}
+        {samples.map((t) => (
+          <div key={t.name} className="input-step">
+            <p className="hint">As {t.name} gives it (its sample):</p>
+            <Fields data={t.sample} path="value" pick={pick} />
+          </div>
+        ))}
       </div>
 
       {loop.in && (
@@ -340,6 +358,11 @@ export function InputPane(props: {
         <Root name="trigger" what="how the run started" pick={pick} />
         <Fields data={trigger} path="trigger" pick={pick} />
         <p className="hint">{real ? "What it really gave." : "As a real run gives it."}</p>
+        {triggerNames.length > 1 && (
+          <p className="hint">
+            <code>trigger.name</code> says which started the run: {triggerNames.join(", ")}.
+          </p>
+        )}
       </div>
 
       <div className="input-part">

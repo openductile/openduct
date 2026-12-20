@@ -49,6 +49,8 @@ pub struct Input {
     pub required: bool,
     /// The only values it may have, when it lists them.
     pub choices: Vec<Json>,
+    /// What its text must look like, beside its type: a date and time, a time zone... ([`crate::contract`]).
+    pub format: Option<crate::contract::Format>,
 }
 
 /// What an input holds, by its JSON Schema type.
@@ -118,17 +120,18 @@ fn description(value: Option<&Json>, at: &str) -> Result<Option<String>, String>
     }
 }
 
-/// A workflow's `tool:` setting, read: none when it has none. A workflow started by a topic or by another's failure
-/// reads its events from there, where a call cannot reach: it is not offered as a tool.
+/// A workflow's `tool:` setting, read: none when it has none. A workflow started only by a topic or by another's
+/// failure reads its events from there, where a call cannot reach: it is not offered as a tool. One with several
+/// triggers reads its own topic too, whatever they are, so a call reaches it.
 pub(crate) fn offered(
     value: Option<&Json>,
     workflow: &str,
-    trigger: &crate::model::Trigger,
+    triggers: &[crate::model::Named],
 ) -> Result<Option<Tool>, String> {
-    use crate::model::Trigger;
+    let apart = |t: &crate::model::Named| t.name.is_none() && t.trigger.reads_apart();
     match value {
         None | Some(Json::Null) => Ok(None),
-        Some(_) if matches!(trigger, Trigger::Topic { .. } | Trigger::Failed { .. }) => Err(
+        Some(_) if triggers.iter().any(apart) => Err(
             "tool: a workflow started by a topic or by another's failure is not offered as a tool: start it by \
              hand, by a webhook or on a schedule"
                 .to_owned(),
@@ -193,80 +196,125 @@ impl Tool {
 
     /// The JSON Schema of its arguments, as MCP lists a tool's `inputSchema`: an object of the inputs, no others.
     pub fn input_schema(&self) -> Json {
-        let mut properties = Map::new();
-        for input in &self.inputs {
-            let mut p = Map::new();
-            p.insert("type".to_owned(), json!(input.kind.schema_type()));
-            if let Some(d) = &input.description {
-                p.insert("description".to_owned(), json!(d));
-            }
-            if !input.choices.is_empty() {
-                p.insert("enum".to_owned(), Json::Array(input.choices.clone()));
-            }
-            properties.insert(input.name.clone(), Json::Object(p));
-        }
-        let required: Vec<&str> = self
-            .inputs
-            .iter()
-            .filter(|i| i.required)
-            .map(|i| i.name.as_str())
-            .collect();
-        let mut schema = json!({ "type": "object", "properties": properties, "additionalProperties": false });
-        if !required.is_empty()
-            && let Some(fields) = schema.as_object_mut()
-        {
-            fields.insert("required".to_owned(), json!(required));
-        }
-        schema
+        schema_of(&self.inputs, true)
     }
 
     /// Whether a call's arguments are what the tool takes: a record of its inputs, those required among them, each
-    /// of its type (and one of its choices, when it lists them). What is wrong, in words a model can correct.
+    /// of its type (and format, and one of its choices, when it says them). What is wrong, in words a model can
+    /// correct.
     pub fn check(&self, arguments: &Json) -> Result<(), String> {
-        let none = Map::new();
-        let given = match arguments {
-            Json::Null => &none,
-            Json::Object(m) => m,
-            _ => return Err("the arguments are a record of named values".to_owned()),
-        };
-        if let Some(unknown) = given.keys().find(|k| !self.inputs.iter().any(|i| &i.name == *k)) {
-            let known: Vec<&str> = self.inputs.iter().map(|i| i.name.as_str()).collect();
-            return Err(if known.is_empty() {
-                format!("{unknown}: this tool takes no arguments")
-            } else {
-                format!("{unknown}: not an argument of this tool ({})", known.join(", "))
-            });
+        let problems = problems(&self.inputs, arguments, true, "this tool");
+        if problems.is_empty() {
+            Ok(())
+        } else {
+            Err(problems.join("; "))
         }
-        for input in &self.inputs {
-            match given.get(&input.name) {
-                None | Some(Json::Null) if input.required => {
-                    return Err(format!("{}: it is needed", input.name));
-                }
-                None | Some(Json::Null) => {}
-                Some(v) if !input.kind.holds(v) => {
-                    return Err(format!(
-                        "{}: a value of type {}",
-                        input.name,
-                        input.kind.schema_type()
-                    ));
-                }
-                Some(v) if !input.choices.is_empty() && !input.choices.contains(v) => {
-                    let shown: Vec<String> = input.choices.iter().map(Json::to_string).collect();
-                    return Err(format!("{}: one of {}", input.name, shown.join(", ")));
-                }
-                Some(_) => {}
-            }
-        }
-        Ok(())
     }
 }
 
+/// The JSON Schema of a record of `fields`: closed, no others are allowed.
+pub(crate) fn schema_of(fields: &[Input], closed: bool) -> Json {
+    let mut properties = Map::new();
+    for input in fields {
+        let mut p = Map::new();
+        p.insert("type".to_owned(), json!(input.kind.schema_type()));
+        if let Some(d) = &input.description {
+            p.insert("description".to_owned(), json!(d));
+        }
+        if let Some(f) = input.format {
+            p.insert("format".to_owned(), json!(f.schema_name()));
+        }
+        if !input.choices.is_empty() {
+            p.insert("enum".to_owned(), Json::Array(input.choices.clone()));
+        }
+        properties.insert(input.name.clone(), Json::Object(p));
+    }
+    let required: Vec<&str> = fields
+        .iter()
+        .filter(|i| i.required)
+        .map(|i| i.name.as_str())
+        .collect();
+    let mut schema = json!({ "type": "object", "properties": properties });
+    if let Some(o) = schema.as_object_mut() {
+        if closed {
+            o.insert("additionalProperties".to_owned(), json!(false));
+        }
+        if !required.is_empty() {
+            o.insert("required".to_owned(), json!(required));
+        }
+    }
+    schema
+}
+
+/// What is wrong with `given` for `fields`: each problem in words the caller can correct - fields not named (when
+/// `closed`), those needed and missing, and each of the wrong type, format or choice. `what` is what takes them.
+pub(crate) fn problems(fields: &[Input], given: &Json, closed: bool, what: &str) -> Vec<String> {
+    let none = Map::new();
+    let given = match given {
+        Json::Null => &none,
+        Json::Object(m) => m,
+        _ if what == "this tool" => return vec!["the arguments are a record of named values".to_owned()],
+        _ => return vec!["the input is a record of named fields".to_owned()],
+    };
+    let mut out = Vec::new();
+    if closed {
+        let known: Vec<&str> = fields.iter().map(|i| i.name.as_str()).collect();
+        let (one, takes) = if what == "this tool" {
+            ("an argument of", "takes no arguments")
+        } else {
+            ("a field", "takes no input")
+        };
+        for unknown in given.keys().filter(|k| !known.contains(&k.as_str())) {
+            out.push(if known.is_empty() {
+                format!("{unknown}: {what} {takes}")
+            } else if what == "this tool" {
+                format!("{unknown}: not {one} {what} ({})", known.join(", "))
+            } else {
+                format!("{unknown}: not {one} {what} takes ({})", known.join(", "))
+            });
+        }
+    }
+    for input in fields {
+        match given.get(&input.name) {
+            None | Some(Json::Null) if input.required => out.push(format!("{}: it is needed", input.name)),
+            None | Some(Json::Null) => {}
+            Some(v) => {
+                if let Some(why) = input.wrong(v) {
+                    out.push(format!("{}: {why}", input.name));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Whether `name` may name an input, a field or an outcome: letters, digits and `_`, starting with a letter.
+pub(crate) fn field_name_ok(name: &str) -> bool {
+    name.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && name.len() <= 64
+}
+
 impl Input {
-    fn read(name: &str, value: &Json) -> Result<Self, String> {
-        if !name.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
-            || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-            || name.len() > 64
+    /// What is wrong with a value given for it: its type, its format or its choices; none when it fits.
+    pub(crate) fn wrong(&self, value: &Json) -> Option<String> {
+        if !self.kind.holds(value) {
+            return Some(format!("a value of type {}", self.kind.schema_type()));
+        }
+        if let Some(f) = self.format
+            && !f.holds(value)
         {
+            return Some(f.said().to_owned());
+        }
+        if !self.choices.is_empty() && !self.choices.contains(value) {
+            let shown: Vec<String> = self.choices.iter().map(Json::to_string).collect();
+            return Some(format!("one of {}", shown.join(", ")));
+        }
+        None
+    }
+
+    pub(crate) fn read(name: &str, value: &Json) -> Result<Self, String> {
+        if !field_name_ok(name) {
             return Err("an input's name is letters, digits and '_', starting with a letter".to_owned());
         }
         let types = "string, number, integer, boolean, array or object";
@@ -279,11 +327,11 @@ impl Input {
                 if let Some(k) = s.keys().find(|k| {
                     !matches!(
                         k.as_str(),
-                        "type" | "description" | "required" | "enum" | "choices"
+                        "type" | "description" | "required" | "enum" | "choices" | "format"
                     )
                 }) {
                     return Err(format!(
-                        "{k}: not a setting of an input (type, description, required, choices)"
+                        "{k}: not a setting of an input (type, description, required, choices, format)"
                     ));
                 }
                 let kind = match s.get("type").and_then(Json::as_str) {
@@ -304,7 +352,24 @@ impl Input {
             }
             Some(_) => return Err(format!("choices: a list of 1 to {MAX_CHOICES} values")),
         };
+        let format = match s.get("format") {
+            None | Some(Json::Null) => None,
+            Some(Json::String(f)) => match crate::contract::Format::read(f) {
+                Some(_) if kind != InputKind::Text => {
+                    return Err(format!(
+                        "format: {f} is for text, and this is of type {}",
+                        kind.schema_type()
+                    ));
+                }
+                Some(f) => Some(f),
+                None => {
+                    return Err(format!("format: {f:?} is not {}", crate::contract::FORMATS));
+                }
+            },
+            Some(_) => return Err(format!("format: {}", crate::contract::FORMATS)),
+        };
         Ok(Self {
+            format,
             name: name.to_owned(),
             kind,
             description: description(s.get("description"), "description")?,

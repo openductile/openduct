@@ -67,8 +67,39 @@ setup does). The same flag lets a studio pipeline open a device on the server's 
 interface. On the command line (`openduct pipeline run`), run by whoever runs the machine, every address is
 reachable and every device may be opened.
 
-Web-based connectors are checked at every connection; the others (databases, MQTT, Modbus, OPC UA, BACnet, ROS 2, Kafka)
-have their hosts checked as the pipeline starts.
+Web-based connectors are checked at every connection; the others (databases, MQTT, Modbus, OPC UA, BACnet, ROS 2,
+Device Connect, Kafka) have their hosts checked as the pipeline starts.
+
+## Limits on what reaches a device
+
+The connectors that write to devices (`mqtt`, `serial`, `bacnet`, `can`, `ros2` and `device_connect`) take `limits:`
+under `to:`: bounds a message's fields must be within, and how many messages may be written in a while. A message
+outside them is not written, and goes to `on_error.topic` with the reason, so a wrong value from upstream - a model's,
+a person's, a bug's - stops in the pipeline and not at the machine.
+
+```yaml
+to:
+  ros2:
+    url: ws://robot-7:9090
+    topic: /cmd_vel
+    type: geometry_msgs/msg/Twist
+    limits:
+      fields:
+        linear.x: { min: -0.5, max: 0.5 }
+        angular.z: { min: -1, max: 1 }
+      rate: 10/s
+on_error:
+  topic: robot-7-moves-refused
+```
+
+| Limit | Meaning |
+|---|---|
+| `fields` | Each field by its path in the message (`linear.x`, `points[0].x`), with `min` and `max` (either or both: the bounds themselves are within), or `one_of` (the values allowed: `{one_of: [idle, run]}`). A field outside, or not a number where `min` or `max` is given, refuses the message. A field the message leaves out is not checked: the device's own default applies. With `fields`, a message that is not JSON is refused. |
+| `rate` | At most so many messages a second, minute or hour: `10/s`, `100/m`, `1000/h`. A message past it is refused, not kept for later: an old command is not sent late. |
+
+A refusal reads `linear.x is 0.9, above its limit of 0.5 (limits.fields): not written`, or `more than 10 messages in
+a second (limits.rate: 10/s): not written`. These limits are the pipeline's own, on top of whatever the device and its
+own safety system enforce; they do not replace them.
 
 ## Delivery
 
@@ -99,6 +130,7 @@ Each has a page of its own, with its settings, an example and what it writes.
 | [`serial`](connectors/serial.md) | a device on a serial line (RS-232, RS-485) | yes | yes |
 | [`can`](connectors/can.md) | a CAN bus, through Linux SocketCAN | yes | yes |
 | [`ros2`](connectors/ros2.md) | ROS 2 topics, through rosbridge | yes | yes |
+| [`device_connect`](connectors/device_connect.md) | devices on Device Connect (Arm's open protocol), over NATS: their events, and calls to their functions | yes | yes |
 | [`kafka`](connectors/kafka.md) | another Kafka cluster | yes | yes |
 | [`postgres_cdc`](connectors/postgres_cdc.md) | every change to PostgreSQL tables | yes |  |
 | [`mysql_cdc`](connectors/mysql_cdc.md) | every change to MySQL tables | yes |  |

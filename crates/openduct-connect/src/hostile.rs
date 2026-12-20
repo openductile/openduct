@@ -52,3 +52,8 @@ pub fn postgres_replication(chunks: Vec<Bytes>) {
 pub fn mysql_binlog(checksum: bool, chunks: Vec<Bytes>) {
     crate::mysql::replay(checksum, chunks);
 }
+
+/// What a NATS server sends (`device_connect`): its protocol's lines and messages, in pieces of every size.
+pub fn nats(bytes: &[u8]) {
+    crate::nats::replay(bytes);
+}

@@ -55,6 +55,11 @@ pub(crate) struct Options {
     pub prune: bool,
     /// The workflows the push may touch (a token's scopes); `None`: all.
     pub scopes: Option<Vec<String>>,
+    /// Save as drafts only: every workflow pushed stays off, and one that runs now is refused - its new version would
+    /// run at once (see [`drafts_only`]).
+    pub draft: bool,
+    /// policies: the workspace pushed to, whose policies (and custom apps) the workflows are read with.
+    pub workspace: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -231,8 +236,9 @@ pub(crate) fn plan(
                 by_name.get(w).cloned()
             }
         });
-        // Keep nothing: a workflow that keeps values between runs is refused, as when it is saved.
-        if let Err(e) = openduct_flow::Workflow::from_json(&definition, Some(id))
+        // Read as the workspace would run it - its custom apps in reach, its policies applied. Keep nothing: a workflow
+        // that keeps values between runs is refused, as when it is saved.
+        if let Err(e) = crate::custom_apps::workflow(&options.workspace, &definition, Some(id))
             .and_then(|w| openduct_flow::keep_values::needs::check(&w))
         {
             problems.push(problem(&incoming.file, Some(name), &e));
@@ -271,6 +277,12 @@ pub(crate) fn plan(
             .collect();
         let existing = here.get(name.as_str()).and_then(|f| f.first());
         let was_on = existing.is_some_and(|c| c.active);
+        if options.draft
+            && let Some(why) = drafts_only(was_on, incoming.on)
+        {
+            problems.push(problem(&incoming.file, Some(name), why));
+            continue;
+        }
         let on = incoming.on.unwrap_or(options.activate || was_on);
         planned.push(match existing {
             None => Planned {
@@ -337,6 +349,21 @@ pub(crate) fn plan(
         }
     }
     Ok(planned)
+}
+
+/// Why a draft push refuses a workflow, if it does: one that runs now (a workflow runs its newest version, so a new
+/// version of it would run at once), or a file that asks for it to run.
+fn drafts_only(was_on: bool, on: Option<bool>) -> Option<&'static str> {
+    if was_on {
+        Some(
+            "it is live: a draft push changes no workflow that runs, as its new version would run at once - turn it \
+             off in the studio first, or push it under another name",
+        )
+    } else if on == Some(true) {
+        Some("the file says on: true, and a draft push turns nothing on")
+    } else {
+        None
+    }
 }
 
 /// Whether a planned workflow changes anything at all.

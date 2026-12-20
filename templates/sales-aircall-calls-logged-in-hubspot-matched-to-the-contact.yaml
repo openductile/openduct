@@ -1,0 +1,119 @@
+format: 2
+name: Log every Aircall call in HubSpot, matched to the contact by phone number
+description: >-
+  When a call ends in Aircall - made or received, answered or missed - a note is written on the HubSpot contact it
+  was with: who in your team took or made it, the line, how long it lasted, why it was missed if it was, the tags
+  and notes the agent added, and a link to the recording when there is one. The contact is found by the last digits
+  of the number, so "+1 (415) 555-0134", "415-555-0134" and "4155550134" are the same person however each tool
+  writes it; the phone number is tried first and the mobile number second. A call from a number no contact has is
+  kept in a list for you rather than lost, and an anonymous call is passed over. Nothing is sent to a model. Needs:
+  a HubSpot credential called hubspot (a private app token that may read contacts and write notes), a data table
+  called aircall_calls_unmatched (columns call, digits, direction, agent, at), and a webhook made in Aircall
+  (Integrations & API → Webhooks) with the call.ended event and this workflow's address with its token
+  (?token=...); copy the token Aircall shows for that webhook into the settings step.
+category: Sales
+trigger:
+  webhook:
+    token: ""
+    # Aircall delivers an event at least once: the same call's event again within a day starts no second run.
+    idempotency: { key: '{{ value.event & "-" & value.data.id }}', keep: 24h }
+# What a test runs on: a call.ended event as Aircall sends it (the fields read here).
+sample:
+  resource: call
+  event: call.ended
+  timestamp: 1797674400
+  token: 45XXYYZZa08
+  data:
+    id: 812345
+    direct_link: "https://api.aircall.io/v1/calls/812345"
+    direction: inbound
+    status: done
+    started_at: 1797674120
+    answered_at: 1797674131
+    ended_at: 1797674398
+    duration: 278
+    raw_digits: "+1 415-555-0134"
+    missed_call_reason: null
+    recording_short_url: "https://short-urls.aircall.io/v1/2f6c1c0e-7b1a-4f0e-9d53-1a2b3c4d5e6f"
+    number: { id: 123, name: Sales line, digits: "+1 800-555-0100" }
+    user: { id: 456, name: Dana Whitfield, email: dana.whitfield@example.com }
+    tags: [{ id: 1, name: demo request }]
+    comments: [{ id: 9, content: Wants a quote for 12 seats by Friday. }]
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the token Aircall shows for the webhook (empty to take any), how many of a
+      # number's last digits tell one person from another (10 in North America, 9 in much of Europe), and your
+      # time zone.
+      aircall_token: '{{ "45XXYYZZa08" }}'
+      digits: "{{ 10 }}"
+      timezone: '{{ "America/New_York" }}'
+  # Only ended calls, from your own Aircall account.
+  - where: >-
+      {{ And(value.resource = "call", value.event = "call.ended",
+      Or(IsBlank(steps.settings.aircall_token), value.token = steps.settings.aircall_token)) }}
+  # The id that ties the call to the contact: the number's last digits, with everything that is not a digit gone.
+  - name: call
+    set:
+      digits: '{{ right(regex_replace(coalesce(data.raw_digits, ""), "[^0-9]", ""), steps.settings.digits) }}'
+      at: '{{ from_unix(Coalesce(data.started_at, value.timestamp)) }}'
+      agent: '{{ Coalesce(data.user.name, "nobody") }}'
+      outcome: >-
+        {{ If(Not(IsBlank(data.answered_at)), "answered, " & Text(Int(Coalesce(data.duration, 0) / 60)) & " min " & Text(Mod(Coalesce(data.duration, 0), 60)) & " s",
+        If(Not(IsBlank(data.voicemail)), "voicemail left", "missed" & If(IsBlank(data.missed_call_reason), "", " (" & Substitute(data.missed_call_reason, "_", " ") & ")"))) }}
+  # An anonymous caller, or a number too short to match on, has no contact to find.
+  - where: "{{ Len(steps.call.digits) >= 7 }}"
+  - name: by_phone
+    hubspot:
+      action: search_contacts
+      credential: hubspot
+      filters: '{{ [{ propertyName: "hs_searchable_calculated_phone_number", operator: "CONTAINS_TOKEN", value: "*" & steps.call.digits }] }}'
+      properties: "email,firstname,lastname,phone,mobilephone"
+    retry: { attempts: 3, wait: 30s }
+  - name: mobile
+    if:
+      when: "{{ IsEmpty(Coalesce(steps.by_phone, [])) }}"
+      then:
+        - name: by_mobile
+          hubspot:
+            action: search_contacts
+            credential: hubspot
+            filters: '{{ [{ propertyName: "hs_searchable_calculated_mobile_number", operator: "CONTAINS_TOKEN", value: "*" & steps.call.digits }] }}'
+            properties: "email,firstname,lastname,phone,mobilephone"
+          retry: { attempts: 3, wait: 30s }
+  - name: contact
+    set:
+      id: "{{ Coalesce(First(Coalesce(steps.by_phone, [])).id, First(Coalesce(steps.by_mobile, [])).id) }}"
+  - name: logged
+    if:
+      when: "{{ Not(IsBlank(steps.contact.id)) }}"
+      then:
+        - name: note
+          hubspot:
+            action: add_contact_note
+            credential: hubspot
+            contact_id: "{{ steps.contact.id }}"
+            at: "{{ format_time(steps.call.at) }}"
+            body: >-
+              {{ "<b>" & If(data.direction = "inbound", "Call received", "Call made") & " - " & steps.call.outcome & "</b><br>" &
+              format_time(steps.call.at, "%A %d %B %Y, %H:%M", steps.settings.timezone) & " · " & steps.call.agent & " · " &
+              Coalesce(data.number.name, data.number.digits, "") & " · " & data.raw_digits &
+              If(IsEmpty(Coalesce(data.tags, [])), "", "<br>Tags: " & join(map(data.tags, t -> t.name), ", ")) &
+              If(IsEmpty(Coalesce(data.comments, [])), "", "<br>Notes: " & join(map(data.comments, c -> c.content), " / ")) &
+              If(IsBlank(Coalesce(data.recording_short_url, data.voicemail_short_url)), "",
+              "<br><a href=""" & Coalesce(data.recording_short_url, data.voicemail_short_url) & """>Listen</a> (the link works for 3 hours)") &
+              "<br>Aircall call " & data.id }}
+          retry: { attempts: 3, wait: 30s }
+      else:
+        # Nobody in HubSpot has this number: kept for you to add or match by hand.
+        - name: kept_for_review
+          table:
+            name: aircall_calls_unmatched
+            action: upsert
+            key: call
+            row:
+              call: "{{ Text(data.id) }}"
+              digits: "{{ steps.call.digits }}"
+              direction: "{{ data.direction }}"
+              agent: "{{ steps.call.agent }}"
+              at: "{{ format_time(steps.call.at) }}"

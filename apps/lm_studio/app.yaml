@@ -1,0 +1,157 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# LM Studio: written by hand from LM Studio's own documentation (https://lmstudio.ai/docs/developer, its source
+# lmstudio-ai/docs, read 2026-12-19): the REST API pages Chat with a model (POST /api/v1/chat), List your models
+# (GET /api/v1/models), Load a model (POST /api/v1/models/load), Unload a model (POST /api/v1/models/unload),
+# Download a model (POST /api/v1/models/download) and Get download status
+# (GET /api/v1/models/download/status/:job_id); Authentication (API tokens, off by default, sent as a bearer token;
+# http://localhost:1234); Streaming events (the error object: type, message, code, param); and OpenAI Compatibility
+# Endpoints (POST /v1/chat/completions, POST /v1/embeddings). Labels are our own words.
+format: 2
+app: lm_studio
+name: LM Studio
+category: ai
+description: "The models on your own machine through LM Studio's server: an answer from one, embeddings, and the models themselves - listed, loaded into memory, unloaded and downloaded."
+docs: "https://lmstudio.ai/docs/developer/rest"
+base_url_field: url
+sign_in:
+  - id: lm_studio
+    label: "Your LM Studio server's address"
+    fields:
+      - { name: url, label: "Its address, such as http://localhost:1234" }
+      - { name: api_token, label: "An API token, when the server requires authentication (Developer > Server Settings)", secret: true, optional: true }
+    headers: { Authorization: '{{ If(IsBlank(credential.api_token), Blank(), "Bearer " & credential.api_token) }}' }
+# LM Studio's error object: {error: {type, message, code, param}}.
+error: >-
+  status >= 400 && type(value) == map && has(value.error)
+  ? (type(value.error) == map && has(value.error.message) ? string(value.error.message) : string(value.error))
+  : null
+check: list_models
+default_action: chat
+actions:
+  chat:
+    label: Ask a model
+    description: >-
+      A message sent to a model on your machine, answered with what it wrote (its output: messages, and its reasoning
+      and tool calls when there are any) and how many tokens it took. Give the response id of an earlier answer to go
+      on with that conversation.
+    write: true
+    method: POST
+    path: /api/v1/chat
+    timeout: 300
+    inputs:
+      - { name: model, label: "The model's key, as List models gives it (such as ibm/granite-4-micro)", required: true }
+      - { name: input, label: "The message", required: true }
+      - { name: system_prompt, label: "Instructions for the model" }
+      - { name: previous_response_id, label: "The response id (resp_...) of the answer this one follows" }
+      - { name: temperature, label: "Randomness, 0 to 1 (0 is the same answer every time)", kind: number }
+      - { name: top_p, label: "Top-p sampling (0 to 1)", kind: number }
+      - { name: max_output_tokens, label: "At most this many tokens in the reply", kind: number }
+      - { name: reasoning, label: "How much it reasons: off, low, medium, high or on (the model's own when empty)" }
+      - { name: context_length, label: "How many tokens of context to consider", kind: number }
+      - { name: integrations, label: "Plugins and MCP servers it may use, as LM Studio's integrations list", kind: list }
+      - { name: store, label: "Keep the chat, so a later message can follow it (yes when empty)", kind: boolean }
+    send:
+      model: "{{ input.model }}"
+      input: "{{ input.input }}"
+      system_prompt: "{{ input.system_prompt }}"
+      previous_response_id: "{{ input.previous_response_id }}"
+      temperature: "{{ input.temperature }}"
+      top_p: "{{ input.top_p }}"
+      max_output_tokens: "{{ input.max_output_tokens }}"
+      reasoning: "{{ input.reasoning }}"
+      context_length: "{{ input.context_length }}"
+      integrations: "{{ input.integrations }}"
+      store: "{{ input.store }}"
+    output: { model_instance_id: text, output: list, stats: record, response_id: text }
+  chat_completions:
+    label: Ask a model (chat completions shape)
+    description: "A list of messages sent to a model, answered in the OpenAI chat completions shape - for a workflow that already keeps its conversation that way."
+    write: true
+    method: POST
+    path: /v1/chat/completions
+    timeout: 300
+    inputs:
+      - { name: model, label: "The model's key, as List models gives it", required: true }
+      - { name: messages, label: "The messages so far, each a record with role (system, user, assistant) and content", required: true, kind: list }
+      - { name: temperature, label: "Randomness (lower is more predictable)", kind: number }
+      - { name: top_p, label: "Top-p sampling (0 to 1)", kind: number }
+      - { name: max_tokens, label: "At most this many tokens in the reply", kind: number }
+    send:
+      model: "{{ input.model }}"
+      messages: "{{ input.messages }}"
+      temperature: "{{ input.temperature }}"
+      top_p: "{{ input.top_p }}"
+      max_tokens: "{{ input.max_tokens }}"
+    output: { id: text, object: text, created: number, model: text, choices: list, usage: record }
+  embed:
+    label: Embed text
+    description: "Vectors for one text or a list of them, from an embedding model on your machine."
+    write: true
+    method: POST
+    path: /v1/embeddings
+    timeout: 120
+    inputs:
+      - { name: model, label: "The embedding model's key, as List models gives it", required: true }
+      - { name: input, label: "The text, or a list of texts", required: true, kind: list }
+    send:
+      model: "{{ input.model }}"
+      input: "{{ input.input }}"
+    output: { object: text, data: list, model: text, usage: record }
+  list_models:
+    label: List models
+    description: "The models on the machine - language, embedding and decision models - each with its key, size, the longest text it takes, and the instances of it loaded in memory now."
+    method: GET
+    path: /api/v1/models
+    items: value.models
+    max_pages: 1
+    output: { type: text, publisher: text, key: text, display_name: text, architecture: text, quantization: record, size_bytes: number, params_string: text, loaded_instances: list, max_context_length: number, format: text, capabilities: record }
+  load_model:
+    label: Load a model
+    description: "A model loaded into memory, ready to answer, with how long loading took."
+    write: true
+    method: POST
+    path: /api/v1/models/load
+    timeout: 300
+    inputs:
+      - { name: model, label: "The model's key, as List models gives it", required: true }
+      - { name: context_length, label: "The most tokens it will consider", kind: number }
+      - { name: flash_attention, label: "Use flash attention (less memory, often faster)", kind: boolean }
+      - { name: echo_load_config, label: "Give back the settings it was loaded with", kind: boolean }
+    send:
+      model: "{{ input.model }}"
+      context_length: "{{ input.context_length }}"
+      flash_attention: "{{ input.flash_attention }}"
+      echo_load_config: "{{ input.echo_load_config }}"
+    output: { type: text, instance_id: text, load_time_seconds: number, status: text, load_config: record }
+  unload_model:
+    label: Unload a model
+    description: "A loaded model taken out of memory."
+    write: true
+    method: POST
+    path: /api/v1/models/unload
+    inputs:
+      - { name: instance_id, label: "The loaded instance's id, as List models gives it under loaded_instances", required: true }
+    send: { instance_id: "{{ input.instance_id }}" }
+    output: { instance_id: text }
+  download_model:
+    label: Download a model
+    description: "A model fetched to the machine from LM Studio's catalogue or a Hugging Face link. It answers at once with a job; Download status says how far it is."
+    write: true
+    method: POST
+    path: /api/v1/models/download
+    inputs:
+      - { name: model, label: "A catalogue name (openai/gpt-oss-20b) or a Hugging Face link", required: true }
+      - { name: quantization, label: "The quantization, such as Q4_K_M (Hugging Face links only)" }
+    send:
+      model: "{{ input.model }}"
+      quantization: "{{ input.quantization }}"
+    output: { job_id: text, status: text, total_size_bytes: number, started_at: text, completed_at: text }
+  download_status:
+    label: Download status
+    description: "How far a download is: downloading, paused, completed or failed, with the bytes so far and its speed."
+    method: GET
+    path: "/api/v1/models/download/status/{{ input.job_id }}"
+    inputs:
+      - { name: job_id, label: "The job's id, as Download a model gives it", required: true }
+    output: { job_id: text, status: text, bytes_per_second: number, estimated_completion: text, completed_at: text, total_size_bytes: number, downloaded_bytes: number, started_at: text }

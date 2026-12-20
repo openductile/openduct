@@ -1,0 +1,125 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Certifier: written by hand from Certifier's API reference (developers.certifier.io), read 2026-12-19: Quickstart
+# (a bearer access token, made under Settings, Developers), Versioning (the Certifier-Version header, required on
+# every request; the latest is 2022-10-26), Pagination (limit up to 100, 20 by default; {pagination: {prev,
+# next}}, next sent back as cursor until it is null), Error Handling ({error: {code, message}}), Search
+# credentials (filter with AND, OR, NOT over conditions such as {status: {equals}}, {recipient: {name:
+# {contains}}}; sort; cursor and limit in the body), and the API's description ("Certifier API" 2022-10-26,
+# OpenAPI at https://developers.certifier.io/api/openapi.json): POST /v1/credentials/create-issue-send (groupId
+# and recipient.name required; 409 for a recipient who has one already, 402 over the plan's limit), GET
+# /v1/credentials, GET /v1/credentials/{id}, POST /v1/credentials/search, GET /v1/credential-interactions
+# (credentialId), GET /v1/groups. Labels and descriptions are our own words.
+format: 2
+app: certifier
+name: Certifier
+category: education
+description: "Certificates and badges with Certifier: a credential made, issued and sent to a person from a template, credentials listed, looked up and searched, templates listed, and who viewed or shared a credential."
+docs: "https://developers.certifier.io/docs/api-reference/quickstart"
+hosts: [api.certifier.io]
+base_url: "https://api.certifier.io/v1"
+sign_in:
+  - id: certifier
+    label: An access token
+    fields:
+      - { name: api_key, label: "The access token (Certifier: Settings, Developers, Access Tokens)", secret: true }
+    headers: { Authorization: "Bearer {{ credential.api_key }}", Certifier-Version: "2022-10-26" }
+# Certifier refuses with {"error": {"code", "message"}}.
+error: >-
+  status < 400 || type(value) != map ? null
+  : (has(value.error) && type(value.error) == map && has(value.error.message) ? string(value.error.message)
+  : (has(value.message) ? string(value.message) : null))
+check: list_templates
+actions:
+  create_and_send_credential:
+    label: Create, issue and send a credential
+    description: "A certificate or badge made for a person from a credential template, issued, and sent to their email address, in one step. Certifier refuses a second one for the same email address when the template does not allow it."
+    write: true
+    sends: email
+    method: POST
+    path: /credentials/create-issue-send
+    inputs:
+      - { name: group_id, label: "The credential template's id (a group, in Certifier's API)", required: true }
+      - { name: recipient_name, label: "The person's full name", required: true }
+      - { name: recipient_email, label: "The person's email address", required: true, recipient: email }
+      - { name: issue_date, label: "The date it is issued (2026-01-15)" }
+      - { name: expiry_date, label: "The date it expires, if it does" }
+      - { name: custom_attributes, label: "Values for the template's custom attributes, by their tags", kind: record }
+    send:
+      groupId: "{{ input.group_id }}"
+      recipient:
+        name: "{{ input.recipient_name }}"
+        email: "{{ input.recipient_email }}"
+      issueDate: "{{ input.issue_date }}"
+      expiryDate: "{{ input.expiry_date }}"
+      customAttributes: "{{ input.custom_attributes }}"
+    output: &credential { id: text, publicId: text, groupId: text, status: text, recipient: record, issueDate: text, expiryDate: text, attributes: record, customAttributes: record, createdAt: text, updatedAt: text }
+  list_credentials:
+    label: List credentials
+    description: "Every credential of the account, each with its recipient, template, status and dates."
+    method: GET
+    path: /credentials
+    query: { limit: "100" }
+    items: "has(value.data) ? value.data : []"
+    next: &next "has(value.pagination) && value.pagination != null && has(value.pagination.next) && value.pagination.next != null && value.pagination.next != '' ? {'cursor': value.pagination.next} : null"
+    max_pages: 10
+    output: *credential
+  get_credential:
+    label: Look up a credential
+    description: "One credential by its id: the recipient, the template, its status, dates and attributes."
+    method: GET
+    path: "/credentials/{{ input.credential_id }}"
+    inputs:
+      - { name: credential_id, label: "The credential's id", required: true }
+    output: *credential
+  list_templates:
+    label: List credential templates
+    description: "The account's credential templates (groups), each with its id, name and designs."
+    method: GET
+    path: /groups
+    query: { limit: "100" }
+    items: "has(value.data) ? value.data : []"
+    next: *next
+    max_pages: 5
+    output: { id: text, name: text, learningEventUrl: text, designIds: list, certificateDesignId: text, badgeDesignId: text, createdAt: text, updatedAt: text }
+  search_credentials:
+    label: Search credentials
+    description: "The credentials of one email address, a name, a template or a status - all that you give must hold - newest first."
+    method: POST
+    path: /credentials/search
+    inputs:
+      - { name: recipient_email, label: "The recipient's email address, exactly" }
+      - { name: recipient_name, label: "Words in the recipient's name" }
+      - { name: group_id, label: "Only credentials of this template (its id)" }
+      - { name: status, label: "Only this status: draft, scheduled, issued or expired" }
+    refuse: "(has(input.recipient_email) && input.recipient_email != null && input.recipient_email != '') || (has(input.recipient_name) && input.recipient_name != null && input.recipient_name != '') || (has(input.group_id) && input.group_id != null && input.group_id != '') || (has(input.status) && input.status != null && input.status != '') ? null : 'give what to search by: recipient_email, recipient_name, group_id or status (List credentials gives them all)'"
+    send:
+      filter:
+        AND: >-
+          {{ Filter([
+          If(IsBlank(input.recipient_email), Blank(), {recipient: {email: {equals: input.recipient_email} } }),
+          If(IsBlank(input.recipient_name), Blank(), {recipient: {name: {contains: input.recipient_name} } }),
+          If(IsBlank(input.group_id), Blank(), {groupId: {equals: input.group_id} }),
+          If(IsBlank(input.status), Blank(), {status: {equals: input.status} })
+          ] As c, Not(IsBlank(c))) }}
+      sort: { property: createdAt, order: desc }
+      limit: 100
+    page_in: body
+    items: "has(value.data) ? value.data : []"
+    next: *next
+    max_pages: 10
+    output: *credential
+  list_interactions:
+    label: List credential interactions
+    description: "What people did with credentials - viewed, shared, added to a profile - each with the credential, the kind of event, who did it and when; one credential's, or all."
+    method: GET
+    path: /credential-interactions
+    inputs:
+      - { name: credential_id, label: "Only this credential's (its id)" }
+    query:
+      credentialId: "{{ input.credential_id }}"
+      limit: "100"
+    items: "has(value.data) ? value.data : []"
+    next: *next
+    max_pages: 10
+    output: { id: text, credentialId: text, eventType: text, triggeredBy: text, triggeredAt: text }

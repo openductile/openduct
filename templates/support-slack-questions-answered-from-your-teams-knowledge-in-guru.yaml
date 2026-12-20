@@ -1,0 +1,75 @@
+format: 2
+name: Answers from your team's knowledge in Slack, from Guru, with the cards named
+description: >-
+  Mention the bot in Slack with a question - "what is our refund window for opened items?" - and it is answered in
+  the thread from your team's Guru cards. The question is searched in Guru, the three best cards are read, and an AI
+  agent answers from those cards alone, in a few sentences; under the answer come the cards it used by title, so
+  anyone can open them and check. When no card covers it, it says so and suggests asking the card's owner or
+  writing one - it never answers from nothing. Email addresses and phone numbers in the question are masked before
+  the model reads it. Needs: a Slack credential called slack (a bot in the channel, with its signing secret and
+  events pointed at this workflow), a Guru credential called guru, and an AI credential called model.
+category: Support
+trigger:
+  slack: { when: message, credential: slack }
+# What a test runs on: a mention as Slack sends it.
+sample:
+  type: event_callback
+  team_id: T01EXAMPLE
+  event:
+    type: app_mention
+    channel: C05SUPPORT
+    user: U04ABC123
+    text: "<@U07BOTEXAMPLE> what is our refund window for opened items?"
+    ts: "1796461200.001200"
+steps:
+  - where: '{{ And(IsBlank(event.bot_id), contains(Coalesce(event.text, ""), "<@")) }}'
+  - name: question
+    set:
+      text: '{{ Left(Trim(regex_replace(event.text, "<@[A-Z0-9]+>", "")), 1500) }}'
+      thread: "{{ Coalesce(event.thread_ts, event.ts) }}"
+  - where: "{{ Len(steps.question.text) >= 6 }}"
+  - name: found
+    guru:
+      action: search_cards
+      credential: guru
+      query: "{{ steps.question.text }}"
+    retry: { attempts: 3, wait: 10s }
+  # The three best cards, as plain text.
+  - name: cards
+    set:
+      sources: >-
+        {{ ForAll(FirstN(If(IsTable(steps.found), steps.found, []), 3) As c,
+        { title: Coalesce(c.preferredPhrase, "Untitled card"), text: Left(Trim(regex_replace(regex_replace(Coalesce(c.content, ""), "<[^>]+>", " "), "\s+", " ")), 5000) }) }}
+  - name: written
+    if:
+      when: "{{ CountRows(steps.cards.sources) > 0 }}"
+      then:
+        - name: answered
+          ai:
+            credential: model
+            system: >-
+              You answer a colleague's question from the team's knowledge cards given below it, and from nothing
+              else. Three sentences at most, plain words. If the cards do not answer the question, reply with the
+              one word NONE.
+            prompt: >-
+              {{ "Question: " & steps.question.text & Char(10) & Char(10) &
+              Concat(steps.cards.sources As s, "Card: " & s.title & Char(10) & s.text, Char(10) & Char(10)) }}
+            temperature: 0
+            max_tokens: 350
+          retry: { attempts: 2, wait: 15s }
+          on_error: continue
+  # The answer, then the cards it rests on.
+  - name: reply
+    set:
+      text: >-
+        {{ With({ answer: Trim(Coalesce(steps.answered.text, "NONE")), sources: steps.cards.sources },
+        If(Or(CountRows(sources) = 0, answer = "NONE"), "No Guru card answers that yet. Ask the team that owns the topic - and add a card once you know.",
+        answer & Char(10) & Char(10) & "Sources: " & join(map(firstn(sources, 3), s -> s.title), ", "))) }}
+  - name: send
+    slack:
+      action: reply
+      credential: slack
+      channel: "{{ event.channel }}"
+      thread_ts: "{{ steps.question.thread }}"
+      text: "{{ steps.reply.text }}"
+    retry: { attempts: 3, wait: 15s }

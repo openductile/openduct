@@ -87,12 +87,13 @@ fn a_workflow_is_read_checked_and_named() {
     let w = Workflow::parse(ORDERS).unwrap();
     assert_eq!(w.id, "big-orders-to-the-team");
     assert_eq!(
-        w.trigger,
+        w.triggers[0].trigger,
         Trigger::Webhook {
             token: Some("s3cret".into()),
             credential: None,
             allow_from: Vec::new(),
             stream: None,
+            idempotency: None,
         }
     );
     assert_eq!(w.steps.len(), 5);

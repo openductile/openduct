@@ -1,0 +1,143 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Podcast Index: written by hand from Podcast Index's API description (OpenAPI, "PodcastIndex.org API" 1.12.1,
+# https://podcastindex-org.github.io/docs-api/pi_api.json, shown at https://podcastindex-org.github.io/docs-api/;
+# read 2026-12-19): the four headers every request carries (User-Agent, X-Auth-Key, X-Auth-Date - the UTC time in
+# whole seconds, taken within 3 minutes - and Authorization, the SHA-1 of key, secret and that time, in lowercase
+# hex), /search/byterm, /podcasts/byfeedid, /podcasts/byfeedurl, /podcasts/trending, /episodes/byfeedid,
+# /episodes/byid, /recent/episodes, and the refusals (400 {status: "false", description}; 401 a text). Labels and
+# descriptions are our own words.
+format: 2
+app: podcast_index
+name: Podcast Index
+category: media
+description: "The open podcast directory at Podcast Index: podcasts searched by words, looked up by id or feed address, the ones trending, a podcast's episodes, one episode, and the newest episodes across the index."
+docs: https://podcastindex-org.github.io/docs-api/
+hosts: [api.podcastindex.org]
+base_url: https://api.podcastindex.org/api/1.0
+sign_in:
+  - id: podcast_index
+    label: "An API key and secret"
+    fields:
+      - { name: api_key, label: "The API key (registered for at api.podcastindex.org)" }
+      - { name: api_secret, label: "The API secret", secret: true }
+    # The time is in two headers, and each is worked out on its own: the format has no way to work a value out
+    # once for both. Both therefore take the start of the current minute, which Podcast Index's 3 minute window
+    # allows, so the two differ only when a minute turns between them (the request is then refused with 401, and
+    # a step's retry sends it again).
+    headers:
+      User-Agent: "OpenDuct/1.0"
+      X-Auth-Key: "{{ credential.api_key }}"
+      X-Auth-Date: "{{ Text(Int(to_unix(Now()) / 60) * 60) }}"
+      Authorization: '{{ hash(credential.api_key & credential.api_secret & Text(Int(to_unix(Now()) / 60) * 60), "sha1") }}'
+# A refusal: 400 with {status: "false", description}; 401 with a text. An answer that worked has a description
+# too ("Found matching feed"), so only a refused one is read.
+error: "status >= 400 ? (type(value) == map && has(value.description) ? string(value.description) : type(value) == string ? value : null) : null"
+check: trending_podcasts
+default_action: search_podcasts
+actions:
+  search_podcasts:
+    label: Search podcasts
+    description: "Podcasts whose title, author or owner matches the words, each with its id, title, author, feed address, description, artwork, language and categories."
+    method: GET
+    path: /search/byterm
+    inputs:
+      - { name: q, label: "Words to search for", required: true }
+      - { name: max, label: "At most this many (1 to 1000)", kind: number }
+      - { name: val, label: "Only podcasts that take payments of this kind: any, lightning, hive or webmonetization" }
+      - { name: aponly, label: "Only podcasts that have an Apple Podcasts id", kind: boolean }
+    query:
+      q: "{{ input.q }}"
+      max: "{{ input.max }}"
+      val: "{{ input.val }}"
+      aponly: "{{ input.aponly }}"
+    items: value.feeds
+    max_pages: 1
+    output: { id: number, podcastGuid: text, title: text, url: text, link: text, description: text, author: text, ownerName: text, image: text, artwork: text, language: text, explicit: boolean, episodeCount: number, itunesId: number, categories: record, newestItemPubdate: number, lastUpdateTime: number }
+  get_podcast:
+    label: Look up a podcast
+    description: "One podcast by its Podcast Index id: its title, author, description, feed address, artwork, language, categories, how many episodes it has and when it last changed."
+    method: GET
+    path: /podcasts/byfeedid
+    inputs:
+      - { name: id, label: "The podcast's Podcast Index id", required: true, kind: number }
+    query:
+      id: "{{ input.id }}"
+    result: value.feed
+    output: { id: number, podcastGuid: text, title: text, url: text, link: text, description: text, author: text, ownerName: text, image: text, artwork: text, language: text, explicit: boolean, episodeCount: number, itunesId: number, categories: record, lastUpdateTime: number, value: record, funding: record }
+  get_podcast_by_url:
+    label: Look up a podcast by its feed
+    description: "One podcast by its feed's address: what Look up a podcast gives, with its Podcast Index id."
+    method: GET
+    path: /podcasts/byfeedurl
+    inputs:
+      - { name: url, label: "The feed's address", required: true }
+    query:
+      url: "{{ input.url }}"
+    result: value.feed
+    output: { id: number, podcastGuid: text, title: text, url: text, link: text, description: text, author: text, ownerName: text, image: text, artwork: text, language: text, explicit: boolean, episodeCount: number, itunesId: number, categories: record, lastUpdateTime: number }
+  trending_podcasts:
+    label: Trending podcasts
+    description: "The podcasts trending in the index now, each with its id, title, author, feed address, artwork, language, categories and trend score; all, or those of a language or of categories."
+    method: GET
+    path: /podcasts/trending
+    inputs:
+      - { name: max, label: "At most this many (1 to 1000)", kind: number }
+      - { name: since, label: "Only since this time, in seconds since 1970", kind: number }
+      - { name: lang, label: "Only these languages, separated by commas (en,de)" }
+      - { name: cat, label: "Only these categories, by name or id, separated by commas" }
+      - { name: notcat, label: "Not these categories, by name or id, separated by commas" }
+    query:
+      max: "{{ input.max }}"
+      since: "{{ input.since }}"
+      lang: "{{ input.lang }}"
+      cat: "{{ input.cat }}"
+      notcat: "{{ input.notcat }}"
+    items: value.feeds
+    max_pages: 1
+    output: { id: number, url: text, title: text, description: text, author: text, image: text, artwork: text, newestItemPublishTime: number, itunesId: number, trendScore: number, language: text, categories: record }
+  episodes_by_feed:
+    label: Episodes of a podcast
+    description: "A podcast's episodes, the newest first, each with its id, title, description, time (datePublished, in seconds since 1970), audio address and length; of one podcast or of several (up to 200 ids), since a time when you give one."
+    method: GET
+    path: /episodes/byfeedid
+    inputs:
+      - { name: id, label: "The podcast's Podcast Index id, or several separated by commas", required: true }
+      - { name: since, label: "Only episodes since this time, in seconds since 1970", kind: number }
+      - { name: max, label: "At most this many (1 to 1000)", kind: number }
+      - { name: enclosure, label: "Only the episode whose audio file is at this address" }
+    query:
+      id: "{{ input.id }}"
+      since: "{{ input.since }}"
+      max: "{{ input.max }}"
+      enclosure: "{{ input.enclosure }}"
+    items: value.items
+    max_pages: 1
+    output: { id: number, title: text, link: text, description: text, guid: text, datePublished: number, datePublishedPretty: text, enclosureUrl: text, enclosureType: text, enclosureLength: number, duration: number, explicit: number, episode: number, season: number, image: text, feedId: number, feedUrl: text, feedImage: text, feedLanguage: text, transcriptUrl: text, chaptersUrl: text }
+  get_episode:
+    label: Look up an episode
+    description: "One episode by its Podcast Index id: its title, description, time, audio address, length, and the podcast it belongs to."
+    method: GET
+    path: /episodes/byid
+    inputs:
+      - { name: id, label: "The episode's Podcast Index id", required: true, kind: number }
+    query:
+      id: "{{ input.id }}"
+    result: value.episode
+    output: { id: number, title: text, link: text, description: text, guid: text, datePublished: number, enclosureUrl: text, enclosureType: text, enclosureLength: number, duration: number, episode: number, season: number, image: text, feedId: number, feedTitle: text, feedImage: text, feedLanguage: text }
+  recent_episodes:
+    label: The newest episodes of all podcasts
+    description: "The episodes published most recently across the whole index, the newest first, each with its title, time, audio address and podcast (feedId, feedTitle)."
+    method: GET
+    path: /recent/episodes
+    inputs:
+      - { name: max, label: "At most this many (10 when empty; 1 to 1000)", kind: number }
+      - { name: excluding, label: "Leave out episodes whose title or address holds this text" }
+      - { name: before, label: "Only episodes before this episode's id, to walk back through them", kind: number }
+    query:
+      max: "{{ input.max }}"
+      excludeString: "{{ input.excluding }}"
+      before: "{{ input.before }}"
+    items: value.items
+    max_pages: 1
+    output: { id: number, title: text, link: text, description: text, guid: text, datePublished: number, datePublishedPretty: text, enclosureUrl: text, enclosureType: text, enclosureLength: number, explicit: number, episode: number, season: number, image: text, feedId: number, feedTitle: text, feedImage: text, feedLanguage: text }

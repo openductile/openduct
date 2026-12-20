@@ -1,0 +1,140 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# InvoiceShelf: written by hand from InvoiceShelf's API description (OpenAPI, "InvoiceShelf API" 3.0.0-alpha.2, at
+# https://api-docs.invoiceshelf.com/openapi.json, read 2026-12-19): the server is the installation's own address
+# with /api/v1; a Sanctum personal access token as a bearer token, and a `company` header (the company's id) that
+# every company-scoped call requires; GET /invoices (query: limit, 10 by default; answered {data, meta:
+# {invoice_total_count}}), POST /invoices (required: invoice_date, customer_id, invoice_number, discount,
+# discount_val, sub_total, total, tax, template_name, items of {name, quantity, price, description}; answered
+# {data}), GET and POST /customers ({data, meta: {customer_total_count}}; {data}), GET /items ({data, meta:
+# {tax_types, item_total_count}}); refusals as {message} (401, 403) or {message, errors} (422). The description
+# names no page parameter and no filter for these lists, so none is sent, and it types every answer field as text.
+# InvoiceShelf is open source; labels and descriptions are our own words.
+format: 2
+app: invoice_shelf
+name: InvoiceShelf
+category: accounting
+description: "Your own InvoiceShelf: invoices and customers listed and created, and the items an invoice can hold."
+docs: https://api-docs.invoiceshelf.com/openapi.json
+base_url_field: address
+sign_in:
+  - id: invoice_shelf
+    label: An access token, your address and the company
+    fields:
+      - { name: address, label: "Your InvoiceShelf's address with /api/v1, such as https://invoices.example.com/api/v1" }
+      - { name: api_token, label: "A personal access token", secret: true }
+      - { name: company, label: "The company's id (a number, such as 1)" }
+    headers:
+      Authorization: "Bearer {{ credential.api_token }}"
+      company: "{{ credential.company }}"
+# InvoiceShelf refuses with {"message": "..."}; a body it does not take (422) also has "errors", by field.
+error: "status >= 400 && type(value) == map && has(value.message) ? string(value.message) : null"
+default_action: list_invoices
+check: list_items
+actions:
+  list_invoices:
+    label: List invoices
+    description: The company's invoices, each with its number, dates, status, amounts and customer - 10 unless you say how many.
+    method: GET
+    path: /invoices
+    inputs:
+      - { name: limit, label: "How many at most (10 when empty)", kind: number }
+    query:
+      limit: "{{ input.limit }}"
+    items: "has(value.data) ? value.data : []"
+    output: &invoice { id: text, invoice_number: text, invoice_date: text, due_date: text, status: text, paid_status: text, sub_total: text, discount: text, discount_val: text, tax: text, total: text, due_amount: text, customer_id: text, currency_id: text, template_name: text, notes: text, invoice_pdf_url: text, overdue: text, customer: record, items: list }
+
+  create_invoice:
+    label: Create an invoice
+    description: >-
+      An invoice for a customer, with its number, its lines (a name, a quantity and a price each) and its amounts -
+      InvoiceShelf takes the subtotal, discount, tax and total as you give them and works none of them out.
+    write: true
+    method: POST
+    path: /invoices
+    inputs:
+      - { name: customer_id, label: "The customer's id", required: true }
+      - { name: invoice_number, label: "Its number, such as INV-000012", required: true }
+      - { name: invoice_date, label: "Its date, such as 2026-12-19", required: true }
+      - { name: due_date, label: "When it is due" }
+      - { name: items, label: "Its lines", description: "A list of records, each with name, quantity and price, and a description if you like.", required: true, kind: list }
+      - { name: sub_total, label: "The lines' sum", required: true, kind: number }
+      - { name: discount, label: "The discount, as a rate or an amount (0 when empty)", kind: number }
+      - { name: discount_val, label: "The discount's amount, a whole number (0 when empty)", kind: number }
+      - { name: tax, label: "The tax amount", required: true }
+      - { name: total, label: "The total", required: true, kind: number }
+      - { name: template_name, label: "The invoice template's name, such as invoice1", required: true }
+      - { name: exchange_rate, label: "The exchange rate, for a customer billed in another currency" }
+    send:
+      customer_id: "{{ input.customer_id }}"
+      invoice_number: "{{ input.invoice_number }}"
+      invoice_date: "{{ input.invoice_date }}"
+      due_date: "{{ input.due_date }}"
+      items: "{{ input.items }}"
+      sub_total: "{{ input.sub_total }}"
+      discount: "{{ Coalesce(input.discount, 0) }}"
+      discount_val: "{{ Coalesce(input.discount_val, 0) }}"
+      tax: "{{ input.tax }}"
+      total: "{{ input.total }}"
+      template_name: "{{ input.template_name }}"
+      exchange_rate: "{{ input.exchange_rate }}"
+    result: value.data
+    output: *invoice
+
+  list_customers:
+    label: List customers
+    description: The company's customers, each with its name, email, phone, what it owes and its addresses.
+    method: GET
+    path: /customers
+    items: "has(value.data) ? value.data : []"
+    output: &customer { id: text, name: text, email: text, phone: text, contact_name: text, company_name: text, website: text, prefix: text, tax_id: text, currency_id: text, due_amount: text, created_at: text, billing: record, shipping: record, currency: record }
+
+  create_customer:
+    label: Create a customer
+    description: A customer with a name and, if you like, an email, a phone, a company, a tax id, a currency and a billing address.
+    write: true
+    method: POST
+    path: /customers
+    inputs:
+      - { name: name, label: "The customer's name", required: true }
+      - { name: email, label: "Email" }
+      - { name: phone, label: "Phone" }
+      - { name: contact_name, label: "The contact person's name" }
+      - { name: company_name, label: "The company's name" }
+      - { name: website, label: "Website" }
+      - { name: prefix, label: "The prefix of the customer's numbers" }
+      - { name: tax_id, label: "Tax id" }
+      - { name: currency_id, label: "The currency's id" }
+      - { name: billing_name, label: "Billing address: name" }
+      - { name: billing_street, label: "Billing address: street" }
+      - { name: billing_city, label: "Billing address: city" }
+      - { name: billing_state, label: "Billing address: state or region" }
+      - { name: billing_zip, label: "Billing address: postal code" }
+      - { name: billing_country_id, label: "Billing address: the country's id" }
+    send:
+      name: "{{ input.name }}"
+      email: "{{ input.email }}"
+      phone: "{{ input.phone }}"
+      contact_name: "{{ input.contact_name }}"
+      company_name: "{{ input.company_name }}"
+      website: "{{ input.website }}"
+      prefix: "{{ input.prefix }}"
+      tax_id: "{{ input.tax_id }}"
+      currency_id: "{{ input.currency_id }}"
+      billing:
+        name: "{{ input.billing_name }}"
+        address_street_1: "{{ input.billing_street }}"
+        city: "{{ input.billing_city }}"
+        state: "{{ input.billing_state }}"
+        zip: "{{ input.billing_zip }}"
+        country_id: "{{ input.billing_country_id }}"
+    result: value.data
+    output: *customer
+
+  list_items:
+    label: List items
+    description: The products and services an invoice can hold, each with its name, description, price and unit.
+    method: GET
+    path: /items
+    items: "has(value.data) ? value.data : []"
+    output: { id: text, name: text, description: text, price: text, unit_id: text, currency_id: text, tax_per_item: text, created_at: text, unit: record, currency: record, taxes: list }

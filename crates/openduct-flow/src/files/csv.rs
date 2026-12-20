@@ -76,7 +76,7 @@ fn field(text: &str, delimiter: char, out: &mut String) {
 }
 
 /// Rows of fields as CSV text, each row ended by CRLF.
-pub(super) fn write(rows: &[Vec<String>], delimiter: u8) -> String {
+pub(crate) fn write(rows: &[Vec<String>], delimiter: u8) -> String {
     let delimiter = char::from(delimiter);
     let mut out = String::new();
     for row in rows {

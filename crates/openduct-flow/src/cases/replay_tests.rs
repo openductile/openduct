@@ -265,4 +265,22 @@ async fn a_kept_run_becomes_a_case_masked_as_a_request_to_a_model_is_and_the_cas
     )
     .await;
     assert!(ran.passed, "{:?}", ran.differed);
+    // A step whose request may have arrived fails in the case as that, its status kept.
+    failed["steps"] = json!([{ "name": "customer", "kind": "http", "error": "answered 504",
+        "error_kind": "may_have_arrived", "error_status": 504, "may_send_twice": true,
+        "result": { "error": "answered 504", "error_kind": "may_have_arrived", "error_status": 504, "may_send_twice": true } }]);
+    let case = case_of(&workflow, &failed, "crm-lost").unwrap();
+    assert_eq!(
+        case["fails"],
+        json!({ "customer": { "error": "answered 504", "kind": "may_have_arrived", "status": 504 } })
+    );
+    let ran = run_case(
+        &workflow,
+        &Case::read(None, &case).unwrap(),
+        &DryRun::default(),
+        None,
+    )
+    .await;
+    assert!(ran.passed, "{:?}", ran.differed);
+    assert_eq!(ran.run["steps"][0]["error_kind"], "may_have_arrived");
 }

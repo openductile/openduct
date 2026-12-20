@@ -56,11 +56,23 @@ impl Run<'_> {
                 }
                 Ok(Some(Flow::Next))
             }
-            Stand::Fails(error) => {
-                let result = Value::from_json(&json!({ "error": error }));
-                self.record(step, 1, 0, result, Some(error.clone()));
+            Stand::Fails(error, kind) => {
+                // What its request came to, as the case says: a write that may have arrived may be sent twice
+                // unless the step says that does no harm, as in a real run.
+                let failure = kind.map(|delivery| crate::delivery::Failure {
+                    delivery,
+                    may_send_twice: delivery.may_have_arrived()
+                        && super::tries::writes(step)
+                        && !self.twice_is_fine(step),
+                });
+                let mut result = json!({ "error": error });
+                if let Some(fields) = result.as_object_mut() {
+                    fields.extend(crate::delivery::Failure::fields(failure));
+                }
+                self.record(step, 1, 0, Value::from_json(&result), Some(error.clone()));
                 if let Some(last) = self.records.last_mut() {
                     last.test = Some(Value::record(note));
+                    last.failure = failure;
                 }
                 if step.continue_on_error {
                     Ok(Some(Flow::Next))

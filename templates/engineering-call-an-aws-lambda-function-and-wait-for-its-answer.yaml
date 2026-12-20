@@ -1,0 +1,77 @@
+format: 2
+name: Call an AWS Lambda function and wait for its answer
+description: >-
+  One address your other tools call to run an AWS Lambda function and get its answer in the same call - a price
+  worked out, a credit check, a discount for a customer - without each tool holding AWS keys of its own. The caller
+  posts the function's two values (here a customer id and an amount); the workflow calls the function with them as
+  its args, waits for it (up to two minutes), and answers with what the function gave. A call sent twice within a
+  day - a retry after a timeout - gets the first answer back and the function is not run a second time: the key is
+  made from the function and its args. A call with a value missing is refused with 400 before anything runs, and a
+  function that fails is answered with 502 and its own message. Nothing is sent to a model. Needs: an AWS Lambda
+  credential called aws_lambda (an access key that may invoke the function, and its region), and callers that post
+  to this workflow's address with the header "x-openduct-token: <this workflow's token>".
+category: Engineering
+trigger:
+  webhook:
+    token: ""
+    # The same function with the same args within a day is one call: its repeat gets the first answer.
+    idempotency:
+      key: '{{ sha256(Coalesce(value.function, "") & to_json({args: [value.customer_id, value.amount]})) }}'
+      keep: 24h
+# What a test runs on: a call from another tool.
+sample:
+  function: price-quote
+  customer_id: cus_4821
+  amount: 249.5
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the function called when the caller names none (its name or ARN), the functions
+      # callers may name, and a version or alias (empty for the latest).
+      function: '{{ "discount-for-customer" }}'
+      allowed: '{{ ["discount-for-customer", "credit-check"] }}'
+      qualifier: '{{ "" }}'
+  - name: call
+    set:
+      function: "{{ Coalesce(value.function, steps.settings.function) }}"
+      # What the function is called with, as JSON text: shown in the run, and its record is what is sent.
+      payload: "{{ to_json({args: [customer_id, amount]}) }}"
+  - name: checked
+    if:
+      when: >-
+        {{ Or(IsBlank(customer_id), Not(IsNumeric(amount)), Not(steps.call.function in steps.settings.allowed)) }}
+      then:
+        - name: refused
+          respond:
+            status: 400
+            body:
+              error: >-
+                {{ If(Not(steps.call.function in steps.settings.allowed), "This function may not be called from here: " & steps.call.function,
+                "Send customer_id and amount (a number).") }}
+        - stop: {}
+  - name: result
+    aws_lambda:
+      action: invoke_function
+      credential: aws_lambda
+      function_name: "{{ steps.call.function }}"
+      payload: "{{ ParseJSON(steps.call.payload) }}"
+      qualifier: "{{ steps.settings.qualifier }}"
+    retry: { attempts: 2, wait: 5s }
+    on_error: continue
+  - name: failed
+    if:
+      when: "{{ Not(IsBlank(steps.result.error)) }}"
+      then:
+        - name: said_so
+          respond:
+            status: 502
+            body: { function: "{{ steps.call.function }}", error: "{{ steps.result.error }}" }
+        - stop: {}
+  - name: answered
+    respond:
+      status: 200
+      within: 2m
+      body:
+        function: "{{ steps.call.function }}"
+        args: "{{ ParseJSON(steps.call.payload).args }}"
+        answer: "{{ steps.result }}"

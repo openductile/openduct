@@ -4,6 +4,10 @@ A workflow's steps run one after another. Two ways let several go at the same ti
 and a loop whose items go **at once**. A **repeat** step tries its steps again until what they gave is good. A step's
 **undo** runs when a later step makes the run fail.
 
+A workflow that other workflows run (`run_workflow`), the website calls and agents use as a tool can say what it takes
+and answers once, held for every caller - its input checked before anything runs, an empty answer failing rather than
+passing, a retry's key, the version in each answer: see [shared workflows](shared-workflows.md).
+
 ## Branches at once: parallel
 
 ```yaml
@@ -91,7 +95,8 @@ steps in a box on the canvas, as a loop's.
   `max`).
 - **What it cannot hold:** a step that waits for a person, a call or a time (a form, an approval, a `wait` longer than
   an hour): a repeat's tries go on within the run. A workflow that has one is refused when it is read. An AI agent in
-  it whose tools ask a person first asks in the studio.
+  it whose tools ask a person first asks in the studio. To ask a person each time round - make, ask, change, ask
+  again - use [rounds of changes](forms.md#rounds-of-changes), whose approval waits on the log each round.
 - **A run cut short** goes on from the try that was going: the tries that had ended, and the steps of that try that
   had, are taken from the run's journal, and their waits are not waited again. Each step's record says which try it
   was (`place`: `finished:2`).

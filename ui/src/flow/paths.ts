@@ -24,7 +24,7 @@ const caseOf = (part: Part): number | null => (part.startsWith("case") ? Number(
 const branchOf = (step: Step, part: Part): Step[] => {
   const routed = aiBranchOf(step, part) ?? parallelBranchOf(step, part); // more AI steps: a category's steps
   if (routed) return routed;
-  if (part === "steps") return (((step.for_each ?? step.repeat) as { steps?: Step[] } | undefined)?.steps ?? []) as Step[];
+  if (part === "steps") return (((step.for_each ?? step.repeat ?? step.rounds) as { steps?: Step[] } | undefined)?.steps ?? []) as Step[];
   const n = caseOf(part);
   const choice = step.switch as Choice | undefined;
   if (n !== null) return choice?.cases?.[n]?.steps ?? [];
@@ -36,6 +36,7 @@ const withBranch = (step: Step, part: Part, steps: Step[]): Step => {
   const routed = aiWithBranch(step, part, steps) ?? parallelWithBranch(step, part, steps); // more AI steps
   if (routed) return routed;
   if (part === "steps" && step.repeat) return { ...step, repeat: { ...(step.repeat as object), steps } }; // repeat until good
+  if (part === "steps" && step.rounds) return { ...step, rounds: { ...(step.rounds as object), steps } }; // rounds of changes
   if (part === "steps") return { ...step, for_each: { ...(step.for_each as object), steps } };
   const n = caseOf(part);
   const choice = (step.switch ?? {}) as Choice;

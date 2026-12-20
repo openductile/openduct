@@ -179,6 +179,8 @@ fn compile_cel(source: &str, written: &str, formula: bool) -> Result<Compiled, S
             .parse(written)
             .map_err(|e| syntax_error(written, &e))?;
         let spaces = check_tree(&expr)?;
+        // The paths it reads, from the tree as written: before the rewrites below put calls where reads were.
+        let paths = crate::paths::of(&expr);
         let mut next_id = u64::MAX / 2;
         // Questions about what a message does not have are answered for what they ask (see `absent`).
         absent::rewrite(&mut expr, &mut next_id);
@@ -206,6 +208,7 @@ fn compile_cel(source: &str, written: &str, formula: bool) -> Result<Compiled, S
             variables,
             row_fields: fallback,
             formula,
+            paths,
         }))
     }
 }
@@ -223,6 +226,8 @@ struct CelExpression {
     /// Whether it was written as a formula: a formula's records keep their fields in the order they arrived or were
     /// written in.
     formula: bool,
+    /// The field paths it reads ([`crate::paths`]).
+    paths: Vec<crate::PathRead>,
 }
 
 /// The names `node` reads: `direct` where it reads them, `fallback` where it reads one only when a formula's row has
@@ -286,6 +291,10 @@ impl Expression for CelExpression {
             .filter(|(n, named)| *named && !self.row_fields.contains(n))
             .map(|(n, _)| n.clone())
             .collect()
+    }
+
+    fn paths(&self) -> Vec<crate::PathRead> {
+        self.paths.clone()
     }
 
     fn evaluate(&self, env: &Message<'_>) -> Result<Value, String> {

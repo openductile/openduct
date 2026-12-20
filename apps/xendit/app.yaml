@@ -1,0 +1,166 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Xendit: written by hand from Xendit's API reference (read 2026-12-19; each page carries its API description):
+# Create a session (https://docs.xendit.co/apidocs/create-session: POST /sessions), Get the status of a session
+# (https://docs.xendit.co/apidocs/get-session), Cancel a session (https://docs.xendit.co/apidocs/cancel-session),
+# Create Payout (https://docs.xendit.co/apidocs/create-payout-v3: POST /v3/payouts with the api-version and
+# idempotency-key headers), Get Payout by ID (https://docs.xendit.co/apidocs/get-payout-v3-by-id), Cancel Payout
+# (https://docs.xendit.co/apidocs/cancel-payout) and Get balance (https://docs.xendit.co/apidocs/get-balance). The
+# secret key is the user name of HTTP basic, with no password; a refusal is {error_code, message}. The invoices
+# the app had before (/v2/invoices) and its payouts (/v2/payouts) are not in this reference, which calls invoices
+# legacy and points to Payment Sessions. Labels and descriptions are our own words.
+format: 2
+app: xendit
+name: Xendit
+category: payments_banking
+description: "Payments in Southeast Asia with Xendit: a payment link made for a customer and its status read, money paid out to a bank account or wallet, and the account's balance."
+docs: "https://docs.xendit.co/apidocs/create-session"
+hosts: [api.xendit.co]
+base_url: "https://api.xendit.co"
+sign_in:
+  - id: xendit
+    label: "A secret API key"
+    fields:
+      - { name: api_key, label: "The secret API key from the Xendit dashboard (with Money-out write permission for payouts)", secret: true }
+    basic: { username: "{{ credential.api_key }}" }
+# Xendit's refusals: {error_code, message}, with errors beside them when fields fail.
+error: "status >= 400 && type(value) == map ? (has(value.message) ? string(value.message) : has(value.error_code) ? string(value.error_code) : null) : null"
+# A payout carries the key in idempotency-key: the same key with the same body gives the first payout again.
+idempotency_key:
+  header: idempotency-key
+  docs: https://docs.xendit.co/apidocs/create-payout-v3
+  actions: [create_payout]
+check: get_balance
+default_action: create_payment_link
+actions:
+  create_payment_link:
+    label: "Create a payment link"
+    description: >-
+      A one-time payment asked of a customer on Xendit's hosted checkout page (a Payment Session of type PAY, mode
+      PAYMENT_LINK): the answer's payment_link_url is the page to send them to, and its status is ACTIVE until it
+      is paid (COMPLETED), runs out (EXPIRED, after 30 minutes unless you say) or is cancelled.
+    write: true
+    method: POST
+    path: /sessions
+    inputs:
+      - { name: reference_id, label: "Your own reference for it, such as the order's number (at most 64 characters)", required: true }
+      - { name: amount, label: "The amount to collect", required: true, kind: number }
+      - { name: currency, label: "The currency: IDR, PHP, VND, THB, SGD, MYR or USD", required: true }
+      - { name: country, label: "The country of the payment: ID, PH, VN, TH, SG or MY", required: true }
+      - { name: customer_id, label: "The Xendit customer's id (or give customer)" }
+      - { name: customer, label: "The customer: type INDIVIDUAL, your reference_id, email, mobile_number, and individual_detail with given_names and surname", kind: record }
+      - { name: description, label: "What the payment is for" }
+      - { name: items, label: "What is bought: a list of items, each with name, quantity, net_unit_amount, ...", kind: list }
+      - { name: allowed_payment_channels, label: "Only these ways of paying, by their codes (OVO, DANA, ...)", kind: list }
+      - { name: expires_at, label: "When the link runs out (2026-12-19T10:30:00Z)" }
+      - { name: locale, label: "The page's language, such as en" }
+      - { name: success_return_url, label: "Where the customer goes after paying (https)" }
+      - { name: cancel_return_url, label: "Where the customer goes when they stop (https)" }
+      - { name: metadata, label: "Your own names and values, kept with it", kind: record }
+    send:
+      reference_id: "{{ input.reference_id }}"
+      session_type: PAY
+      mode: PAYMENT_LINK
+      amount: "{{ input.amount }}"
+      currency: "{{ input.currency }}"
+      country: "{{ input.country }}"
+      customer_id: "{{ input.customer_id }}"
+      customer: "{{ input.customer }}"
+      description: "{{ input.description }}"
+      items: "{{ input.items }}"
+      allowed_payment_channels: "{{ input.allowed_payment_channels }}"
+      expires_at: "{{ input.expires_at }}"
+      locale: "{{ input.locale }}"
+      success_return_url: "{{ input.success_return_url }}"
+      cancel_return_url: "{{ input.cancel_return_url }}"
+      metadata: "{{ input.metadata }}"
+    output: { payment_session_id: text, created: text, updated: text, reference_id: text, customer_id: text, session_type: text, currency: text, amount: number, country: text, mode: text, expires_at: text, locale: text, description: text, status: text, payment_link_url: text, payment_id: text, payment_request_id: text, payment_token_id: text, business_id: text }
+  get_payment_link:
+    label: "Look up a payment link"
+    description: "A payment link by its session's id: its status (ACTIVE, COMPLETED, EXPIRED, CANCELED), amount, reference and, once paid, the payment's id."
+    method: GET
+    path: "/sessions/{{ input.session_id }}"
+    inputs:
+      - { name: session_id, label: "The session's id (ps-...)", required: true }
+    output: { payment_session_id: text, created: text, updated: text, reference_id: text, customer_id: text, session_type: text, currency: text, amount: number, country: text, mode: text, expires_at: text, locale: text, description: text, status: text, payment_link_url: text, payment_id: text, payment_request_id: text, payment_token_id: text, business_id: text }
+  cancel_payment_link:
+    label: "Cancel a payment link"
+    description: "A payment link that is still active cancelled, so it can no longer be paid."
+    write: true
+    method: POST
+    path: "/sessions/{{ input.session_id }}/cancel"
+    body: none
+    inputs:
+      - { name: session_id, label: "The session's id (ps-...)", required: true }
+    output: { payment_session_id: text, created: text, updated: text, reference_id: text, customer_id: text, session_type: text, currency: text, amount: number, country: text, mode: text, expires_at: text, locale: text, description: text, status: text, payment_link_url: text, payment_id: text, payment_request_id: text, payment_token_id: text, business_id: text }
+  create_payout:
+    label: "Create a payout"
+    description: >-
+      Money sent to a bank account or a wallet, in the same country or abroad. Amounts are in the currency's
+      smallest unit (50000 is PHP 500.00); give the amount you send or the amount that arrives, never both. The
+      answer is the payout with its id (po-...) and status (ACCEPTED at first); Look up a payout says when it has
+      SUCCEEDED or FAILED.
+    write: true
+    method: POST
+    path: /v3/payouts
+    headers: { api-version: "2025-09-01" }
+    inputs:
+      - { name: reference_id, label: "Your own reference for the payout", required: true }
+      - { name: recipient, label: "Who is paid: type (INDIVIDUAL or BUSINESS), given_name and surname or business_name, relationship (CUSTOMER, EMPLOYEE, SUPPLIER, ...), address (country, city, street_line_1, ...) and account_details (currency, account_country, account_holder_name, account_number, routing_type_1, routing_value_1)", required: true, kind: record }
+      - { name: source_currency, label: "The currency you send from (needed without a quote)" }
+      - { name: source_amount, label: "How much you send, in the smallest unit (not with a destination amount)", kind: number }
+      - { name: destination_currency, label: "The currency that arrives (needed without a quote)" }
+      - { name: destination_amount, label: "Or how much arrives, in the smallest unit (not with a source amount)", kind: number }
+      - { name: quote_id, label: "A quote's id, from Xendit's quotes, in place of the currencies" }
+      - { name: source_of_fund, label: "Where the money comes from: BUSINESS_REVENUE, SALARY, PERSONAL_SAVINGS, INVESTMENT, LOAN, BUSINESS_ARRANGEMENT, LEGACY or OTHER", required: true }
+      - { name: purpose_code, label: "What it is for: SALARY, FAMILY, EDUCATION, MEDICAL, TRAVEL, UTILITIES, ... (Xendit's purpose codes)", required: true }
+      - { name: description, label: "Words for the recipient's bank statement, where the bank shows them" }
+      - { name: metadata, label: "Your own names and values, kept with it", kind: record }
+    send:
+      reference_id: "{{ input.reference_id }}"
+      recipient: "{{ input.recipient }}"
+      payout_details:
+        quote_id: "{{ input.quote_id }}"
+        source_currency: "{{ input.source_currency }}"
+        source_amount: "{{ input.source_amount }}"
+        destination_currency: "{{ input.destination_currency }}"
+        destination_amount: "{{ input.destination_amount }}"
+      source_of_fund: "{{ input.source_of_fund }}"
+      purpose_code: "{{ input.purpose_code }}"
+      description: "{{ input.description }}"
+      metadata: "{{ input.metadata }}"
+    output: { payout_id: text, status: text, reference_id: text, type: text, source_currency: text, source_amount: number, destination_currency: text, destination_amount: number, sender: record, recipient: record, source_of_fund: text, purpose_code: text, description: text, created: text, updated: text, estimated_arrival_time: text, failure_code: text, business_id: text, metadata: record }
+  get_payout:
+    label: "Look up a payout"
+    description: "A payout by its id: its status (ACCEPTED, ROUTING, REQUESTED, SUCCEEDED, FAILED, CANCELLED, REVERSED, ...), amounts, recipient, when it should arrive and, when it failed, why (failure_code)."
+    method: GET
+    path: "/v3/payouts/{{ input.payout_id }}"
+    headers: { api-version: "2025-09-01" }
+    inputs:
+      - { name: payout_id, label: "The payout's id (po-...)", required: true }
+    output: { payout_id: text, status: text, reference_id: text, type: text, source_currency: text, source_amount: number, destination_currency: text, destination_amount: number, sender: record, recipient: record, source_of_fund: text, purpose_code: text, description: text, created: text, updated: text, estimated_arrival_time: text, failure_code: text, business_id: text, metadata: record }
+  cancel_payout:
+    label: "Cancel a payout"
+    description: "A payout cancelled while Xendit still can; one already on its way is refused."
+    write: true
+    method: POST
+    path: "/v3/payouts/{{ input.payout_id }}/cancel"
+    body: none
+    headers: { api-version: "2025-09-01" }
+    inputs:
+      - { name: payout_id, label: "The payout's id (po-...)", required: true }
+    output: { payout_id: text, status: text, reference_id: text, type: text, source_currency: text, source_amount: number, destination_currency: text, destination_amount: number, sender: record, recipient: record, source_of_fund: text, purpose_code: text, description: text, created: text, updated: text, estimated_arrival_time: text, failure_code: text, business_id: text, metadata: record }
+  get_balance:
+    label: "Get the balance"
+    description: "How much money the Xendit account holds: its cash balance now, or its holding balance, in one currency, or as it was at a time."
+    method: GET
+    path: /balance
+    inputs:
+      - { name: account_type, label: "CASH (when empty) or HOLDING" }
+      - { name: currency, label: "The currency, for an account with several: IDR, PHP, USD, VND, THB, MYR, SGD, EUR, GBP, HKD or AUD" }
+      - { name: at_timestamp, label: "The balance as it was at this time (2026-12-01T00:00:00Z)" }
+    query:
+      account_type: "{{ input.account_type }}"
+      currency: "{{ input.currency }}"
+      at_timestamp: "{{ input.at_timestamp }}"
+    output: { balance: number }

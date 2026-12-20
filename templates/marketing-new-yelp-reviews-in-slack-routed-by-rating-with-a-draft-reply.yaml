@@ -1,0 +1,69 @@
+format: 2
+name: New Yelp reviews in Slack, sent to the right people by rating, each with a draft reply
+description: >-
+  Every half hour your business's newest Yelp reviews are read, and each one not seen before is posted to Slack
+  with a reply drafted by an AI agent. Where it goes depends on the stars: one or two go straight to the owner's
+  channel, marked to answer now; three go to the team to answer today; four and five get a short thank-you draft in
+  the team channel. The draft answers what the reviewer wrote, in your tone, admits a real fault and never argues;
+  a person posts it on Yelp. The reviewer's name is not given to the model, and email addresses and phone numbers
+  in a review are masked. Needs: a Yelp credential called yelp, a Slack credential called slack, and an AI
+  credential called model.
+category: Marketing
+trigger:
+  schedule: { every: 30m }
+# What a test runs on: the time the schedule was due.
+sample:
+  scheduled_at: "2026-12-18T10:30:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the business's id on Yelp (the last part of its page's address), its name, the
+      # two Slack channels, and how your replies should sound.
+      business_id: '{{ "harbour-road-bakery-bristol" }}'
+      business: '{{ "Harbour Road Bakery" }}'
+      owner_channel: '{{ "#owner" }}'
+      team_channel: '{{ "#reviews" }}'
+      tone: '{{ "Warm, plain, first person plural. Never defensive." }}'
+  - name: reviews
+    yelp:
+      action: get_reviews
+      credential: yelp
+      business_id: "{{ steps.settings.business_id }}"
+    retry: { attempts: 3, wait: 30s }
+  - name: fresh
+    only_new:
+      items: "{{ If(IsTable(steps.reviews), steps.reviews, []) }}"
+      key: "{{ item.id }}"
+  - name: each
+    for_each:
+      items: "{{ If(IsTable(steps.fresh), steps.fresh, []) }}"
+      steps:
+        # Where it goes: by the stars.
+        - name: route
+          set:
+            to: '{{ With({ review: item }, case(review.rating <= 2, "owner now", review.rating = 3, "team today", "thank you")) }}'
+        - name: draft
+          ai:
+            credential: model
+            system: >-
+              {{ "You draft the public reply of " & steps.settings.business & " to a Yelp review. At most four
+              sentences. Answer what the reviewer actually wrote. For a low rating: say sorry for what went wrong
+              without excuses, say what will be done or ask them to get in touch, and never argue. For a high
+              rating: thank them and name one thing they liked. Do not offer money or vouchers. Do not use the
+              reviewer's name. Tone: " & steps.settings.tone }}
+            prompt: '{{ item.rating & " stars. " & Left(Coalesce(item.text, ""), 2000) }}'
+            temperature: 0.4
+            max_tokens: 250
+          retry: { attempts: 2, wait: 15s }
+          on_error: continue
+        - name: post
+          slack:
+            action: send
+            credential: slack
+            channel: '{{ If(steps.route.to = "owner now", steps.settings.owner_channel, steps.settings.team_channel) }}'
+            text: >-
+              {{ Switch(steps.route.to, "owner now", ":rotating_light: *Answer now* - ", "team today", "*Answer today* - ", "*A thank-you to post* - ") &
+              "a " & item.rating & "-star Yelp review" & Char(10) & "> " & Substitute(Left(Coalesce(item.text, ""), 1200), Char(10), " ") & Char(10) &
+              Coalesce(item.url, "") & Char(10) & Char(10) & "*Draft reply:*" & Char(10) &
+              Coalesce(steps.draft.text, "(no draft could be written - please answer by hand)") }}
+          retry: { attempts: 3, wait: 15s }

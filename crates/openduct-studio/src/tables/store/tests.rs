@@ -66,6 +66,7 @@ fn def(id: &str, workspace: &str, name: &str, columns: &[(&str, &str)]) -> Table
             .map(|(n, k)| ColumnDef {
                 name: (*n).to_owned(),
                 kind: (*k).to_owned(),
+                dimensions: None,
             })
             .collect(),
         created: 0,
@@ -97,6 +98,50 @@ fn rows_read_before_their_table_take_its_types_once_it_comes() {
     assert_eq!(inner.bytes["T"], 0);
     apply(&mut inner, &def_key("T"), None);
     assert!(inner.tables.is_empty() && inner.defs.is_empty());
+}
+
+#[test]
+fn a_vector_column_keeps_its_length_and_its_rows_read_back_as_vectors() {
+    let mut inner = Inner::default();
+    let mut notes = def("V", "w", "notes", &[("text", "text"), ("embedding", "vector")]);
+    notes.columns[1].dimensions = Some(3);
+    let written = serde_json::to_value(&notes).unwrap();
+    assert_eq!(
+        written["columns"][1],
+        serde_json::json!({ "name": "embedding", "type": "vector", "dimensions": 3 })
+    );
+    assert!(
+        written["columns"][0].get("dimensions").is_none(),
+        "only a vector says a length"
+    );
+    apply(&mut inner, &def_key("V"), Some(written));
+    let row = RowRecord {
+        id: 1,
+        values: serde_json::from_str(r#"{"text": "milk", "embedding": [0.5, -0.25, 0.125]}"#).unwrap(),
+        created: 1,
+        updated: 1,
+    };
+    apply(&mut inner, &row_key("V", 1), serde_json::to_value(&row).ok());
+    let table = &inner.tables["V"];
+    assert_eq!(table.columns[1].kind, ColumnType::Vector(Some(3)));
+    assert_eq!(table.rows[&1].values["embedding"].to_json(), "[0.5,-0.25,0.125]");
+    // Counted as written: not 30 bytes a number.
+    assert!(inner.bytes["V"] < 200, "{}", inner.bytes["V"]);
+    // A definition without a length is a vector of any one length; one of an unknown type, JSON.
+    let any = def("A", "w", "any", &[("e", "vector"), ("x", "embedding")]);
+    assert_eq!(
+        any.columns(),
+        vec![
+            Column {
+                name: "e".to_owned(),
+                kind: ColumnType::Vector(None)
+            },
+            Column {
+                name: "x".to_owned(),
+                kind: ColumnType::Json
+            },
+        ]
+    );
 }
 
 /// A broker in memory, and two stores on it: two nodes of a cluster, which share their broker's topics.
@@ -354,4 +399,67 @@ async fn a_turn_its_holder_never_gave_back_runs_out_and_a_failed_plan_writes_not
             .contains("is not a number")
     );
     assert_eq!(count_of(&b.table("w", "hits").await.unwrap()), "2");
+}
+
+/// A run's insert into `notes`: one row with a vector of `length` numbers.
+fn add_vector<'a>(length: usize) -> Plan<'a> {
+    Box::new(move |data: &TableData| {
+        let vector = Value::from_json(&serde_json::json!(vec![0.5; length]));
+        let values = openduct_flow::tables::row_values(
+            data,
+            &[("embedding".to_owned(), vector)].into_iter().collect(),
+        )?;
+        Ok((
+            Changes {
+                put: vec![Row {
+                    id: data.next_id,
+                    values: Arc::new(values),
+                    created: 0,
+                    updated: 0,
+                }],
+                next_id: data.next_id + 1,
+                ..Changes::default()
+            },
+            Value::Null,
+        ))
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_nodes_writing_vectors_of_two_lengths_at_once_keep_one_length() {
+    let (_broker, a, b) = two_nodes().await;
+    let notes = def("N", "w", "notes", &[("embedding", "vector")]);
+    a.in_turns(&["tables/w".to_owned()], |_| {
+        Ok((vec![def_write(&notes, true)], ()))
+    })
+    .await
+    .unwrap();
+    // Eight runs at once on two nodes, half with vectors of 3 numbers and half of 4, into a column that says no
+    // length: the first written sets it, and each of the other length is refused.
+    let mut runs = Vec::new();
+    for n in 0..8_usize {
+        let store = Arc::clone(if n % 2 == 0 { &a } else { &b });
+        runs.push(tokio::spawn(async move {
+            store.change_table("w", "notes", add_vector(3 + n % 2)).await
+        }));
+    }
+    let mut kept = 0;
+    for run in runs {
+        match run.await.unwrap() {
+            Ok(_) => kept += 1,
+            Err(e) => assert!(e.contains("but the column's vectors have"), "{e}"),
+        }
+    }
+    let table = b.table("w", "notes").await.unwrap();
+    assert_eq!(table.rows.len(), kept);
+    assert_eq!(kept, 4, "the four of the first length written");
+    let lengths: std::collections::BTreeSet<usize> = table
+        .rows
+        .values()
+        .map(|r| match &r.values["embedding"] {
+            Value::List(items) => items.len(),
+            _ => 0,
+        })
+        .collect();
+    assert_eq!(lengths.len(), 1, "{lengths:?}");
 }

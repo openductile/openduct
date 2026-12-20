@@ -43,6 +43,10 @@ pub(crate) const RESERVED: &[&str] = &[
     "when",
     "every",
     "max_items",
+    // A workflow's events lined up by who sent them (model/lane.rs).
+    "key",
+    "gather",
+    "one_at_a_time",
 ];
 
 #[derive(Deserialize)]
@@ -53,6 +57,12 @@ struct TriggerFile {
     description: String,
     #[serde(default)]
     inputs: Vec<Json>,
+    /// Who sent an event, and its text, over `value` (the event as its run gets it): a messaging app's sender or
+    /// chat, and the message's words - what a workflow's events are lined up and gathered by unless it says.
+    #[serde(default)]
+    key: Option<String>,
+    #[serde(default)]
+    text: Option<String>,
     #[serde(default)]
     poll: Option<Map<String, Json>>,
     #[serde(default)]
@@ -129,6 +139,10 @@ pub struct TriggerDef {
     /// What a workflow's trigger gives it (a form's id, a channel): plain values, not expressions.
     pub inputs: Vec<Input>,
     pub how: How,
+    /// Who sent an event (over `value`, the event): its runs go one after another, unless the workflow says.
+    pub key: Option<Compiled>,
+    /// An event's text, for a gathered run's `gathered_text`.
+    pub text: Option<Compiled>,
 }
 
 #[derive(Debug)]
@@ -431,6 +445,8 @@ pub(super) fn read(
                 description: file.description,
                 inputs,
                 how,
+                key: optional(file.key.as_ref(), &format!("{here}.key"))?,
+                text: optional(file.text.as_ref(), &format!("{here}.text"))?,
             },
         ));
     }

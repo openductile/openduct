@@ -1,0 +1,140 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Flutterwave: written by hand from Flutterwave's v3 API reference (developer.flutterwave.com, the pages marked
+# v3.0.0, and the description "Flutterwave v3" at https://developer.flutterwave.com/api/v3/openapi.json), read
+# 2026-12-19: Authentication (the secret key as a bearer token), Get Multiple Transactions (GET /v3/transactions:
+# from and to required; page, status, tx_ref, customer_email, currency; meta.page_info), Verify a Transaction
+# (GET /v3/transactions/{id}/verify), Initiate a Transfer (POST /v3/transfers: account_bank, account_number,
+# amount and currency required; a unique reference is what stops a transfer being made twice), Checkout (POST
+# /v3/payments: amount, tx_ref and customer.email required; answered {data: {link}}), Get Multiple Wallet
+# Balances (GET /v3/balances), Resolve Account Details (POST /v3/accounts/resolve); answers as
+# {status, message, data}, refusals {status: "error", message}. Labels and descriptions are our own words.
+format: 2
+app: flutterwave
+name: Flutterwave
+category: payments
+description: "Payments in Flutterwave: transactions listed and verified, a checkout link made, a transfer sent to a bank account, a bank account's holder looked up and the wallet balances read."
+docs: https://developer.flutterwave.com/api/v3/openapi.json
+hosts: [api.flutterwave.com]
+base_url: https://api.flutterwave.com/v3
+sign_in:
+  - id: flutterwave
+    label: A secret key
+    fields:
+      - { name: secret_key, label: "The secret key (Flutterwave dashboard: Settings, API keys; a test key moves no money)", secret: true }
+    headers:
+      Authorization: "Bearer {{ credential.secret_key }}"
+# Flutterwave refuses with {"status": "error", "message": "words"}.
+error: "status >= 400 && type(value) == map && has(value.message) && value.message != null ? string(value.message) : null"
+check: list_balances
+actions:
+  list_transactions:
+    label: List transactions
+    description: The payments collected between two dates, each with its reference, amount, currency, status, how it was paid and the customer; every page.
+    method: GET
+    path: /transactions
+    inputs:
+      - { name: from, label: "From this date (YYYY-MM-DD)", required: true }
+      - { name: to, label: "To this date (YYYY-MM-DD)", required: true }
+      - { name: status, label: "Only successful or only failed ones" }
+      - { name: currency, label: "Only this currency (NGN, USD, GBP ...)" }
+      - { name: customer_email, label: "Only this customer's (their email address)" }
+      - { name: tx_ref, label: "Only the transaction with this reference of yours" }
+    query:
+      from: "{{ input.from }}"
+      to: "{{ input.to }}"
+      status: "{{ input.status }}"
+      currency: "{{ input.currency }}"
+      customer_email: "{{ input.customer_email }}"
+      tx_ref: "{{ input.tx_ref }}"
+    items: "has(value.data) && value.data != null ? value.data : []"
+    next: "has(value.meta) && has(value.meta.page_info) && value.meta.page_info.current_page < value.meta.page_info.total_pages ? {'page': string(value.meta.page_info.current_page + 1)} : null"
+    max_pages: 20
+    output: &transaction { id: number, tx_ref: text, flw_ref: text, amount: number, currency: text, charged_amount: number, app_fee: number, merchant_fee: number, amount_settled: number, processor_response: text, narration: text, status: text, payment_type: text, created_at: text, customer: record, account_id: number }
+  verify_transaction:
+    label: Verify a transaction
+    description: One transaction by its Flutterwave id, to confirm a payment went through - its status, amount, currency and reference.
+    method: GET
+    path: "/transactions/{{ input.id }}/verify"
+    inputs:
+      - { name: id, label: "The transaction's id (a number)", required: true }
+    result: value.data
+    output: *transaction
+  create_transfer:
+    label: Send a transfer
+    description: Money sent from your balance to a bank account. Flutterwave queues it; a reference of your own, never used before, is what keeps it from being sent twice.
+    write: true
+    method: POST
+    path: /transfers
+    inputs:
+      - { name: account_bank, label: "The recipient's bank code (such as 044)", required: true }
+      - { name: account_number, label: "The recipient's account number", required: true }
+      - { name: amount, label: "The amount", kind: number, required: true }
+      - { name: currency, label: "The currency (NGN, USD, GBP ...)", required: true }
+      - { name: reference, label: "A reference of your own, unique to this transfer", required: true }
+      - { name: narration, label: "What the transfer is for" }
+      - { name: beneficiary_name, label: "The recipient's full name" }
+      - { name: debit_currency, label: "Take the money from this currency's balance" }
+      - { name: callback_url, label: "An address Flutterwave tells when the transfer is done" }
+    send:
+      account_bank: "{{ input.account_bank }}"
+      account_number: "{{ input.account_number }}"
+      amount: "{{ input.amount }}"
+      currency: "{{ input.currency }}"
+      reference: "{{ input.reference }}"
+      narration: "{{ input.narration }}"
+      beneficiary_name: "{{ input.beneficiary_name }}"
+      debit_currency: "{{ input.debit_currency }}"
+      callback_url: "{{ input.callback_url }}"
+    result: value.data
+    output: { id: number, account_number: text, bank_code: text, full_name: text, created_at: text, currency: text, debit_currency: text, amount: number, fee: number, status: text, reference: text, narration: text, complete_message: text, requires_approval: number, is_approved: number, bank_name: text }
+  create_payment_link:
+    label: Create a checkout link
+    description: A hosted checkout page for one payment of a set amount by one customer; the step gives the link to send them to.
+    write: true
+    method: POST
+    path: /payments
+    inputs:
+      - { name: tx_ref, label: "A reference of your own, unique to this payment", required: true }
+      - { name: amount, label: "The amount to collect", kind: number, required: true }
+      - { name: customer_email, label: "The customer's email address", required: true }
+      - { name: currency, label: "The currency (NGN unless you say)" }
+      - { name: customer_name, label: "The customer's name" }
+      - { name: customer_phone, label: "The customer's mobile number" }
+      - { name: title, label: "A title shown on the checkout page" }
+      - { name: redirect_url, label: "Where the customer is sent after paying" }
+      - { name: payment_options, label: "The ways to pay to show, separated by commas" }
+    send:
+      tx_ref: "{{ input.tx_ref }}"
+      amount: "{{ input.amount }}"
+      currency: "{{ input.currency }}"
+      redirect_url: "{{ input.redirect_url }}"
+      customer: { email: "{{ input.customer_email }}", name: "{{ input.customer_name }}", phone_number: "{{ input.customer_phone }}" }
+      customizations: { title: "{{ input.title }}" }
+      payment_options: "{{ input.payment_options }}"
+    result: "{'link': value.data.link, 'tx_ref': input.tx_ref}"
+    output: { link: text, tx_ref: text }
+  list_balances:
+    label: List balances
+    description: What each currency's wallet holds - the available balance and the ledger balance.
+    method: GET
+    path: /balances
+    items: "has(value.data) && value.data != null ? value.data : []"
+    output: { currency: text, available_balance: number, ledger_balance: number }
+  resolve_account:
+    label: Look up a bank account's holder
+    description: The name an account number is held in at a bank, to check before money is sent.
+    method: POST
+    path: /accounts/resolve
+    inputs:
+      - { name: account_number, label: "The account number", required: true }
+      - { name: account_bank, label: "The bank's code", required: true }
+      - { name: country, label: "The two-letter country (needed for Ghana, GH, and Uganda, UG)" }
+      - { name: type, label: "For Uganda: account or mobilemoney" }
+    send:
+      account_number: "{{ input.account_number }}"
+      account_bank: "{{ input.account_bank }}"
+      country: "{{ input.country }}"
+      type: "{{ input.type }}"
+    result: value.data
+    output: { account_number: text, account_name: text }

@@ -1,13 +1,15 @@
 // Copyright 2026 Ductile AI, Inc
 // SPDX-License-Identifier: Apache-2.0
 
-// What a workflow says of its runs, in the window of what starts it: the workflow its failed runs go to, what its
+// What a workflow says of its runs, in the window of what starts it: the workflow its failed runs go to, what CatchErr
+// does with them (CatchErr.tsx), what its
 // history keeps (for how long, how many, and of which runs only their steps), whether its runs are shown without their
 // values, the time each run saves a person - totalled on the dashboard - the most its model calls may cost, and its
 // goal (Goal.tsx).
 
 import type { Definition, WorkflowRecord } from "./api";
 import { CasesPanel } from "./Cases";
+import { CatchErrSettings } from "./CatchErr"; // failed records tried again later, and an alert by age
 import { GoalSettings } from "./Goal";
 import { WorkflowPicker } from "./StepsMore";
 
@@ -81,6 +83,7 @@ export function RunSettings(props: { definition: Definition; record: WorkflowRec
           step it failed at and why. The record goes to CatchErr as well.
         </p>
       </div>
+      <CatchErrSettings setting={d.catcherr} put={(c) => put("catcherr", c)} />
       <div className="tg-section">
         <Chips label="Keep its runs for" now={keep.for ?? ""} choices={KEEP_FOR} set={(v) => putKeep("for", v || undefined)} />
         <label className="tg-field">

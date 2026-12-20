@@ -16,7 +16,13 @@ export const TYPES: { type: ColumnType; label: string }[] = [
   { type: "boolean", label: "True / false" },
   { type: "datetime", label: "Date and time" },
   { type: "json", label: "JSON" },
+  { type: "vector", label: "Vector (an embedding)" },
 ];
+
+/** A column's type in a word or two: `number`, `vector of 1536`. */
+export function typeSaid(c: TableColumn): string {
+  return c.type === "vector" && c.dimensions ? `vector of ${c.dimensions}` : c.type;
+}
 
 export function size(bytes: number) {
   return bytes < 1024 ? `${bytes} B` : bytes < 1024 * 1024 ? `${(bytes / 1024).toFixed(1)} KiB` : `${(bytes / 1024 / 1024).toFixed(1)} MiB`;
@@ -29,13 +35,26 @@ export function ColumnsEditor(props: { columns: (TableColumn & { from?: string }
       {props.columns.map((c, i) => (
         <div className="table-column" key={i}>
           <input aria-label="Column name" placeholder="column" data-plain value={c.name} onChange={(e) => set(i, { name: e.target.value.replace(/[^A-Za-z0-9_]/g, "_") })} />
-          <select aria-label={`Type of ${c.name || "the column"}`} value={c.type} onChange={(e) => set(i, { type: e.target.value as ColumnType })}>
+          <select aria-label={`Type of ${c.name || "the column"}`} value={c.type} onChange={(e) => set(i, { type: e.target.value as ColumnType, dimensions: undefined })}>
             {TYPES.map((t) => (
               <option key={t.type} value={t.type}>
                 {t.label}
               </option>
             ))}
           </select>
+          {c.type === "vector" && (
+            <input
+              type="number"
+              min={1}
+              max={4096}
+              className="narrow"
+              aria-label={`Numbers in each vector of ${c.name || "the column"}`}
+              title="How many numbers each vector holds: the length the embedding model makes. Empty: as long as the first vector written."
+              placeholder="length"
+              value={c.dimensions ?? ""}
+              onChange={(e) => set(i, { dimensions: e.target.value === "" ? undefined : Number(e.target.value) })}
+            />
+          )}
           {c.from && c.from !== c.name && <span className="hint">was {c.from}</span>}
           <button type="button" className="quiet x-remove" title="Remove the column" aria-label={`Remove ${c.name || "the column"}`} onClick={() => props.onChange(props.columns.filter((_, j) => j !== i))}>
             ✕
@@ -50,10 +69,10 @@ export function ColumnsEditor(props: { columns: (TableColumn & { from?: string }
 }
 
 
-/** What a cell's text is sent as: JSON parsed for a JSON column, nothing for an empty one that is not text. */
+/** What a cell's text is sent as: JSON parsed for a JSON or vector column, nothing for an empty one that is not text. */
 function valueOf(text: string, type: string): unknown {
   if (text === "" && type !== "text") return null;
-  if (type === "json") {
+  if (type === "json" || type === "vector") {
     try {
       return JSON.parse(text);
     } catch {
@@ -66,6 +85,13 @@ function valueOf(text: string, type: string): unknown {
 function shown(value: unknown): string {
   if (value === null || value === undefined) return "";
   return typeof value === "object" ? JSON.stringify(value) : String(value);
+}
+
+/** A vector as a cell shows it: its first numbers, and how many it holds. */
+export function vectorSaid(value: unknown): string {
+  if (!Array.isArray(value)) return shown(value);
+  const first = value.slice(0, 3).map((n) => String(n));
+  return `[${first.join(", ")}${value.length > 3 ? ", …" : ""}] ${value.length.toLocaleString()} numbers`;
 }
 
 function Cell(props: { value: unknown; type: string; canEdit: boolean; onSave: (v: unknown) => Promise<void> }) {
@@ -82,7 +108,7 @@ function Cell(props: { value: unknown; type: string; canEdit: boolean; onSave: (
           setEditing(true);
         }}
       >
-        {shown(props.value)}
+        {props.type === "vector" ? vectorSaid(props.value) : shown(props.value)}
       </td>
     );
   }
@@ -135,6 +161,10 @@ export function TableView(props: { name: string; canEdit: boolean; limits: Table
   }, [props.name, offset, sort.column, sort.desc, applied]);
   const columns = table?.columns ?? [];
   const typeOf = (c: string) => columns.find((x) => x.name === c)?.type ?? "text";
+  const typeShown = (c: string) => {
+    const column = columns.find((x) => x.name === c);
+    return column ? typeSaid(column) : "text";
+  };
   const by = (column: string) => setSort((s) => ({ column, desc: s.column === column ? !s.desc : false }));
   const edit = async (id: number, column: string, value: unknown) => {
     await tablesApi.editRow(props.name, id, { [column]: value }).then(load, fail);
@@ -279,7 +309,7 @@ export function TableView(props: { name: string; canEdit: boolean; limits: Table
                 <th key={c} onClick={() => by(c)} className="sortable" aria-sort={sort.column === c ? (sort.desc ? "descending" : "ascending") : "none"}>
                   {c}
                   {sort.column === c ? (sort.desc ? " ↓" : " ↑") : ""}
-                  {c !== "id" && c !== "updated_at" && <span className="muted"> {typeOf(c)}</span>}
+                  {c !== "id" && c !== "updated_at" && <span className="muted"> {typeShown(c)}</span>}
                 </th>
               ))}
             </tr>

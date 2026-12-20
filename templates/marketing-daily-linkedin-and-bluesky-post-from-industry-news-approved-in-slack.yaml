@@ -1,0 +1,145 @@
+format: 2
+name: A daily LinkedIn and Bluesky post from your industry's news, edited and approved in Slack
+description: >-
+  Every weekday morning the news from the sites and blogs you follow (anything with an RSS or Atom feed) is gathered,
+  and a model picks the one story your audience will care about most and drafts two posts on it in your voice: one
+  for LinkedIn and a short one for Bluesky, each with the article's link card. The drafts come to your Slack channel with a
+  button: open it, change any word, choose where it goes - both, one, or skip today - and it is posted. Nothing is
+  posted without a person's yes; no answer by the afternoon means no post that day. Each story is offered once, and a
+  morning with no new stories sends nothing. Only the stories' titles, links and short summaries go to the model,
+  with what you say about your business. Needs: an AI credential called model, a Slack credential called slack, a
+  LinkedIn sign-in called linkedin and a Bluesky credential called bluesky (the handle and an app password).
+category: Marketing
+trigger:
+  schedule: { every: weekday, at: "08:30", timezone: Europe/London }
+sample:
+  scheduled_at: "2026-12-15T08:30:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the sources, who you are and how you sound, your LinkedIn company page's
+      # organization id (empty to post as yourself), and the Slack channel the drafts go to.
+      sources: >-
+        {{ [{name: "Trade news", url: "https://news.trade.example/feed.xml"},
+            {name: "An industry blog", url: "https://blog.example.com/rss"}] }}
+      about: >-
+        {{ "A small studio that designs and builds online shops for independent brands. We write for shop owners:
+           practical, friendly, no jargon, one clear takeaway, never salesy." }}
+      organization_id: '{{ "" }}'
+      channel: '{{ "#social" }}'
+  - name: each_source
+    for_each:
+      items: '{{ steps.settings.sources }}'
+      steps:
+        - name: read
+          web: { action: feed, url: "{{ item.url }}", max_items: 20 }
+          on_error: continue
+          retry: { attempts: 2, wait: 30s }
+        - name: from_source
+          set:
+            items: >-
+              {{ ForAll(Filter(Coalesce(steps.read.items, []) As i, And(Not(IsBlank(i.link)), Not(IsBlank(i.date)))) As j,
+              {title: Coalesce(j.title, "(no title)"), link: j.link, date: j.date, source: item.name,
+               summary: Left(regex_replace(Coalesce(j.summary, ""), "\s+", " "), 300)}) }}
+  # The last two days' stories, the newest first, and of those only the ones not offered before.
+  - name: recent
+    set:
+      items: >-
+        {{ FirstN(Sort(Filter(Flatten(ForAll(steps.each_source As s, s.from_source.items)) As k,
+        diff_time(Now(), k.date, "hours") <= 48), parse_time(date), "desc"), 25) }}
+  - name: fresh
+    only_new:
+      items: "{{ steps.recent.items }}"
+      key: "{{ item.link }}"
+  - where: "{{ CountRows(steps.fresh) > 0 }}"
+  - name: draft
+    ai:
+      credential: model
+      system: >-
+        You run the social media of the business described. From the news stories given, pick the one its audience
+        will care about most, and write two posts on it in the business's voice: what happened, and one practical
+        takeaway for the audience. LinkedIn: 600 to 1,000 characters, short paragraphs, no hashtags but two at the end,
+        no link (it is added as a card). Bluesky: under 230 characters, no hashtags, no link (it is added as a card). Use only
+        what the story says; never invent numbers or quotes.
+      prompt: >-
+        {{ "The business: " & steps.settings.about & Char(10) & Char(10) & "The stories:" & Char(10) &
+           Concat(ForAll(Sequence(CountRows(steps.fresh)) As n, With({s: Index(steps.fresh, n)}, n & ". " & s.title & " (" & s.source & "): " & s.summary)), Value, Char(10)) }}
+      schema:
+        type: object
+        properties:
+          pick: { type: integer, minimum: 1, description: "the number of the story chosen" }
+          linkedin: { type: string, maxLength: 1300 }
+          bluesky: { type: string, maxLength: 230 }
+        required: [pick, linkedin, bluesky]
+      max_tokens: 900
+    retry: { attempts: 2, wait: 30s }
+  - name: chosen
+    set:
+      story: '{{ Index(steps.fresh, If(And(steps.draft.json.pick >= 1, steps.draft.json.pick <= CountRows(steps.fresh)), steps.draft.json.pick, 1)) }}'
+  - name: words
+    set:
+      linkedin: '{{ If(steps.draft.json.linkedin <> Blank(), steps.draft.json.linkedin, Coalesce(steps.draft.text, steps.chosen.story.title)) }}'
+      bluesky: '{{ Left(If(steps.draft.json.bluesky <> Blank(), steps.draft.json.bluesky, steps.chosen.story.title), 230) }}'
+  # The drafts go to Slack; the page its button opens holds them, to change before they are posted.
+  - name: review
+    form:
+      title: Today's post
+      description: '{{ "On: " & steps.chosen.story.title & " (" & steps.chosen.story.source & ") " & steps.chosen.story.link }}'
+      fields:
+        - { name: linkedin, label: LinkedIn, type: long_text, max_length: 2900, default: "{{ steps.words.linkedin }}" }
+        - { name: bluesky, label: "Bluesky (the story is shown as a card under it)", type: long_text, max_length: 250, default: "{{ steps.words.bluesky }}" }
+        - { name: where, label: Post it, type: dropdown, options: ["On both", "LinkedIn only", "Bluesky only", "Not today"], required: true, default: On both }
+      via:
+        app: slack
+        credential: slack
+        to: "{{ steps.settings.channel }}"
+        text: >-
+          {{ "Today's post is drafted, on: " & steps.chosen.story.title & Char(10) & Char(10) & steps.words.linkedin }}
+        button: Edit and post
+      timeout: 6h
+      on_timeout: continue
+  - name: answer
+    set:
+      linkedin: '{{ And(steps.review.timed_out <> true, steps.review.where in ["On both", "LinkedIn only"], Len(Trim(Coalesce(steps.review.linkedin, "-"))) > 1) }}'
+      bluesky: '{{ And(steps.review.timed_out <> true, steps.review.where in ["On both", "Bluesky only"], Len(Trim(Coalesce(steps.review.bluesky, "-"))) > 1) }}'
+  - name: on_linkedin
+    if:
+      when: "{{ steps.answer.linkedin }}"
+      then:
+        - name: linkedin_post
+          linkedin:
+            action: post
+            credential: linkedin
+            text: "{{ Trim(steps.review.linkedin) }}"
+            organization_id: '{{ If(IsBlank(steps.settings.organization_id), Blank(), steps.settings.organization_id) }}'
+            link: "{{ steps.chosen.story.link }}"
+            link_title: "{{ Left(steps.chosen.story.title, 200) }}"
+          retry: { attempts: 3, wait: 30s }
+  - name: on_bluesky
+    if:
+      when: "{{ steps.answer.bluesky }}"
+      then:
+        - name: bluesky_post
+          bluesky:
+            action: post
+            credential: bluesky
+            text: "{{ Left(Trim(steps.review.bluesky), 300) }}"
+            # The story as a card under the text: Bluesky reads nothing from the page, so the feed's title and
+            # summary are the card's.
+            card_url: "{{ steps.chosen.story.link }}"
+            card_title: "{{ Left(steps.chosen.story.title, 200) }}"
+            card_description: "{{ steps.chosen.story.summary }}"
+          retry: { attempts: 3, wait: 30s }
+  - name: done
+    if:
+      when: "{{ Or(steps.answer.linkedin, steps.answer.bluesky) }}"
+      then:
+        - name: posted
+          slack:
+            action: send
+            credential: slack
+            channel: "{{ steps.settings.channel }}"
+            text: >-
+              {{ "Posted" & If(steps.answer.linkedin, " on LinkedIn", "") & If(And(steps.answer.linkedin, steps.answer.bluesky), " and", "") &
+                 If(steps.answer.bluesky, " on Bluesky " & steps.bluesky_post.link, "") & "." }}
+          retry: { attempts: 3, wait: 30s }

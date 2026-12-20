@@ -15,6 +15,7 @@ import { LookCount, lookWords } from "./LookFirst";
 import { FolderList, FolderTrail, NewFolder, PlaceEditor, TagChips, TagFilter } from "./Organise"; // folders and tags
 import { type Organised, organiseApi } from "./organiseApi";
 import { CARDS_PAGE_SIZE, usePages } from "./Pager";
+import { triggersOf } from "./triggers";
 
 const BLANK: Definition = { format: 2, name: "New workflow", trigger: { webhook: {} }, steps: [] };
 
@@ -66,14 +67,19 @@ function ago(seconds: number): string {
   return new Date(seconds * 1000).toLocaleDateString();
 }
 
-/** A webhook whose token a template leaves empty is given one of its own: no two workflows share it. */
+/** A webhook whose token a template leaves empty is given one of its own: no two workflows share it - each of several too. */
 export function withOwnToken(definition: Definition): Definition {
-  const hook = (definition.trigger as { webhook?: Record<string, unknown> } | undefined)?.webhook;
-  if (!hook || hook.token !== "") return definition;
-  const bytes = crypto.getRandomValues(new Uint8Array(24));
-  // Letters, digits, '-' and '_': what Telegram takes as a secret token.
-  const token = btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-  return { ...definition, trigger: { webhook: { ...hook, token } } };
+  const own = (trigger: unknown): unknown => {
+    const hook = (trigger as { webhook?: Record<string, unknown> } | undefined)?.webhook;
+    if (!hook || hook.token !== "") return trigger;
+    const bytes = crypto.getRandomValues(new Uint8Array(24));
+    // Letters, digits, '-' and '_': what Telegram takes as a secret token.
+    const token = btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    return { ...(trigger as Record<string, unknown>), webhook: { ...hook, token } };
+  };
+  if (Array.isArray(definition.triggers)) return { ...definition, triggers: definition.triggers.map(own) };
+  const trigger = own(definition.trigger);
+  return trigger === definition.trigger ? definition : { ...definition, trigger };
 }
 
 /** Make a workflow from a definition and open it; a failure is the page's to show. */
@@ -125,7 +131,7 @@ export function Workflows(props: { onOpen: (id: string) => void; onTemplates: ()
   const tagged = (w: WorkflowSummary) => chosenTags.every((t) => (w.tags ?? []).some((own) => own.toLowerCase() === t.toLowerCase()));
   const shown = (workflows ?? []).filter((w) =>
     everywhere
-      ? tagged(w) && words.every((word) => `${w.name} ${w.trigger} ${(w.tags ?? []).join(" ")}`.toLowerCase().includes(word))
+      ? tagged(w) && words.every((word) => `${w.name} ${w.trigger} ${(w.triggers ?? []).map((t) => `${t.name} ${t.kind}`).join(" ")} ${(w.tags ?? []).join(" ")}`.toLowerCase().includes(word))
       : (w.folder ?? null) === here,
   );
   const go = (id: string | null) => {
@@ -183,6 +189,8 @@ export function Workflows(props: { onOpen: (id: string) => void; onTemplates: ()
                 <span className="wf-name">{w.name}</span>
                 <span className="wf-meta">
                   {TRIGGERS[w.trigger] ?? w.trigger}
+                  {/* several triggers: the first's kind, and how many more */}
+                  {(w.triggers?.length ?? 0) > 1 && <span title={w.triggers?.map((t) => t.name).join(", ")}> and {(w.triggers?.length ?? 1) - 1} more</span>}
                   <span aria-hidden="true"> · </span>
                   <span title={new Date(w.updated * 1000).toLocaleString()}>{ago(w.updated)}</span>
                   {everywhere && w.folder_path && <span> · {w.folder_path}</span>}
@@ -284,8 +292,8 @@ export function Templates(props: { onOpen: (id: string) => void }) {
             <button key={t.id} className={`template-card family-${family}`} onClick={() => make(t.definition)}>
               <span className="tc-top">
                 <span className="tc-icons">
-                  <span className="icon family-start" title={TRIGGERS[triggerKind(t.definition.trigger)]}>
-                    <Icon kind={triggerKind(t.definition.trigger)} />
+                  <span className="icon family-start" title={TRIGGERS[triggerKind(triggersOf(t.definition)[0]?.trigger)]}>
+                    <Icon kind={triggerKind(triggersOf(t.definition)[0]?.trigger)} />
                   </span>
                   {kinds.slice(0, 4).map((k) => (
                     <span key={k} className={`icon family-${FAMILY[k] ?? "data"}`} title={k}>

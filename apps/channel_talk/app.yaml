@@ -1,0 +1,109 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Channel Talk: written by hand from Channel Talk's API reference (https://api-doc.channel.io/, which
+# developers.channel.io names as the Open API's documentation; its OpenAPI description "Channel API", version
+# 2026-06-01, at https://api-doc.channel.io/docs/openapi.en.yaml, read 2026-12-19): the server
+# https://api.channel.io; the headers x-access-key and x-access-secret; the version by date in Channel-Version
+# (pinned here to 2026-06-01, as the reference asks of production use); lists paged by cursor, answered with
+# nextCursor and hasNext, limit up to 500; List user chats (GET /open/user-chats: state, sortOrder), Create a
+# message in a user chat (POST /open/user-chats/{userChatId}/messages, botName required in the query; blocks,
+# plainText, options), Get a user by userId (GET /open/users/{userId}), Update a user (PATCH
+# /open/users/{userId}: profile, tags), List managers (GET /open/managers); refusals as
+# {type, status, errors: [{message, field}]}. The reference has no list of users, so the action that listed
+# them is gone. Labels and descriptions are our own words.
+format: 2
+app: channel_talk
+name: Channel Talk
+category: communication
+description: "Customer conversations in Channel Talk: chats listed, messages sent as a bot, a customer looked up and changed, and team members listed."
+docs: https://api-doc.channel.io/
+hosts: [api.channel.io]
+base_url: https://api.channel.io
+sign_in:
+  - id: channel_talk
+    label: An access key and secret
+    fields:
+      - { name: access_key, label: "The Access Key (Channel desk: Settings, API Key management)" }
+      - { name: access_secret, label: The Access Secret, secret: true }
+    headers:
+      x-access-key: "{{ credential.access_key }}"
+      x-access-secret: "{{ credential.access_secret }}"
+      Channel-Version: "2026-06-01"
+# Channel Talk refuses with {"type", "status", "errors": [{"message", "field"}]}.
+error: >-
+  status < 400 || type(value) != map ? null
+  : (has(value.errors) && type(value.errors) == list && size(value.errors) > 0 && has(value.errors[0].message)
+  ? string(value.errors[0].message)
+  : (has(value.message) ? string(value.message) : (has(value.type) ? string(value.type) : null)))
+check: list_managers
+actions:
+  list_conversations:
+    label: List conversations
+    description: >-
+      Customer conversations (user chats), the most recent first unless you say, each with its state, the
+      customer's id, who it is assigned to, its tags and when it was made, opened and closed.
+    method: GET
+    path: /open/user-chats
+    inputs:
+      - { name: state, label: "Only chats in this state: opened, closed, snoozed, queued, initial or missed" }
+      - { name: sort_order, label: "desc (the default) or asc" }
+      - { name: limit, label: "How many a page (up to 500; 100 unless you say)", kind: number }
+    query:
+      state: "{{ input.state }}"
+      sortOrder: '{{ If(IsBlank(input.sort_order), "desc", input.sort_order) }}'
+      limit: '{{ If(IsBlank(input.limit), "100", input.limit) }}'
+    items: "has(value.userChats) ? value.userChats : []"
+    next: &next "has(value.hasNext) && value.hasNext == true && has(value.nextCursor) && value.nextCursor != null && value.nextCursor != '' ? {'cursor': value.nextCursor} : null"
+    max_pages: 10
+    output: { id: text, channelId: text, state: text, userId: text, name: text, title: text, description: text, assigneeId: text, teamId: text, managerIds: list, tags: list, priority: text, managed: boolean, mediumType: text, createdAt: text, openedAt: text, closedAt: text, snoozedAt: text, updatedAt: text }
+  send_message:
+    label: Send a message
+    description: A message of plain text sent in a customer conversation, by the bot you name.
+    write: true
+    method: POST
+    path: "/open/user-chats/{{ input.chat_id }}/messages"
+    inputs:
+      - { name: chat_id, label: "The conversation's id", required: true, recipient: chat }
+      - { name: text, label: "The message", required: true }
+      - { name: bot_name, label: "The name of the bot it is sent by (30 characters at most)", required: true }
+      - { name: options, label: "Message options, as a list: private (a note only the team sees), actAsManager, silent, silentToUser, ...", kind: list }
+    query: { botName: "{{ input.bot_name }}" }
+    send:
+      blocks: [{ type: text, value: "{{ input.text }}" }]
+      options: "{{ input.options }}"
+    result: value.message
+    output: { id: text, channelId: text, chatId: text, chatKey: text, chatType: text, personType: text, personId: text, plainText: text, blocks: list, options: list, state: text, createdAt: text, updatedAt: text }
+  get_user:
+    label: Look up a customer
+    description: One customer (user) by their id, with their name, email, mobile number, profile, tags, language, country and whether they are a member or a lead.
+    method: GET
+    path: "/open/users/{{ input.user_id }}"
+    inputs:
+      - { name: user_id, label: "The customer's id", required: true }
+    result: value.user
+    output: &user { id: text, channelId: text, memberId: text, type: text, name: text, email: text, mobileNumber: text, avatarUrl: text, profile: record, tags: list, language: text, country: text, city: text, timeZone: text, member: boolean, blocked: boolean, hasChat: boolean, unsubscribeEmail: boolean, unsubscribeTexting: boolean, lastSeenAt: text, createdAt: text, updatedAt: text }
+  update_user:
+    label: Change a customer
+    description: A customer's profile changed - name, email, mobileNumber or fields of your own, merged into what is there - or their tags set.
+    write: true
+    method: PATCH
+    path: "/open/users/{{ input.user_id }}"
+    inputs:
+      - { name: user_id, label: "The customer's id", required: true }
+      - { name: profile, label: "Profile fields to change, such as {\"name\": \"Ann\", \"email\": \"ann@example.com\"}", kind: record }
+      - { name: tags, label: "Their tags, separated by commas (20 at most)" }
+    send:
+      profile: "{{ input.profile }}"
+      tags: '{{ If(IsBlank(input.tags), Blank(), ForAll(Split(input.tags, ",") As t, TrimEnds(t))) }}'
+    result: value.user
+    output: *user
+  list_managers:
+    label: List team members
+    description: The team members (managers) of the channel, each with their name, email, description and whether they are an operator.
+    method: GET
+    path: /open/managers
+    query: { limit: "100" }
+    items: "has(value.managers) ? value.managers : []"
+    next: *next
+    max_pages: 10
+    output: { id: text, channelId: text, accountId: text, name: text, email: text, description: text, mobileNumber: text, avatarUrl: text, roleId: text, operator: boolean, removed: boolean, doNotDisturb: boolean, createdAt: text, updatedAt: text }

@@ -215,8 +215,40 @@ fn pattern(source: &str) -> Result<regex::Regex, String> {
         .map_err(|_| format!("{source:?} is not a regular expression OpenDuct reads"))
 }
 
+/// How far a check goes: how deep, how many `$ref`s one inside another, how many places in all.
+#[derive(Debug, Clone, Copy)]
+struct Limits {
+    depth: usize,
+    refs: usize,
+    work: usize,
+}
+
+/// A model's answer, checked against the schema its step gives.
+const ANSWER: Limits = Limits {
+    depth: MAX_DEPTH,
+    refs: MAX_REFS,
+    work: MAX_WORK,
+};
+
+/// A workflow file, checked against the schema of workflow files (see [`crate::file_schema`]): steps hold steps, and
+/// each step is one of every kind there is.
+const FILE: Limits = Limits {
+    depth: 512,
+    refs: 128,
+    work: 20_000_000,
+};
+
 /// How `value` misses `schema`: nothing when it meets it, else each mismatch with where it is (`$.lines[2].qty`).
 pub(crate) fn validate(schema: &Json, value: &Json) -> Result<(), Vec<String>> {
+    validate_within(schema, value, ANSWER)
+}
+
+/// How a workflow file misses the schema of workflow files: as [`validate`], with room for a whole file.
+pub(crate) fn validate_file(schema: &Json, value: &Json) -> Result<(), Vec<String>> {
+    validate_within(schema, value, FILE)
+}
+
+fn validate_within(schema: &Json, value: &Json, limits: Limits) -> Result<(), Vec<String>> {
     let mut problems = Vec::new();
     let work = std::cell::Cell::new(0);
     let mut walk = Walk {
@@ -225,6 +257,7 @@ pub(crate) fn validate(schema: &Json, value: &Json) -> Result<(), Vec<String>> {
         refs: 0,
         work: &work,
         patterns: Vec::new(),
+        limits,
     };
     walk.at(schema, value, "$", 0);
     if problems.is_empty() {
@@ -242,6 +275,7 @@ struct Walk<'a> {
     work: &'a std::cell::Cell<usize>,
     /// The patterns read so far, each once.
     patterns: Vec<(String, Option<regex::Regex>)>,
+    limits: Limits,
 }
 
 fn kind_of(value: &Json) -> &'static str {
@@ -308,6 +342,7 @@ impl Walk<'_> {
             refs: self.refs,
             work: self.work,
             patterns: Vec::new(),
+            limits: self.limits,
         };
         inner.at(schema, value, at, depth);
         quiet.is_empty()
@@ -315,12 +350,12 @@ impl Walk<'_> {
 
     #[allow(clippy::too_many_lines)] // one keyword after another, each a few lines
     fn at(&mut self, schema: &Json, value: &Json, at: &str, depth: usize) {
-        if depth > MAX_DEPTH {
-            self.said(format!("{at}: nested more than {MAX_DEPTH} deep"));
+        if depth > self.limits.depth {
+            self.said(format!("{at}: nested more than {} deep", self.limits.depth));
             return;
         }
         self.work.set(self.work.get() + 1);
-        if self.work.get() > MAX_WORK {
+        if self.work.get() > self.limits.work {
             self.said("the schema takes too long to check against this answer".to_owned());
             return;
         }
@@ -335,8 +370,11 @@ impl Walk<'_> {
         };
         if let Some(target) = fields.get("$ref").and_then(Json::as_str) {
             self.refs += 1;
-            if self.refs > MAX_REFS {
-                self.said(format!("{at}: more than {MAX_REFS} $refs one inside another"));
+            if self.refs > self.limits.refs {
+                self.said(format!(
+                    "{at}: more than {} $refs one inside another",
+                    self.limits.refs
+                ));
                 return;
             }
             if let Some(found) = referred(self.root, target) {
@@ -399,6 +437,18 @@ impl Walk<'_> {
                         ));
                     }
                 }
+            }
+        }
+        // `if`, `then` and `else`: in the schema of workflow files, an app's action and its inputs. A model's answer
+        // never reaches here with them: [`check`] refuses a step's schema that has them.
+        if let Some(condition) = fields.get("if") {
+            let branch = if self.meets(condition, value, at, depth + 1) {
+                fields.get("then")
+            } else {
+                fields.get("else")
+            };
+            if let Some(branch) = branch {
+                self.at(branch, value, at, depth + 1);
             }
         }
         match value {

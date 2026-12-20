@@ -1,0 +1,129 @@
+format: 2
+name: A morning news brief from your RSS feeds and YouTube channels, by Gmail
+description: >-
+  Every morning the new items of the last day are gathered from the sites and YouTube channels you chose: each
+  feed is read, each channel's new videos listed, and everything is put in one list, newest first, twenty at most.
+  An AI agent groups them by topic and writes two lines on each with its link, and the brief arrives in your Gmail -
+  so you read one email instead of opening twenty tabs. A feed that is down for a morning is left out, and a day
+  with nothing new sends nothing. Only titles and the feeds' own summaries go to the model. Needs: an RSS feed
+  credential for each feed (each holds one feed's address), a YouTube credential called youtube, a Gmail credential called gmail, and an AI
+  credential called model.
+category: Productivity
+trigger:
+  schedule: { every: day, at: "06:30", timezone: Europe/London }
+# What a test runs on: the time the schedule was due.
+sample:
+  scheduled_at: "2026-12-18T06:30:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the feeds (a name, and the name of the RSS feed credential that holds its
+      # address), the YouTube channels (a name and the channel's id, which starts with UC), who the brief goes to,
+      # and how many hours back counts as new.
+      feeds: '{{ [{ name: "Example Blog", credential: "feed_blog" }, { name: "Trade News", credential: "feed_trade" }] }}'
+      channels: '{{ [{ name: "Example Talks", id: "UC0000000000000000000001" }] }}'
+      to: '{{ "you@example.com" }}'
+      hours: "{{ 24 }}"
+  - name: since
+    set:
+      at: '{{ format_time(add_time(now(), 0 - steps.settings.hours, "hours")) }}'
+  - name: feeds
+    for_each:
+      items: "{{ steps.settings.feeds }}"
+      steps:
+        - name: feed
+          rss_feed: { action: read_feed, credential: "{{ item.credential }}" }
+          retry: { attempts: 2, wait: 20s }
+          on_error: continue
+        # The feed's entries as the app reads them: an RSS feed's items or an Atom feed's entries, as records.
+        - name: read
+          set:
+            source: "{{ item.name }}"
+            entries: "{{ If(IsTable(steps.feed), steps.feed, []) }}"
+  - name: videos
+    for_each:
+      items: "{{ steps.settings.channels }}"
+      steps:
+        - name: found
+          youtube:
+            action: find_videos
+            credential: youtube
+            channel_id: "{{ item.id }}"
+            published_after: "{{ steps.since.at }}"
+            order: date
+          retry: { attempts: 2, wait: 20s }
+          on_error: continue
+        - name: channel
+          set: { source: "{{ item.name }}" }
+  # One list: a feed's items (RSS or Atom) and the channels' videos, each with title, link, source and time.
+  - name: gathered
+    javascript: |
+      const list = (v) => (Array.isArray(v) ? v : v ? [v] : []);
+      // An element with attributes comes as a record: its own text is `text`, a link's address `href`.
+      const text = (v) => (v && typeof v === "object" ? v.text || v.href || "" : v || "");
+      // A feed's date: ISO as Atom writes it, or "Sat, 19 Dec 2026 18:12:00 +0100" as RSS does.
+      const months = { jan: 0, feb: 1, mar: 2, apr: 3, may: 4, jun: 5, jul: 6, aug: 7, sep: 8, oct: 9, nov: 10, dec: 11 };
+      const when = (v) => {
+        const s = String(text(v)).trim();
+        const m = s.match(/(\d{1,2}) ([A-Za-z]{3})[a-z]* (\d{4}) (\d{2}):(\d{2})(?::(\d{2}))?\s*([+-]\d{4})?/);
+        if (m && months[m[2].toLowerCase()] !== undefined) {
+          const off = m[7] ? (m[7][0] === "-" ? -1 : 1) * (Number(m[7].slice(1, 3)) * 60 + Number(m[7].slice(3))) : 0;
+          return Date.UTC(Number(m[3]), months[m[2].toLowerCase()], Number(m[1]), Number(m[4]), Number(m[5]), Number(m[6] || 0)) - off * 60000;
+        }
+        const t = Date.parse(s.replace(/(\.\d{3})\d+/, "$1"));
+        return isNaN(t) ? null : t;
+      };
+      const iso = (v) => { const t = when(v); return t === null ? null : new Date(t).toISOString(); };
+      const strip = (s) => String(text(s)).replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, 400);
+      const since = when(steps.since.at);
+      const items = [];
+      for (const f of steps.feeds || []) {
+        const source = (f.read || {}).source || "";
+        for (const e of list((f.read || {}).entries)) {
+          // Atom may give several links: the page's own is the one with no rel, or rel "alternate".
+          const link = list(e.link).find((l) => typeof l !== "object" || !l.rel || l.rel === "alternate") || "";
+          items.push({ title: strip(e.title), link: text(link), summary: strip(e.description || e.summary || e.content), source, published: iso(e.pubDate || e.published || e.updated) });
+        }
+      }
+      for (const c of steps.videos || []) {
+        for (const v of Array.isArray(c.found) ? c.found : []) {
+          const s = v.snippet || {};
+          const id = (v.id || {}).videoId;
+          if (id) items.push({ title: String(s.title || "A new video"), link: "https://www.youtube.com/watch?v=" + id, summary: String(s.description || "").slice(0, 400), source: (c.channel || {}).source || s.channelTitle || "YouTube", published: iso(s.publishedAt) || new Date().toISOString() });
+        }
+      }
+      return { items: items.filter((i) => i.title && i.link && i.published && Date.parse(i.published) >= since) };
+  # Newest first, twenty at most, each on a line with its source.
+  - name: brief
+    set:
+      items: '{{ With({ items: steps.gathered.items }, firstn(reverse(sort(items, i -> parse_time(i.published))), 20)) }}'
+  - where: "{{ CountRows(steps.brief.items) > 0 }}"
+  - name: listed
+    set:
+      lines: '{{ With({ items: steps.brief.items }, join(map(items, i -> "- " & i.title & " (" & i.source & ")"), Char(10))) }}'
+  - name: written
+    ai:
+      credential: model
+      system: >-
+        You write a morning brief from a numbered list of new articles and videos. Group them under three to six
+        topic headings of your own. Under each heading, give each item two lines: what it says, and why it may
+        matter - from its title and summary alone, adding nothing. End each item with its number in square
+        brackets, as [3]. Plain text, no links: they are added after.
+      prompt: >-
+        {{ Concat(ForAll(Sequence(CountRows(steps.brief.items)) As n, With({ i: Index(steps.brief.items, n) },
+        "[" & n & "] " & i.title & " (" & i.source & ")" & If(IsBlank(i.summary), "", Char(10) & i.summary))), Value, Char(10) & Char(10)) }}
+      temperature: 0.2
+      max_tokens: 1800
+    retry: { attempts: 2, wait: 20s }
+    on_error: continue
+  - name: send
+    gmail:
+      action: send_email
+      credential: gmail
+      to: "{{ steps.settings.to }}"
+      subject: 'Your morning brief - {{ CountRows(steps.brief.items) }} new, {{ format_time(now(), "%A %d %B") }}'
+      text: >-
+        {{ Coalesce(steps.written.text, "The brief could not be written this morning - here is the list." & Char(10) & Char(10) & steps.listed.lines) &
+        Char(10) & Char(10) & "Links:" & Char(10) &
+        Concat(ForAll(Sequence(CountRows(steps.brief.items)) As n, "[" & n & "] " & Index(steps.brief.items, n).title & " - " & Index(steps.brief.items, n).link), Value, Char(10)) }}
+    retry: { attempts: 3, wait: 30s }

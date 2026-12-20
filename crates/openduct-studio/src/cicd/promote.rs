@@ -102,7 +102,16 @@ pub(crate) async fn promote(state: &State, call: &Call) -> Answer {
     // The roles: a viewer's in the source, an editor's in the target (the token's own, where it is the target).
     let target_role = if to.0.id == here { asked.role } else { to.1 };
     let source_role = if from.0.id == here { asked.role } else { from.1 };
-    if source_role < Role::Viewer || (!dry_run && target_role < Role::Editor) {
+    // custom roles: promoting into a workspace is publishing there.
+    let target_custom = if to.0.id == here {
+        asked.custom.clone()
+    } else {
+        crate::roles::custom_permissions(state, &asked.user, &to.0.id).await
+    };
+    let may_publish = target_custom.as_ref().map_or(target_role >= Role::Editor, |p| {
+        p.contains(&crate::roles::Permission::PublishWorkflows)
+    });
+    if source_role < Role::Viewer || (!dry_run && !may_publish) {
         return problem(
             StatusCode::FORBIDDEN,
             &format!("this needs an editor's role in {}", to.0.name),
@@ -147,6 +156,7 @@ pub(crate) async fn promote(state: &State, call: &Call) -> Answer {
         user: asked.user.clone(),
         workspace: to.0.clone(),
         role: target_role,
+        custom: target_custom,
     };
     let scopes = scopes_of(state, &asked).await;
     let source_all = current(state, &from.0.id).await;
@@ -180,6 +190,8 @@ pub(crate) async fn promote(state: &State, call: &Call) -> Answer {
             .unwrap_or(false),
         prune: false,
         scopes,
+        draft: false,
+        workspace: target.workspace.id.clone(), // policies
     };
     let source = Source {
         kind: "promotion",
@@ -188,6 +200,11 @@ pub(crate) async fn promote(state: &State, call: &Call) -> Answer {
     };
     let (status, mut body) =
         plan_and_apply(state, call, &target, &incoming, &options, &source, dry_run).await;
+    // The send guard: the lower workspace's production accounts too, which its own runs are refused.
+    let lower = crate::testing::api::warnings(state, &from.0.id, Some(source_kind.as_str())).await;
+    if let Some(Value::Array(warned)) = body.get_mut("warnings") {
+        warned.extend(lower.into_iter().map(|w| json!(format!("{}: {w}", from.0.name))));
+    }
     if let Some(fields) = body.as_object_mut() {
         fields.insert(
             "from".to_owned(),

@@ -17,10 +17,12 @@ use crate::template::{Format, Template};
 /// How a form's `{{ }}` are read: the language, and the format of the file it is in.
 type How<'a> = (&'a str, Format);
 
+mod approval; // approve or reject, or its own choices; what it is about
 mod check;
 
+pub use approval::{Approval, Choice, Chosen, Comment, MAX_ABOUT, MAX_CHOICES, Offered};
 pub(crate) use check::accepts;
-pub use check::{Given, Problems, check, sample};
+pub use check::{Given, Problems, check, edited, sample};
 
 /// The most fields a form has.
 pub const MAX_FIELDS: usize = 50;
@@ -45,7 +47,14 @@ const RATE_LIMIT: u32 = 10;
 /// Field names an answer keeps for itself.
 const RESERVED: &[&str] = &["timed_out", "answered_at"];
 /// Field names an approval keeps for itself, beside those.
-const APPROVAL_RESERVED: &[&str] = &["approved", "decision", "comment", "answered_by"];
+const APPROVAL_RESERVED: &[&str] = &[
+    "approved",
+    "decision",
+    "comment",
+    "answered_by",
+    "edited",
+    "about",
+];
 /// The most people an approval names as the only ones who may answer it.
 pub const MAX_APPROVERS: usize = 50;
 
@@ -130,26 +139,6 @@ impl Field {
     }
 }
 
-/// An approval's two answers, whether it asks for a comment, and who alone may answer it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Approval {
-    pub approve: String,
-    pub reject: String,
-    pub comment: bool,
-    /// The e-mail addresses, in lower case, of the studio's people who alone may answer it, signed in: none, anyone
-    /// with its page may. Never shown on the page.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub approvers: Vec<String>,
-}
-
-impl Approval {
-    /// Whether the person signed in as `email` may answer it.
-    pub fn may_answer(&self, email: Option<&str>) -> bool {
-        self.approvers.is_empty()
-            || email.is_some_and(|e| self.approvers.iter().any(|a| a.eq_ignore_ascii_case(e.trim())))
-    }
-}
-
 /// A form, as its page shows it: its texts worked out.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Form {
@@ -217,6 +206,8 @@ pub struct FormSpec {
     fields: Vec<FieldSpec>,
     /// An approval's `approvers`: addresses, or formulas giving them.
     approvers: Vec<Template>,
+    /// What an approval is about, worked out from the run.
+    about: Option<Template>,
 }
 
 fn text(v: Option<&Json>) -> Option<&str> {
@@ -283,6 +274,8 @@ fn allowed(kind: Use) -> &'static [&'static str] {
             "comment",
             "approve",
             "reject",
+            "choices",
+            "about",
             "approvers",
             "thanks",
             "redirect",
@@ -351,26 +344,10 @@ impl FormSpec {
                 .ok_or_else(|| format!("{at}.rate_limit: answers from one address in a minute, 0 to 1000"))?,
         };
         let approval = match kind {
-            Use::Approval => {
-                let label = |name: &str, otherwise: &str| -> Result<String, String> {
-                    text(s.get(name)).map_or_else(
-                        || Ok(otherwise.to_owned()),
-                        |t| short(t, &format!("{at}.{name}"), MAX_LABEL),
-                    )
-                };
-                Some(Approval {
-                    approve: label("approve", "Approve")?,
-                    reject: label("reject", "Reject")?,
-                    comment: match s.get("comment") {
-                        None | Some(Json::Null) => false,
-                        Some(Json::Bool(b)) => *b,
-                        Some(_) => return Err(format!("{at}.comment: true to ask for a comment")),
-                    },
-                    approvers: Vec::new(),
-                })
-            }
+            Use::Approval => Some(approval::read(s, at)?),
             _ => None,
         };
+        let about = template("about", 2_000)?;
         let approvers = approvers(s.get("approvers"), &format!("{at}.approvers"), how)?;
         let fields = fields(s.get("fields"), &format!("{at}.fields"), how, kind)?;
         if kind == Use::Step && fields.is_empty() {
@@ -397,6 +374,7 @@ impl FormSpec {
             redirect,
             fields,
             approvers,
+            about,
         })
     }
 
@@ -452,12 +430,25 @@ impl FormSpec {
         {
             approval.approvers = named(&self.approvers, env)?;
         }
+        if let (Some(approval), Some(about)) = (form.approval.as_mut(), &self.about) {
+            approval.about = crate::messenger_wait::cut(render(about, "about")?.trim(), approval::MAX_ABOUT);
+        }
         Ok(form)
     }
 
     /// Whether it is an approval.
     pub fn is_approval(&self) -> bool {
         self.form.approval.is_some()
+    }
+
+    /// Whether it is an approval with its own choices.
+    pub(crate) fn has_choices(&self) -> bool {
+        self.form.approval.as_ref().is_some_and(|a| !a.choices.is_empty())
+    }
+
+    /// Whether it has fields to fill in (an approval's to change).
+    pub(crate) fn has_fields(&self) -> bool {
+        !self.form.fields.is_empty()
     }
 
     /// Whether it has a field of this name.
@@ -486,12 +477,29 @@ fn approvers(source: Option<&Json>, at: &str, how: How<'_>) -> Result<Vec<Templa
             let Json::String(text) = item else {
                 return Err(format!("{at}[{i}]: an e-mail address, or a formula giving some"));
             };
-            if !crate::template::is_worked_out(text) && !looks_like_address(text) {
-                return Err(format!("{at}[{i}]: {text:?} is not an e-mail address"));
+            if !crate::template::is_worked_out(text) && !looks_like_approver(text) {
+                return Err(format!(
+                    "{at}[{i}]: {text:?} is not an e-mail address, requester, or a messenger's id (telegram:12345)"
+                ));
             }
             Template::read(text, how.0, how.1).map_err(|e| format!("{at}[{i}]: {e}"))
         })
         .collect()
+}
+
+/// Whether a text names someone who may answer: an e-mail address (signed in to the studio), `requester` (the person
+/// whose message started the run) or a messenger's id of a person (`telegram:12345`), for a press in the chat.
+fn looks_like_approver(text: &str) -> bool {
+    let text = text.trim();
+    let messenger_id = text.split_once(':').is_some_and(|(app, id)| {
+        ["telegram", "slack", "discord", "whatsapp"].contains(&app)
+            && !id.is_empty()
+            && id.len() <= 64
+            && id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    });
+    text == "requester" || messenger_id || looks_like_address(text)
 }
 
 /// Whether a text is shaped as an e-mail address.
@@ -523,8 +531,10 @@ fn named(given: &[Template], env: &Env<'_>) -> Result<Vec<String>, String> {
             if text.is_empty() {
                 continue;
             }
-            if !looks_like_address(&text) {
-                return Err(format!("approvers: {text:?} is not an e-mail address"));
+            if !looks_like_approver(&text) {
+                return Err(format!(
+                    "approvers: {text:?} is not an e-mail address, requester, or a messenger's id (telegram:12345)"
+                ));
             }
             if !out.contains(&text) {
                 out.push(text);

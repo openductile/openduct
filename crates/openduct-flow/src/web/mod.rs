@@ -7,6 +7,8 @@
 //!   scripts and styles left out), its title, description, language, canonical address, links and pictures, and its
 //!   HTML when asked (as text, or a run's file).
 //! - `select`: fields picked out of a page by CSS selectors, as text, an attribute, Markdown or HTML, one or all.
+//! - `tables`: a page's tables as rows, each a record of its columns named by the table's header - spans laid out, a
+//!   table inside another kept apart - one table or all, and as CSV files when asked ([`tables`]).
 //! - `crawl`: pages from a start address outward, on the same site or matching patterns, to a depth and a number of
 //!   pages; robots.txt honoured, one host asked at a polite rate, the sitemap used when asked.
 //! - `sitemap`: the addresses a site's sitemap (or sitemap index) lists.
@@ -28,6 +30,7 @@ mod robots;
 mod sample;
 pub(crate) mod settings;
 mod sitemap;
+mod tables;
 pub(crate) mod trigger;
 
 use std::time::Duration;
@@ -81,10 +84,12 @@ pub(crate) enum Action {
     Crawl,
     Sitemap,
     Feed,
+    Tables,
 }
 
 impl Action {
-    pub(crate) const ALL: &'static [&'static str] = &["fetch", "select", "crawl", "sitemap", "feed"];
+    pub(crate) const ALL: &'static [&'static str] =
+        &["fetch", "select", "crawl", "sitemap", "feed", "tables"];
 
     pub(crate) fn parse(text: &str) -> Option<Self> {
         Some(match text {
@@ -93,6 +98,7 @@ impl Action {
             "crawl" => Self::Crawl,
             "sitemap" => Self::Sitemap,
             "feed" => Self::Feed,
+            "tables" => Self::Tables,
             _ => return None,
         })
     }
@@ -104,6 +110,7 @@ impl Action {
             Self::Crawl => "crawl",
             Self::Sitemap => "sitemap",
             Self::Feed => "feed",
+            Self::Tables => "tables",
         }
     }
 }
@@ -136,6 +143,7 @@ pub struct WebStep {
     pub(crate) fail_on_status: bool,
     pub(crate) fields: Vec<fields::Field>,
     pub(crate) crawl: Option<crawl::Crawl>,
+    pub(crate) tables: Option<tables::Tables>,
     /// The most addresses (sitemap) or items (feed) given.
     pub(crate) max_items: usize,
 }
@@ -255,7 +263,7 @@ fn text_value(step: &WebStep, got: &fetch::Got) -> Json {
     })
 }
 
-/// The answer of one fetched page, for `fetch` and `select`.
+/// The answer of one fetched page, for `fetch`, `select` and `tables`.
 async fn page_answer(
     effects: &dyn Effects,
     files: &RunFiles,
@@ -292,6 +300,9 @@ async fn page_answer(
     }
     let text = page::decode(&got.body, &got.content_type);
     let tree = page::Page::parse(&text, false);
+    if step.action == Action::Tables {
+        return tables::answer(effects, files, step, got, &tree).await;
+    }
     let mut budget = page::Budget(page::BUDGET);
     let mut out = match step.action {
         Action::Select => {
@@ -392,7 +403,7 @@ async fn live(
         since: None,
     };
     match step.action {
-        Action::Fetch | Action::Select => {
+        Action::Fetch | Action::Select | Action::Tables => {
             let got = fetch::get(net, &ask).await?;
             page_answer(effects, files, step, &got).await
         }

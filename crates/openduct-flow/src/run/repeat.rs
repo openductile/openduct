@@ -6,6 +6,10 @@
 //! as `steps.<name>`. Its result says whether the condition was met, how many tries ran, what each gave and the last.
 //! Tries run one after another, each in its place in the run (`again:2`), so a run cut short takes the tries that had
 //! ended from its journal and goes on from the step that was going.
+//!
+//! Rounds of changes ([`crate::model::Repeat::rounds`]) go the same way, their approval's wait in each round: their
+//! steps see `round` and `rounds` (`last`, the answer the round before got; `answers`, every earlier one), and unless
+//! they say `until`, they end once the answer asks for no change - approved, or with no comment.
 
 use std::time::Instant;
 
@@ -30,6 +34,8 @@ impl Run<'_> {
         let mut tries = Vec::new();
         let mut previous = Value::Null;
         let mut met = false;
+        // Rounds of changes: each round's answer.
+        let mut answers: Vec<Value> = Vec::new();
         for attempt in 1..=repeat.max {
             // A try taken from the journal ran before: its wait was had, and it started in time.
             if attempt > 1 && !self.kept_ahead(&step.name, attempt) {
@@ -46,8 +52,16 @@ impl Run<'_> {
             }
             self.forget_inside(&repeat.steps);
             let mut inner = scope.to_vec();
-            inner.push(("attempt".to_owned(), Value::from_json(&json!(attempt))));
-            inner.push(("previous".to_owned(), previous.clone()));
+            if repeat.rounds.is_some() {
+                let mut rounds = Record::new();
+                rounds.insert("last".to_owned(), answers.last().cloned().unwrap_or(Value::Null));
+                rounds.insert("answers".to_owned(), Value::list(answers.clone()));
+                inner.push(("round".to_owned(), Value::from_json(&json!(attempt))));
+                inner.push(("rounds".to_owned(), Value::record(rounds)));
+            } else {
+                inner.push(("attempt".to_owned(), Value::from_json(&json!(attempt))));
+                inner.push(("previous".to_owned(), previous.clone()));
+            }
             self.place = place_in(&outer, &step.name, &attempt.to_string());
             let went = self.steps_of(&repeat.steps, &inner).await;
             self.place.clone_from(&outer);
@@ -64,13 +78,20 @@ impl Run<'_> {
                 message: &self.event.details,
                 names: &names,
             };
-            met = matches!(
-                repeat
-                    .until
-                    .evaluate(&env)
-                    .map_err(|e| fail(format!("until: {e}")))?,
-                Value::Bool(true)
-            );
+            let answer = match (&repeat.rounds, &gave) {
+                (Some(ask), Value::Record(r)) => r.get(ask.as_str()).cloned().unwrap_or(Value::Null),
+                _ => Value::Null,
+            };
+            met = match &repeat.until {
+                Some(until) => matches!(
+                    until.evaluate(&env).map_err(|e| fail(format!("until: {e}")))?,
+                    Value::Bool(true)
+                ),
+                None => !asks_for_change(&answer),
+            };
+            if repeat.rounds.is_some() {
+                answers.push(answer);
+            }
             tries.push(gave.clone());
             previous = gave;
             if met || ended {
@@ -79,7 +100,12 @@ impl Run<'_> {
         }
         let mut result = Record::new();
         result.insert("met".to_owned(), Value::Bool(met));
-        result.insert("tries".to_owned(), Value::from_json(&json!(tries.len())));
+        if repeat.rounds.is_some() {
+            result.insert("rounds".to_owned(), Value::from_json(&json!(tries.len())));
+            result.insert("answer".to_owned(), answers.pop().unwrap_or(Value::Null));
+        } else {
+            result.insert("tries".to_owned(), Value::from_json(&json!(tries.len())));
+        }
         result.insert("last".to_owned(), previous);
         result.insert("results".to_owned(), Value::list(tries));
         self.record(step, 1, millis(started.elapsed()), Value::record(result), None);
@@ -96,6 +122,16 @@ impl Run<'_> {
         let place = place_in(&self.place, name, &attempt.to_string());
         self.segment.journal.holds(&place)
     }
+}
+
+/// Whether a round's answer asks for another round: not approved, and with a comment - the change asked for.
+fn asks_for_change(answer: &Value) -> bool {
+    let Value::Record(r) = answer else {
+        return false;
+    };
+    let approved = matches!(r.get("approved"), Some(Value::Bool(true)));
+    let comment = r.get("comment").map(crate::template::as_text).unwrap_or_default();
+    !approved && !comment.trim().is_empty()
 }
 
 #[cfg(test)]
@@ -216,6 +252,145 @@ mod tests {
             (got["met"].clone(), got["tries"].clone()),
             (json!(false), json!(1))
         );
+    }
+
+    /// A run of rounds of changes going on from its journal (`given`) with the answer of round `ok`'s approval.
+    async fn rounds(max: u32, given: &[Json], answer: Json) -> crate::run::RunRecord {
+        let yaml = format!(
+            "name: w\ntrigger: manual\nsteps:\n  - name: draft\n    rounds:\n      max: {max}\n      steps:\n        \
+             - name: make\n          set: {{ round: round, change: rounds.last.comment, before: rounds.answers }}\n        \
+             - name: ok\n          approval: {{ title: Good?, comment: true }}\n"
+        );
+        let workflow = crate::model::Workflow::parse(&yaml).unwrap();
+        let journal = Journal::of(given, true, None).unwrap();
+        let tokens = [("ok".to_owned(), "t".repeat(22))].into();
+        let answer = super::super::pause::Answer {
+            step: "ok".to_owned(),
+            within: Vec::new(),
+            result: Value::from_json(&answer),
+            waited_ms: 5,
+            failed: None,
+            agent: None,
+            held: None,
+        };
+        let segment = super::super::pause::Segment::live(
+            tokens,
+            |t| format!("http://x/waits/{t}"),
+            journal,
+            Some(answer),
+        );
+        let event = crate::run::Event {
+            value: Value::Null,
+            details: Value::Null,
+        };
+        crate::run::run_with(
+            &workflow,
+            &event,
+            &Counter::default(),
+            segment,
+            Default::default(),
+        )
+        .await
+    }
+
+    fn kept_at(name: &str, kind: &str, place: &str, result: Json) -> Json {
+        json!({ "name": name, "kind": kind, "attempts": 1, "ms": 2, "result": result, "error": null, "place": place })
+    }
+
+    const CHANGE: fn() -> Json =
+        || json!({ "approved": false, "decision": "rejected", "comment": "shorter" });
+
+    #[tokio::test]
+    async fn rounds_go_round_while_a_change_is_asked_each_round_waiting_for_its_own_answer() {
+        // Round 1 was asked for a change: round 2 is made with it, and waits for its own answer.
+        let round_1 = kept_at(
+            "make",
+            "set",
+            "draft:1",
+            json!({ "round": 1, "change": null, "before": [] }),
+        );
+        let record = rounds(5, std::slice::from_ref(&round_1), CHANGE()).await;
+        let crate::run::Outcome::Waiting { at, .. } = &record.outcome else {
+            panic!("round 2 waits: {:?}", record.outcome)
+        };
+        assert_eq!(at, "ok");
+        let made: Vec<Json> = record
+            .steps
+            .iter()
+            .filter(|s| s.name == "make")
+            .map(|s| serde_json::from_str(&s.result.to_json()).unwrap())
+            .collect();
+        assert_eq!(made[1]["round"], 2);
+        assert_eq!(made[1]["change"], "shorter");
+        assert_eq!(made[1]["before"][0]["comment"], "shorter");
+
+        // Round 2 approved: the rounds end, saying so.
+        let given = [
+            round_1.clone(),
+            kept_at("ok", "approval", "draft:1", CHANGE()),
+            kept_at(
+                "make",
+                "set",
+                "draft:2",
+                json!({ "round": 2, "change": "shorter" }),
+            ),
+        ];
+        let record = rounds(
+            5,
+            &given,
+            json!({ "approved": true, "decision": "approved", "comment": "" }),
+        )
+        .await;
+        assert!(
+            matches!(record.outcome, crate::run::Outcome::Done),
+            "{:?}",
+            record.outcome
+        );
+        let draft = record.steps.iter().find(|s| s.name == "draft").unwrap();
+        assert_eq!(draft.kind, "rounds");
+        let got: Json = serde_json::from_str(&draft.result.to_json()).unwrap();
+        assert_eq!(
+            (got["met"].clone(), got["rounds"].clone()),
+            (json!(true), json!(2))
+        );
+        assert_eq!(got["answer"]["approved"], true);
+        assert_eq!(got["results"][0]["ok"]["comment"], "shorter");
+
+        // Rejected with nothing to change: they end too.
+        let record = rounds(
+            5,
+            &given[..1],
+            json!({ "approved": false, "decision": "rejected", "comment": " " }),
+        )
+        .await;
+        let draft = record.steps.iter().find(|s| s.name == "draft").unwrap();
+        let got: Json = serde_json::from_str(&draft.result.to_json()).unwrap();
+        assert_eq!(
+            (got["met"].clone(), got["rounds"].clone()),
+            (json!(true), json!(1))
+        );
+    }
+
+    #[tokio::test]
+    async fn rounds_end_at_their_most_with_the_last_answer() {
+        let given = [
+            kept_at("make", "set", "draft:1", json!({ "round": 1 })),
+            kept_at("ok", "approval", "draft:1", CHANGE()),
+            kept_at("make", "set", "draft:2", json!({ "round": 2 })),
+        ];
+        let record = rounds(2, &given, CHANGE()).await;
+        assert!(
+            matches!(record.outcome, crate::run::Outcome::Done),
+            "{:?}",
+            record.outcome
+        );
+        let draft = record.steps.iter().find(|s| s.name == "draft").unwrap();
+        let got: Json = serde_json::from_str(&draft.result.to_json()).unwrap();
+        assert_eq!(
+            (got["met"].clone(), got["rounds"].clone()),
+            (json!(false), json!(2))
+        );
+        assert_eq!(got["answer"]["comment"], "shorter");
     }
 
     #[tokio::test]

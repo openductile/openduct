@@ -16,6 +16,7 @@ openduct workflow pull workflows                # the workspace's workflows, a f
 openduct workflow diff workflows                # what a push would change, workflow by workflow, step by step
 openduct workflow push workflows --dry-run      # the same, as a push would say it
 openduct workflow push workflows [--activate] [--prune]
+openduct workflow push workflows --draft        # saved as drafts, switched off; a live workflow is refused
 openduct workflow rollback "Order alerts" [--to 3]
 openduct workflow promote --all --from Test --to Production [--activate] [--dry-run]
 ```
@@ -46,7 +47,12 @@ openduct workflow promote --all --from Test --to Production [--activate] [--dry-
   function whose answer changes from one call to the next (such as `Now()`). New and changed
   workflows are saved as new versions; a new one stays off unless the file says `on: true` or `--activate` is given;
   one that runs goes on running, with its new version; `on: false` turns one off; `--prune` turns off (never
-  deletes) the workflows the folder does not have. Credentials are named, never carried: each workspace holds its
+  deletes) the workflows the folder does not have. **`--draft`** saves only drafts: a new workflow, or one that is
+  off, gets its new version and stays off; one that runs is refused, because a workflow runs its newest version and
+  the change would run at once; a file that says `on: true` is refused too. Nothing is turned on or off, and the
+  push is refused whole when one file is: a person looks at the draft and turns it on in the studio. It takes neither
+  `--activate` nor `--prune` (the API: `"draft": true` on `POST /api/cicd/push`). An AI coding assistant pushes
+  this way: see [workflows as files, with an AI coding assistant](coding-assistants.md). Credentials are named, never carried: each workspace holds its
   own values under the same names, which is how test and production reach different accounts.
 - **Other workflows by name**: a file names the workflow a `run_workflow` step runs, an `openduct` step asks the
   studio about, or a `failed` trigger watches, by its name, and a push gives it the id it has where it lands - so
@@ -58,6 +64,10 @@ openduct workflow promote --all --from Test --to Production [--activate] [--dry-
   see the source. The editor's **Promote** button does the same for one workflow. A production workspace can take
   changes only by push or promotion: with the switch on, people cannot add, change or delete its workflows in the
   studio (they can still turn one off).
+- **A test workspace reaches only its test list.** A workspace marked development or test holds every send to
+  anyone not on its test list. Its test sends are marked `[TEST]`, and a step that uses a credential marked as a
+  production account is refused. A push into such a workspace, and a promotion from one, warn about each production
+  account it holds ([testing safely](studio/testing-safely.md)).
 - **History**: every version shows where it came from - the studio, a push, a promotion (`from Test v4`), a
   rollback (`to v2`) or Git - and the API token it was made with. Every request made with a token is written to the
   log with the token's name.

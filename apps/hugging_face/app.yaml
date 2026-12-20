@@ -1,0 +1,323 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Hugging Face Hub: written by hand from the Hub's API reference (https://huggingface.co/docs/hub/api and the
+# description it points to, https://huggingface.co/.well-known/openapi.json), its rate limits page
+# (https://huggingface.co/docs/hub/rate-limits) and the Hub's own Python client, which the reference names as the
+# wrapper of these addresses (huggingface/huggingface_hub, src/huggingface_hub/hf_api.py, Apache-2.0), all read
+# 2026-12-19: GET /api/models, /api/datasets and /api/spaces (search, author, filter, pipeline_tag for models, sort
+# = trendingScore | likes | downloads | createdAt | lastModified - Spaces have no downloads - limit, expand; the
+# largest first; the next page in the Link header, rel="next"); GET /api/models/{id}, /api/datasets/{id} and
+# /api/spaces/{id}; GET /api/daily_papers (date, limit 1 to 100 and 50 by default, p, sort = publishedAt |
+# trending); an optional user access token as a bearer token; refusals {error}; 429 past the rate limit (500
+# requests in 5 minutes without a token, 1,000 with a free account's).
+format: 2
+app: hugging_face
+name: Hugging Face
+category: ai
+description: "What is new and rising on the Hugging Face Hub: models, datasets and Spaces for a topic, one of them in full, and the day's papers."
+docs: https://huggingface.co/docs/hub/api
+hosts: [huggingface.co]
+base_url: https://huggingface.co
+sign_in:
+  - id: hugging_face
+    label: Public data, or a user access token
+    fields:
+      - { name: token, label: "A user access token (hf_...), for private and gated repositories and a higher rate; leave empty for public data", secret: true, optional: true }
+    headers:
+      Authorization: '{{ If(IsBlank(credential.token), Blank(), "Bearer " & credential.token) }}'
+error: "status >= 400 && type(value) == map && has(value.error) ? value.error : null"
+default_action: find_models
+check: daily_papers
+actions:
+  find_models:
+    label: Find models
+    description: >-
+      Models on the Hub that match the words, an author, a task or tags - the trending first, or the most liked, the
+      most downloaded, the newest or the latest changed - each with its task, downloads, likes and address.
+    method: GET
+    path: /api/models
+    inputs:
+      - { name: search, label: "Words in the model's name" }
+      - { name: author, label: "Only this person's or organisation's (such as example-labs)" }
+      - { name: task, label: "Only this task (such as text-generation, feature-extraction, automatic-speech-recognition)" }
+      - { name: tags, label: "Only with all of these tags (such as gguf, license:apache-2.0, a library, a language)", kind: list }
+      - { name: sort, label: "The order: trending (when empty), likes, downloads, newest or updated" }
+      - { name: limit, label: "How many a page (20 when empty)", kind: number }
+      - { name: all_pages, label: "Read the pages after the first too (up to 10 pages)", kind: boolean }
+    query:
+      search: "{{ input.search }}"
+      author: "{{ input.author }}"
+      pipeline_tag: "{{ input.task }}"
+      filter: "{{ input.tags }}"
+      sort: &sort '{{ Switch(Lower(Coalesce(input.sort, "trending")), "trending", "trendingScore", "likes", "likes", "downloads", "downloads", "newest", "createdAt", "updated", "lastModified", "trendingScore") }}'
+      limit: &limit "{{ Coalesce(input.limit, 20) }}"
+      expand: '{{ ["author", "createdAt", "downloads", "gated", "lastModified", "library_name", "likes", "pipeline_tag", "private", "tags", "trendingScore"] }}'
+    items: >-
+      value.map(m, {
+      'id': m.id,
+      'author': has(m.author) ? m.author : null,
+      'task': has(m.pipeline_tag) ? m.pipeline_tag : null,
+      'library': has(m.library_name) ? m.library_name : null,
+      'downloads': has(m.downloads) ? m.downloads : null,
+      'likes': has(m.likes) ? m.likes : null,
+      'trending_score': has(m.trendingScore) ? m.trendingScore : null,
+      'tags': has(m.tags) ? m.tags : [],
+      'gated': has(m.gated) ? m.gated : null,
+      'private': has(m.private) ? m.private : null,
+      'created_at': has(m.createdAt) ? m.createdAt : null,
+      'updated_at': has(m.lastModified) ? m.lastModified : null,
+      'url': 'https://huggingface.co/' + m.id})
+    next: &next "has(input.all_pages) && input.all_pages == true ? links.next : null"
+    max_pages: 10
+    output:
+      id: text
+      author: text
+      task: text
+      library: text
+      downloads: number
+      likes: number
+      trending_score: number
+      tags: list
+      gated: text
+      private: boolean
+      created_at: text
+      updated_at: text
+      url: text
+  find_datasets:
+    label: Find datasets
+    description: >-
+      Datasets on the Hub that match the words, an author or tags - the trending first, or the most liked, the most
+      downloaded, the newest or the latest changed - each with its downloads, likes and address.
+    method: GET
+    path: /api/datasets
+    inputs:
+      - { name: search, label: "Words in the dataset's name" }
+      - { name: author, label: "Only this person's or organisation's" }
+      - { name: tags, label: "Only with all of these tags (such as task_categories:question-answering, language:en, license:mit)", kind: list }
+      - { name: sort, label: "The order: trending (when empty), likes, downloads, newest or updated" }
+      - { name: limit, label: "How many a page (20 when empty)", kind: number }
+      - { name: all_pages, label: "Read the pages after the first too (up to 10 pages)", kind: boolean }
+    query:
+      search: "{{ input.search }}"
+      author: "{{ input.author }}"
+      filter: "{{ input.tags }}"
+      sort: *sort
+      limit: *limit
+      expand: '{{ ["author", "createdAt", "description", "downloads", "gated", "lastModified", "likes", "private", "tags", "trendingScore"] }}'
+    items: >-
+      value.map(m, {
+      'id': m.id,
+      'author': has(m.author) ? m.author : null,
+      'description': has(m.description) ? m.description : null,
+      'downloads': has(m.downloads) ? m.downloads : null,
+      'likes': has(m.likes) ? m.likes : null,
+      'trending_score': has(m.trendingScore) ? m.trendingScore : null,
+      'tags': has(m.tags) ? m.tags : [],
+      'gated': has(m.gated) ? m.gated : null,
+      'private': has(m.private) ? m.private : null,
+      'created_at': has(m.createdAt) ? m.createdAt : null,
+      'updated_at': has(m.lastModified) ? m.lastModified : null,
+      'url': 'https://huggingface.co/datasets/' + m.id})
+    next: *next
+    max_pages: 10
+    output:
+      id: text
+      author: text
+      description: text
+      downloads: number
+      likes: number
+      trending_score: number
+      tags: list
+      gated: text
+      private: boolean
+      created_at: text
+      updated_at: text
+      url: text
+  find_spaces:
+    label: Find Spaces
+    description: >-
+      Spaces (the apps people publish on the Hub) that match the words, an author or tags - the trending first, or
+      the most liked, the newest or the latest changed - each with what it is built with, its likes and address.
+    method: GET
+    path: /api/spaces
+    inputs:
+      - { name: search, label: "Words in the Space's name" }
+      - { name: author, label: "Only this person's or organisation's" }
+      - { name: tags, label: "Only with all of these tags (such as gradio, mcp-server)", kind: list }
+      - { name: sort, label: "The order: trending (when empty), likes, newest or updated" }
+      - { name: limit, label: "How many a page (20 when empty)", kind: number }
+      - { name: all_pages, label: "Read the pages after the first too (up to 10 pages)", kind: boolean }
+    refuse: "has(input.sort) && input.sort != null && lowerAscii(string(input.sort)) == 'downloads' ? 'Spaces are not sorted by downloads: use trending, likes, newest or updated' : null"
+    query:
+      search: "{{ input.search }}"
+      author: "{{ input.author }}"
+      filter: "{{ input.tags }}"
+      sort: *sort
+      limit: *limit
+      expand: '{{ ["author", "createdAt", "lastModified", "likes", "private", "sdk", "tags", "trendingScore"] }}'
+    items: >-
+      value.map(m, {
+      'id': m.id,
+      'author': has(m.author) ? m.author : null,
+      'sdk': has(m.sdk) ? m.sdk : null,
+      'likes': has(m.likes) ? m.likes : null,
+      'trending_score': has(m.trendingScore) ? m.trendingScore : null,
+      'tags': has(m.tags) ? m.tags : [],
+      'private': has(m.private) ? m.private : null,
+      'created_at': has(m.createdAt) ? m.createdAt : null,
+      'updated_at': has(m.lastModified) ? m.lastModified : null,
+      'url': 'https://huggingface.co/spaces/' + m.id})
+    next: *next
+    max_pages: 10
+    output:
+      id: text
+      author: text
+      sdk: text
+      likes: number
+      trending_score: number
+      tags: list
+      private: boolean
+      created_at: text
+      updated_at: text
+      url: text
+  get_model:
+    label: Get a model
+    description: "One model in full: its task, library, tags, downloads, likes, files, and what its card says (licence, languages, base model, datasets)."
+    method: GET
+    path: "/api/models/{{ input.id }}"
+    inputs:
+      - { name: id, label: "The model, as its address has it (owner/name)", required: true }
+    output:
+      id: text
+      author: text
+      pipeline_tag: text
+      library_name: text
+      tags: list
+      downloads: number
+      likes: number
+      gated: text
+      private: boolean
+      disabled: boolean
+      sha: text
+      createdAt: text
+      lastModified: text
+      cardData: record
+      siblings: list
+      spaces: list
+  get_dataset:
+    label: Get a dataset
+    description: "One dataset in full: its tags, downloads, likes, files, description, and what its card says (licence, languages, task, size)."
+    method: GET
+    path: "/api/datasets/{{ input.id }}"
+    inputs:
+      - { name: id, label: "The dataset, as its address has it (owner/name)", required: true }
+    output:
+      id: text
+      author: text
+      description: text
+      tags: list
+      downloads: number
+      likes: number
+      gated: text
+      private: boolean
+      disabled: boolean
+      sha: text
+      createdAt: text
+      lastModified: text
+      cardData: record
+      siblings: list
+  get_space:
+    label: Get a Space
+    description: "One Space in full: what it is built with, whether it is running, its tags, likes, files, and what its card says."
+    method: GET
+    path: "/api/spaces/{{ input.id }}"
+    inputs:
+      - { name: id, label: "The Space, as its address has it (owner/name)", required: true }
+    output:
+      id: text
+      author: text
+      sdk: text
+      tags: list
+      likes: number
+      private: boolean
+      disabled: boolean
+      subdomain: text
+      runtime: record
+      sha: text
+      createdAt: text
+      lastModified: text
+      cardData: record
+      siblings: list
+      models: list
+      datasets: list
+  daily_papers:
+    label: The day's papers
+    description: >-
+      The papers the Hub's community put forward for a day (the latest, when no day is given): each with its title,
+      summary, authors, upvotes and address.
+    method: GET
+    path: /api/daily_papers
+    inputs:
+      - { name: date, label: "The day, as 2026-12-19 (the latest papers when empty)" }
+      - { name: sort, label: "The order: newest (when empty) or trending" }
+      - { name: limit, label: "At most this many (1 to 100; 50 when empty)", kind: number }
+    query:
+      date: "{{ input.date }}"
+      sort: '{{ If(IsBlank(input.sort), Blank(), Switch(Lower(input.sort), "trending", "trending", "publishedAt")) }}'
+      limit: "{{ input.limit }}"
+    items: >-
+      value.map(p, {
+      'id': p.paper.id,
+      'title': p.title,
+      'summary': p.summary,
+      'authors': has(p.paper.authors) ? p.paper.authors.map(a, a.name) : [],
+      'upvotes': has(p.paper.upvotes) ? p.paper.upvotes : null,
+      'comments': has(p.numComments) ? p.numComments : null,
+      'published_at': p.publishedAt,
+      'submitted_by': has(p.submittedBy) && has(p.submittedBy.name) ? p.submittedBy.name : null,
+      'project_page': has(p.paper.projectPage) ? p.paper.projectPage : null,
+      'code': has(p.paper.githubRepo) ? p.paper.githubRepo : null,
+      'url': 'https://huggingface.co/papers/' + p.paper.id})
+    output:
+      id: text
+      title: text
+      summary: text
+      authors: list
+      upvotes: number
+      comments: number
+      published_at: text
+      submitted_by: text
+      project_page: text
+      code: text
+      url: text
+triggers:
+  new_model:
+    label: A new model
+    description: >-
+      Each model published on the Hub that matches the words, the task or the author given, the newest asked for
+      every hour.
+    inputs:
+      - { name: search, label: "Only models with these words in their name" }
+      - { name: author, label: "Only this person's or organisation's" }
+      - { name: task, label: "Only this task (such as text-generation)" }
+      - { name: tags, label: "Only with all of these tags", kind: list }
+    poll:
+      action: find_models
+      input:
+        search: "{{ input.search }}"
+        author: "{{ input.author }}"
+        task: "{{ input.task }}"
+        tags: "{{ input.tags }}"
+        sort: newest
+        limit: 100
+      newest_first: true
+      id: item.id
+      every: 1h
+  new_daily_paper:
+    label: A new paper of the day
+    description: Each paper as the Hub's community puts it forward, asked for every hour.
+    poll:
+      action: daily_papers
+      input: { limit: 100 }
+      id: item.id
+      every: 1h

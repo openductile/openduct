@@ -14,10 +14,12 @@
 //!       method: POST
 //!       url: https://api.shop.example/v1/customers
 //!       headers: { authorization: Bearer sk_test_1, x-debug: null }   # null: not sent at all
-//!       body: { email: a@b.example }      # JSON, or a form read as names and values
+//!       body: { email: a@b.example }      # JSON, or a form read as names and values (a multipart one as its parts)
 //!     answer: { status: 200, body: { id: cus_1 } }
 //! result: { id: cus_1 }                    # or `error:` - words the refusal must hold
 //! ```
+//!
+//! `exchanges: []` with `error:` records an action refused before anything is sent.
 //!
 //! `at:` (seconds since 1970) is the time the requests are made at, for a sign-in that signs them with it (AWS's):
 //! their signatures can then be recorded.
@@ -94,7 +96,8 @@ fn ok() -> u64 {
     200
 }
 
-/// A request's body as a test writes it: JSON as it is, a form as its names and values.
+/// A request's body as a test writes it: JSON as it is, a form as its names and values, a multipart form as its parts
+/// (a file part as the run's file: its `{file, name, type, size}`).
 fn body_of(r: &HttpRequest) -> Json {
     match &r.body {
         None => Json::Null,
@@ -111,6 +114,19 @@ fn body_of(r: &HttpRequest) -> Json {
                 }
             }
             Json::Object(pairs)
+        }
+        // A form's parts as they are written: a field left empty is no part, nor an empty item of a list.
+        Some((kind, bytes)) if kind == super::uploads::MULTIPART_BODY => {
+            let mut parts: Json = serde_json::from_slice(bytes).unwrap_or(Json::Null);
+            if let Json::Object(fields) = &mut parts {
+                fields.retain(|_, v| !v.is_null());
+                for v in fields.values_mut() {
+                    if let Json::Array(items) = v {
+                        items.retain(|i| !i.is_null());
+                    }
+                }
+            }
+            parts
         }
         Some((_, bytes)) => serde_json::from_slice(bytes)
             .unwrap_or_else(|_| Json::String(String::from_utf8_lossy(bytes).into_owned())),
@@ -237,6 +253,43 @@ pub fn check(app: &AppDef, text: &str, source: &str) -> Result<(), String> {
             None => Err(format!("{source}: {e}")),
         }
     };
+    // No exchange: the action is refused before anything is sent (an input that came empty, a file it refuses).
+    if t.exchanges.is_empty() {
+        return match super::header_row::first_request(app, action, &credential, &inputs) {
+            Err(e) => refused(e),
+            Ok(_) => Err(format!(
+                "{source}: exchanges: none recorded, but the action sends a request"
+            )),
+        };
+    }
+    let time = || match t.at {
+        Some(at) => {
+            chrono::DateTime::from_timestamp(at, 0).ok_or_else(|| format!("{source}: at: {at} is no time"))
+        }
+        None => Ok(chrono::Utc::now()),
+    };
+    // Rows by column names: the first exchange reads the header row, and the request after it is the action's own or
+    // the one for a row that has the key.
+    let (action, inputs, read) = match (&action.header_row, t.exchanges.first()) {
+        (Some(h), Some(ex)) => {
+            let request =
+                match super::header_row::first_request_at(app, action, &credential, &inputs, time()?) {
+                    Ok(r) => r,
+                    Err(e) => return refused(e),
+                };
+            compare(&request, &ex.sent, &format!("{source}: exchanges[0]"))?;
+            let answered = Value::from_json(&json!({
+                "status": ex.answer.status, "headers": ex.answer.headers, "body": ex.answer.body,
+            }));
+            let given = super::answer(app, &h.read, &credential, &inputs, &answered, &Value::Null)
+                .and_then(|rows| super::header_row::given(app, h, &inputs, &rows.result));
+            match given {
+                Ok(inputs) => (h.chosen(action, &inputs), inputs, 1),
+                Err(e) => return refused(e),
+            }
+        }
+        _ => (action, inputs, 0),
+    };
     let mut page = Value::Null;
     let mut items: Vec<Value> = Vec::new();
     let mut result: Option<Value> = None;
@@ -245,7 +298,7 @@ pub fn check(app: &AppDef, text: &str, source: &str) -> Result<(), String> {
     let (original, mut answers) = (inputs.clone(), Vec::new());
     // Too many requests: a run waits and sends the same request again, so the next exchange is that request.
     let mut tries = 0;
-    for (i, ex) in t.exchanges.iter().enumerate() {
+    for (i, ex) in t.exchanges.iter().enumerate().skip(read) {
         let at = format!("{source}: exchanges[{i}]");
         if let Some(done) = result.take_if(|_| step < first.then.len()) {
             answers.push(done);
@@ -259,12 +312,7 @@ pub fn check(app: &AppDef, text: &str, source: &str) -> Result<(), String> {
         if result.is_some() {
             return Err(format!("{at}: the action had finished: there was no request {i}"));
         }
-        let now = match t.at {
-            Some(at) => chrono::DateTime::from_timestamp(at, 0)
-                .ok_or_else(|| format!("{source}: at: {at} is no time"))?,
-            None => chrono::Utc::now(),
-        };
-        let request = match super::engine::request_at(app, action, &credential, &inputs, &page, now) {
+        let request = match super::engine::request_at(app, action, &credential, &inputs, &page, time()?) {
             Ok(r) => r,
             Err(e) => return refused(e),
         };

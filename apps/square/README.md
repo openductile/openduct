@@ -29,6 +29,16 @@ to test) into a Square credential.
   workflow on subscribes the address and keeps the key Square gives; turning it off deletes the subscription. Reach
   the studio at the address Square was given: a delivery signed for another address is refused.
 
+## API version
+
+Square-Version **2026-11-18**, the newest on 2026-12-16
+([Square's release notes](https://developer.squareup.com/docs/changelog/connect)); it was 2025-01-23. Square keeps old versions and retires single endpoints and fields instead, each announced at
+least 12 months ahead. Between the two, none of the requests or answers the actions use changed. Two things work
+differently: a payment link may now be paid by bank transfer (ACH) for eligible US sellers, a payment that stays
+pending for days - fulfil on a payment that is `COMPLETED`; and webhooks are retried 11 times over 24 hours (was 19
+over 48). *List payments* without a location lists the seller's main location's, as it always did (it said "all").
+Checked against Square's reference pages and recorded exchanges only, not a live account, on 2026-12-16.
+
 ## Tested
 
 Run against a live test account on 2026-11-16 (Square's sandbox): List payments and Add a customer worked. The actions

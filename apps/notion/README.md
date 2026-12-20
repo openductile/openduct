@@ -28,6 +28,16 @@ into a Notion credential, then open each database it should reach and **⋯ → 
 - **A new item in a database** (`new_item`) and **An item changed in a database** (`updated_item`), asked every 5
   minutes: the database must be shared with the integration.
 
+## API version
+
+Notion-Version **2022-06-28**, kept on 2026-12-16 although Notion's newest is 2026-12-01. Notion still serves it, for
+a database with a single data source: a database given a second data source in Notion makes *Read a database's
+pages*, *Add a page to a database* and both triggers fail on it. From 2025-09-03 on, a database is read through its
+data source - another id, which a request finds from the database's (`GET /v1/databases/{id}`) - and the action and
+the triggers would ask for that first; an action that reads every page, and a trigger, are one request each here.
+2026-03-11 also says `in_trash` for `archived`, and 2026-12-01 gives only each page's title from a query unless each
+property is named. Read in Notion's upgrade guides and changelog on 2026-12-16.
+
 ## Tested
 
 Run against a live test account on 2026-11-16 (a Notion workspace): Find pages and databases worked. The two database

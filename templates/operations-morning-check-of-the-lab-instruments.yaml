@@ -1,0 +1,57 @@
+format: 2
+name: Morning check of the lab's instruments
+description: >-
+  Each weekday at 7, before anyone starts work, the incubator and the -80 freezer are asked for their readings over
+  Device Connect - functions that only read, so nothing on the bench moves or changes - and the lab lead gets one
+  email: each reading, and whether it is in range. An instrument that does not answer fails the run, which shows
+  among the workflow's runs. Nothing is sent to a model. Needs: a NATS credential called lab (the lab's Device
+  Connect server) and a mail server credential called mail.
+category: Operations
+trigger:
+  schedule: { every: weekday, at: "07:00", timezone: Europe/London }
+# What a test runs on: an event as this trigger gives it. A test run calls no device: each device step's sample is
+# the answer it gives in place of the device's.
+sample:
+  scheduled_at: "2026-12-17T07:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: what each instrument should read, and who gets the email.
+      incubator_celsius: '{{ 37 }}'
+      incubator_co2_percent: '{{ 5 }}'
+      freezer_warmest_celsius: '{{ -70 }}'
+      to: '{{ "lab-lead@example.com" }}'
+  - name: incubator
+    retry: { attempts: 3, wait: 30s }
+    device_connect:
+      credential: lab
+      device: incubator-1
+      function: read_conditions
+      sample: { celsius: 37.1, co2_percent: 5.2 }
+  - name: freezer
+    retry: { attempts: 3, wait: 30s }
+    device_connect:
+      credential: lab
+      device: freezer-1
+      function: read_temperature
+      sample: { celsius: -79.4 }
+  - name: check
+    set:
+      incubator: >-
+        {{ If(And(Abs(steps.incubator.result.celsius - steps.settings.incubator_celsius) <= 0.5,
+        Abs(steps.incubator.result.co2_percent - steps.settings.incubator_co2_percent) <= 0.5), "in range",
+        "OUT OF RANGE") }}
+      freezer: >-
+        {{ If(steps.freezer.result.celsius <= steps.settings.freezer_warmest_celsius, "in range", "OUT OF RANGE") }}
+  - name: tell
+    retry: { attempts: 3, wait: 30s }
+    email:
+      credential: mail
+      to: '{{ steps.settings.to }}'
+      subject: >-
+        {{ If(And(steps.check.incubator = "in range", steps.check.freezer = "in range"), "Lab check: all in range",
+        "Lab check: needs a look") }}
+      text: >-
+        {{ "Incubator-1: " & Text(steps.incubator.result.celsius, "0.0") & " °C, CO2 " &
+        Text(steps.incubator.result.co2_percent, "0.0") & " % - " & steps.check.incubator & Char(10) &
+        "Freezer-1: " & Text(steps.freezer.result.celsius, "0.0") & " °C - " & steps.check.freezer }}

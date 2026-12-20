@@ -1,0 +1,111 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# YNAB: written by hand from YNAB's API description "YNAB API Endpoints" 1.95.0,
+# https://api.ynab.com/papi/open_api_spec.yaml, and its documentation page https://api.ynab.com (both read
+# 2026-12-19): the server https://api.ynab.com/v1, a bearer token, and the paths /plans, /plans/{plan_id},
+# /plans/{plan_id}/accounts, /categories, /payees and /transactions (GET and POST). Since v1.79 (2026-03-05) every
+# path is under /plans/{plan_id} and the answers say plans, default_plan and plan; the earlier /budgets paths are no
+# longer documented. Errors are {error: {id, name, detail}}. No list is paged.
+format: 2
+app: ynab
+name: YNAB
+category: finance
+description: "A YNAB plan's accounts, categories, payees and transactions - listed, and a transaction added."
+docs: https://api.ynab.com/papi/open_api_spec.yaml
+hosts: [api.ynab.com]
+base_url: "https://api.ynab.com/v1"
+sign_in:
+  - id: ynab
+    label: A personal access token
+    fields:
+      - { name: access_token, label: "Personal access token (YNAB: Account Settings, Developer Settings, New Token)", secret: true }
+    headers: { Authorization: "Bearer {{ credential.access_token }}" }
+error: "status >= 400 && type(value) == map && has(value.error) ? value.error.detail : null"
+default_action: list_plans
+check: list_plans
+actions:
+  list_plans:
+    label: List plans
+    description: "Every plan the token can see, each with its name, first and last month, date and currency formats and when it last changed."
+    method: GET
+    path: /plans
+    items: value.data.plans
+    output: { id: text, name: text, last_modified_on: text, first_month: text, last_month: text, date_format: record, currency_format: record }
+  get_plan:
+    label: Look up a plan
+    description: "One plan in full - its accounts, payees, category groups, categories, months and transactions. YNAB calls it a full export: it can be large."
+    method: GET
+    path: "/plans/{{ input.plan_id }}"
+    inputs:
+      - &plan { name: plan_id, label: "The plan's id, or last-used for the plan used last", required: true }
+    result: value.data.plan
+    output: { id: text, name: text, last_modified_on: text, first_month: text, last_month: text, date_format: record, currency_format: record, accounts: list, payees: list, category_groups: list, categories: list, months: list, transactions: list }
+  list_accounts:
+    label: List accounts
+    description: "Every account of a plan - checking, savings, credit card, cash - with its balance (in milliunits: 1,000 is one unit of the currency) and whether it is on budget or closed."
+    method: GET
+    path: "/plans/{{ input.plan_id }}/accounts"
+    inputs: [*plan]
+    items: value.data.accounts
+    output: { id: text, name: text, type: text, on_budget: boolean, closed: boolean, note: text, balance: number, cleared_balance: number, uncleared_balance: number, transfer_payee_id: text, deleted: boolean }
+  list_categories:
+    label: List categories
+    description: "Every category group of a plan with its categories, each with this month's assigned amount (budgeted), activity and balance in milliunits."
+    method: GET
+    path: "/plans/{{ input.plan_id }}/categories"
+    inputs: [*plan]
+    items: value.data.category_groups
+    output: { id: text, name: text, hidden: boolean, internal: boolean, deleted: boolean, categories: list }
+  list_transactions:
+    label: List transactions
+    description: "A plan's transactions (not pending ones), each with its date, amount in milliunits, account, payee, category and whether it has cleared - from a date (a year back when none is given), up to a date, or only uncategorized or unapproved ones."
+    method: GET
+    path: "/plans/{{ input.plan_id }}/transactions"
+    inputs:
+      - *plan
+      - { name: since_date, label: "Only on or after this date (such as 2026-12-01; a year ago when empty)" }
+      - { name: until_date, label: "Only on or before this date" }
+      - { name: type, label: "Only: uncategorized or unapproved" }
+    query: { since_date: "{{ input.since_date }}", until_date: "{{ input.until_date }}", type: "{{ input.type }}" }
+    items: value.data.transactions
+    output: &transaction { id: text, date: text, amount: number, memo: text, cleared: text, approved: boolean, flag_color: text, account_id: text, account_name: text, payee_id: text, payee_name: text, category_id: text, category_name: text, transfer_account_id: text, import_id: text, deleted: boolean, subtransactions: list }
+  create_transaction:
+    label: Add a transaction
+    description: "One transaction in an account: its date (not in the future), amount in milliunits (-50000 is 50.00 paid out), payee, category and note."
+    write: true
+    method: POST
+    path: "/plans/{{ input.plan_id }}/transactions"
+    inputs:
+      - *plan
+      - { name: account_id, label: "The account's id", required: true }
+      - { name: date, label: "The date (such as 2026-12-19; not in the future)", required: true }
+      - { name: amount, label: "Amount in milliunits (-50000 for 50.00 paid out, 25000 for 25.00 received)", required: true, kind: number }
+      - { name: payee_id, label: "The payee's id" }
+      - { name: payee_name, label: "The payee's name (found by name, or made, when no id is given)" }
+      - { name: category_id, label: "The category's id" }
+      - { name: memo, label: "A note (500 characters at most)" }
+      - { name: cleared, label: "cleared, uncleared or reconciled" }
+      - { name: approved, label: "Approved (not approved when empty)", kind: boolean }
+      - { name: import_id, label: "An id of your own (36 characters at most): the same one again is refused, not added twice" }
+    send:
+      transaction:
+        account_id: "{{ input.account_id }}"
+        date: "{{ input.date }}"
+        amount: "{{ input.amount }}"
+        payee_id: "{{ input.payee_id }}"
+        payee_name: "{{ input.payee_name }}"
+        category_id: "{{ input.category_id }}"
+        memo: "{{ input.memo }}"
+        cleared: "{{ input.cleared }}"
+        approved: "{{ input.approved }}"
+        import_id: "{{ input.import_id }}"
+    result: value.data.transaction
+    output: *transaction
+  list_payees:
+    label: List payees
+    description: "Every payee of a plan, with its name and, for a transfer payee, the account it transfers to."
+    method: GET
+    path: "/plans/{{ input.plan_id }}/payees"
+    inputs: [*plan]
+    items: value.data.payees
+    output: { id: text, name: text, transfer_account_id: text, deleted: boolean, hidden: boolean, default_category_id: text }

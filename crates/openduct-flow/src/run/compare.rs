@@ -3,7 +3,8 @@
 
 //! Two lists of records compared, matched on fields as a merge matches them: the records the same in both, those
 //! in both that differ (with the fields that do), and those only in one. Two records of one list with the same key
-//! are matched with the other's in their order.
+//! are matched with the other's in their order. Or one list against what the step kept of it on its last run
+//! ([`last_time`]). Either way each field is compared as its rule says ([`rules`]).
 
 use std::collections::{HashMap, VecDeque};
 
@@ -12,8 +13,15 @@ use openduct_expr::{Record, Value};
 use super::MAX_ITEMS;
 use super::merge::match_key;
 use super::more::{kind_of, list_of};
-use super::tables::equal;
 use crate::data::CompareStep;
+
+mod colour; // colours compared, within a distance
+mod kept; // where the list is kept between runs
+mod last_time; // what is new, changed, missing, gone or failed
+mod rules; // how fields are compared
+
+pub(super) use kept::against_last_time; // used by the data steps
+use rules::How;
 
 fn records(value: Value, what: &str) -> Result<Vec<Value>, String> {
     let items = list_of(value, what)?;
@@ -29,23 +37,6 @@ fn records(value: Value, what: &str) -> Result<Vec<Value>, String> {
     Ok(items)
 }
 
-/// A field's value as it is compared: missing is blank; loosely, as trimmed text (`1` is `"1"`, `""` is blank).
-fn compared(v: Option<&Value>, loosely: bool) -> Value {
-    match v {
-        None | Some(Value::Null) => Value::Null,
-        Some(v) if loosely => {
-            let text = crate::template::as_text(v);
-            let text = text.trim();
-            if text.is_empty() {
-                Value::Null
-            } else {
-                Value::text(text)
-            }
-        }
-        Some(v) => v.clone(),
-    }
-}
-
 /// The fields of `a` and `b` that differ, in `a`'s order then `b`'s.
 fn differing(a: &Record, b: &Record, step: &CompareStep, keys: (&[&str], &[&str])) -> Vec<String> {
     let names: Vec<&String> = match &step.fields {
@@ -59,12 +50,13 @@ fn differing(a: &Record, b: &Record, step: &CompareStep, keys: (&[&str], &[&str]
     };
     names
         .into_iter()
-        .filter(|n| !step.ignore.iter().any(|i| i == *n))
         .filter(|n| {
-            !equal(
-                &compared(a.get(*n), step.loosely),
-                &compared(b.get(*n), step.loosely),
-            )
+            let how = How {
+                rules: &step.rules,
+                ignore: &step.ignore,
+                loosely: step.loosely,
+            };
+            how.differs(n, b.get(*n), a.get(*n))
         })
         .cloned()
         .collect()
@@ -133,7 +125,7 @@ mod tests {
     fn step(on: &[(&str, &str)], fields: Option<&[&str]>, ignore: &[&str], loosely: bool) -> CompareStep {
         CompareStep {
             a: crate::template::Template::compile("{{ value.a }}", "cel").unwrap(),
-            b: crate::template::Template::compile("{{ value.b }}", "cel").unwrap(),
+            b: Some(crate::template::Template::compile("{{ value.b }}", "cel").unwrap()),
             on: on
                 .iter()
                 .map(|(x, y)| ((*x).to_owned(), (*y).to_owned()))
@@ -141,6 +133,8 @@ mod tests {
             fields: fields.map(|f| f.iter().map(|s| (*s).to_owned()).collect()),
             ignore: ignore.iter().map(|s| (*s).to_owned()).collect(),
             loosely,
+            rules: Vec::new(),
+            last_time: None,
         }
     }
 
@@ -237,3 +231,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod last_time_tests; // the rules, colours, and comparing against last time

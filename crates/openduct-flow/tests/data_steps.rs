@@ -5,8 +5,9 @@
 //! from a request's header read, what a test run does with no secret, and the settings refused. `markdown`: a text
 //! written as HTML and back. `compare`: two lists told apart, and a branch for each part. And a workflow's
 //! `timeout`: a run that takes longer is stopped in the middle of a step, and fails. `only_new`: what earlier runs
-//! passed is not passed again, kept with the workflow's state; a repeated run passes again what it passed. And a
-//! workspace's variables, read as `vars`.
+//! passed is not passed again, kept with the workflow's state; a repeated run passes again what it passed;
+//! `forget_after` keeps when each key was seen, and is refused where it cannot apply. And a workspace's variables,
+//! read as `vars`.
 
 // A test file: a failed step should stop the test where it failed.
 #![allow(
@@ -519,6 +520,75 @@ fn ten_thousand_keys_fit_in_a_workflow_s_state() {
         .unwrap();
     let size = Value::record(state.as_ref().clone()).size();
     assert!(size < 256 * 1024, "{size}");
+}
+
+#[test]
+fn forget_after_keeps_when_each_key_was_seen_and_is_refused_where_it_cannot_apply() {
+    let kept = Kept::default();
+    let workflow = Workflow::parse(
+        "name: ads\nformat: 2\nsteps:\n  - name: fresh\n    only_new: { items: \"{{ value.ads }}\", key: \"{{ item.id }}\", forget_after: 30d }\n",
+    )
+    .unwrap();
+    let ads = |ids: &[i64]| json!({ "ads": ids.iter().map(|i| json!({"id": i})).collect::<Vec<_>>() });
+    let passed = |record: &RunRecord| result(record, "fresh").as_array().unwrap().len();
+    assert_eq!(
+        passed(&run_on(&workflow, &ads(&[1, 2]), &json!({"n": 1}), &kept)),
+        2
+    );
+    assert_eq!(
+        passed(&run_on(&workflow, &ads(&[1, 2, 3]), &json!({"n": 2}), &kept)),
+        1
+    );
+    // Each key's fingerprint, with the minute it was last seen beside it.
+    let state = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(kept.tables.state("ads"))
+        .unwrap();
+    let Some(Value::Record(history)) = state.get("only_new.fresh") else {
+        panic!("{state:?}")
+    };
+    let length = |name: &str| match history.get(name) {
+        Some(Value::Text(t)) => t.len(),
+        other => panic!("{name}: {other:?}"),
+    };
+    assert_eq!((length("seen"), length("seen_at")), (3 * 12, 3 * 5));
+    let refused = |step: &str| {
+        Workflow::parse(&format!(
+            "name: t\nformat: 2\nsteps:\n  - name: o\n    only_new: {step}\n"
+        ))
+        .err()
+        .unwrap_or_else(|| panic!("read: {step}"))
+    };
+    for keep in ["higher", "later"] {
+        let error = refused(&format!(
+            "{{ items: x, key: k, keep: {keep}, forget_after: 30d }}"
+        ));
+        assert!(
+            error.contains(&format!(
+                "only_new.forget_after: keep: {keep} remembers only the highest key, and never forgets it"
+            )),
+            "{error}"
+        );
+    }
+    for wrong in ["soon", "30 days", "30s", "0d", "3651d", "[30]"] {
+        let error = refused(&format!("{{ items: x, forget_after: {wrong} }}"));
+        assert!(
+            error.contains("only_new.forget_after: how long after it was last seen"),
+            "{wrong}: {error}"
+        );
+    }
+    assert!(
+        refused("{ clear: true, forget_after: 30d }")
+            .contains("only_new.forget_after: not one of its settings")
+    );
+    for right in ["1m", "90s", "12h", "3650d"] {
+        let step = format!("{{ items: x, remember: 50, forget_after: {right} }}");
+        Workflow::parse(&format!(
+            "name: t\nformat: 2\nsteps:\n  - name: o\n    only_new: {step}\n"
+        ))
+        .unwrap_or_else(|e| panic!("{right}: {e}"));
+    }
 }
 
 #[derive(Debug)]

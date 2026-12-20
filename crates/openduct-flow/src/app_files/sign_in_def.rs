@@ -79,6 +79,8 @@ struct OAuth2File {
     #[serde(default)]
     client_auth: Option<String>,
     #[serde(default)]
+    client_id_name: Option<String>,
+    #[serde(default)]
     callback_fields: BTreeMap<String, String>,
     #[serde(default)]
     after_connect: Option<AfterConnectFile>,
@@ -232,6 +234,7 @@ pub(super) fn sign_in(s: SignInFile, at: &str, format: Format) -> Result<SignIn,
             scopes: Vec::new(),
             extra: Vec::new(),
             client_basic: false,
+            client_id_name: "client_id".to_owned(),
             callback_fields: Vec::new(),
             after_connect: None,
             keep: Vec::new(),
@@ -442,6 +445,17 @@ fn oauth2(o: OAuth2File, at: &str, format: Format, fields: &[Field]) -> Result<O
         Some("basic") => true,
         Some(other) => return Err(format!("{at}.oauth2.client_auth: body or basic, not {other:?}")),
     };
+    // The client's id under the vendor's own name, where OAuth 2.0's is not the one it takes (TikTok's client_key).
+    let client_id_name = match o.client_id_name {
+        None => "client_id".to_owned(),
+        Some(n) if named(&n) && grant == Grant::AuthorizationCode && !client_basic => n,
+        Some(n) => {
+            return Err(format!(
+                "{at}.oauth2.client_id_name: {n:?} is a name (lowercase letters, digits and '_'), for a sign-in where a \
+                 person signs in at the vendor and the client goes in the form"
+            ));
+        }
+    };
     let after_connect = match o.after_connect {
         Some(a) => {
             let parsed =
@@ -516,6 +530,7 @@ fn oauth2(o: OAuth2File, at: &str, format: Format, fields: &[Field]) -> Result<O
         scopes: o.scopes,
         extra: o.extra.into_iter().collect(),
         client_basic,
+        client_id_name,
         callback_fields: o.callback_fields.into_iter().collect(),
         after_connect,
         keep,

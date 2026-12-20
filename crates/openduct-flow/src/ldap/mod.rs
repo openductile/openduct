@@ -27,6 +27,7 @@
 
 pub(crate) mod ber;
 mod conn;
+pub mod directory; // signing in to the studio with a directory
 pub(crate) mod filter;
 mod read;
 

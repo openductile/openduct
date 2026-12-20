@@ -20,9 +20,9 @@
 //! keeps nothing does not keep, a task does not show: a finished task's answer is given once, when it is made.
 
 use hyper::{Method, StatusCode};
+use openduct_flow::Workflow;
 use openduct_flow::chat::{self, Answer, Served};
 use openduct_flow::runner::{self, Topics};
-use openduct_flow::{Trigger, Workflow};
 use serde_json::{Value, json};
 
 use super::Found;
@@ -58,10 +58,7 @@ async fn served(state: &State, access: &Access, id: &str) -> Result<(Found, Serv
     };
     let workflow: Workflow = crate::custom_apps::workflow(&record.workspace, &definition, Some(&record.id))
         .map_err(|_| not_served())?;
-    let Trigger::Chat(chat) = &workflow.trigger else {
-        return Err(not_served());
-    };
-    let chat = (**chat).clone();
+    let chat = super::chat_of(&workflow).ok_or_else(not_served)?.0.clone();
     let served = chat.a2a.clone().ok_or_else(not_served)?;
     Ok((
         Found {
@@ -279,7 +276,12 @@ async fn send(state: &State, found: &Found, access: &Access, params: &Value) -> 
     } else {
         let history = follower.history(&session, chat.history);
         let value = chat::event_value_with_files(&text, &session, &history, &Value::Null, &json!([]));
-        let mut details = chat::event_details(&session, &reply, None, &runner::iso(now_ms()));
+        let mut details = found.named(chat::event_details(
+            &session,
+            &reply,
+            None,
+            &runner::iso(now_ms()),
+        ));
         if let Some(fields) = details.as_object_mut() {
             fields.insert("via".to_owned(), json!("a2a"));
             // A token's name; never a person's, when one signed in to the studio sends it.

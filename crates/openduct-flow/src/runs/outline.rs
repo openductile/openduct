@@ -45,6 +45,8 @@ const KEPT: &[&str] = &[
     "saved_ms",
     "usage",
     "usage_before",
+    "test_identity", // the send guard: its event named a test customer (true, never who)
+    "changed", // an answer it read had changed shape (true): what changed is with its values, and goes with them
 ];
 
 /// `run` (a run as its history keeps it) without its values. With `answer`, a `respond` step keeps its result: the
@@ -61,11 +63,11 @@ pub fn outline(run: &Json, why: Why, answer: bool) -> Json {
     if let Some(goal) = run.get("goal").filter(|g| g.is_object()) {
         out.insert("goal".to_owned(), super::goal::in_outline(goal));
     }
-    said_in_place(&mut out, run.get("error"), why);
-    // What started it, by kind and time only.
+    said_in_place(&mut out, run, why);
+    // What started it, by kind and time only (a schedule's with a spread: the time it was planned for, too).
     let trigger = &run["trigger"];
     let mut started = Map::new();
-    for name in ["trigger", "at"] {
+    for name in ["trigger", "at", "planned_at"] {
         if let Some(v) = trigger.get(name).filter(|v| v.is_string()) {
             started.insert(name.to_owned(), v.clone());
         }
@@ -101,24 +103,43 @@ pub fn kept_nothing(run: &Json) -> bool {
     run.get("kept").and_then(Json::as_str) == Some(NOTHING)
 }
 
-/// An error's words replaced by why they are not shown - in Keep nothing, by what happened in fixed words (its kind and
-/// status code), with its kind kept beside it too.
-fn said_in_place(out: &mut Map<String, Json>, error: Option<&Json>, why: Why) {
-    match error.filter(|e| !e.is_null()) {
+/// A run's or a step's error's words replaced by why they are not shown - in Keep nothing, by what happened in fixed
+/// words (its kind and status code), with its kind kept beside it too. What its request came to - not sent, answered,
+/// may have arrived, and whether running it again may send it twice - is fixed words, kept as it is.
+fn said_in_place(out: &mut Map<String, Json>, record: &Json, why: Why) {
+    let failure = crate::delivery::Failure::from_json(record);
+    match record.get("error").filter(|e| !e.is_null()) {
         Some(e) if why == Why::NothingKept => {
             // What happened, in fixed words - "answered 403", "timed out" - so a failure still says what to put
             // right; never the words, which can quote what a service said.
             let words = e.as_str().map_or_else(|| e.to_string(), str::to_owned);
-            let kind = crate::keep_values::error_kind(&words);
+            let kind = match failure.map(|f| f.delivery) {
+                Some(crate::delivery::Delivery::MayHaveArrived(status)) => {
+                    let mut kind = json!({ "kind": crate::keep_values::MAY_HAVE_ARRIVED });
+                    if let (Some(status), Some(fields)) = (status, kind.as_object_mut()) {
+                        fields.insert("status".to_owned(), json!(status));
+                    }
+                    kind
+                }
+                _ => crate::keep_values::error_kind(&words),
+            };
             out.insert("error".to_owned(), json!(crate::keep_values::said_of(&kind)));
             out.insert("error_kind".to_owned(), kind);
         }
         Some(_) => {
             out.insert("error".to_owned(), json!(why.said()));
+            for name in ["error_kind", "error_status"] {
+                if let Some(v) = record.get(name) {
+                    out.insert(name.to_owned(), v.clone());
+                }
+            }
         }
         None => {
             out.insert("error".to_owned(), Json::Null);
         }
+    }
+    if failure.is_some_and(|f| f.may_send_twice) {
+        out.insert("may_send_twice".to_owned(), json!(true));
     }
 }
 
@@ -131,7 +152,8 @@ fn step(s: &Json, why: Why, answer: bool) -> Json {
         }
     }
     let failed = s.get("error").is_some_and(|e| !e.is_null());
-    said_in_place(&mut out, s.get("error"), why);
+    said_in_place(&mut out, s, why);
+    crate::send_guard::outlined(s, &mut out); // held, a test customer reached: words and counts only
     let result = if answer && s["kind"] == "respond" && !failed {
         s.get("result").cloned().unwrap_or(Json::Null)
     } else if let Some(usage) = s.pointer("/result/usage").filter(|u| u.is_object()) {
@@ -289,5 +311,70 @@ mod tests {
         );
         assert!(o["error"].as_str().unwrap_or_default().starts_with("not kept"));
         assert!(!o.to_string().contains("a@x.example"));
+    }
+
+    #[test]
+    fn a_scheduled_run_keeps_when_it_was_due_and_when_it_was_planned() {
+        let mut scheduled = run();
+        scheduled["trigger"] = json!({
+            "trigger": "schedule", "at": "2026-12-04T09:30:00Z", "slot": 1_796_376_600_000_i64,
+            "planned_at": "2026-12-04T09:37:12Z", "planned": 1_796_377_032_000_i64,
+        });
+        let o = outline(&scheduled, Why::NothingKept, false);
+        assert_eq!(
+            o["trigger"],
+            json!({ "trigger": "schedule", "at": "2026-12-04T09:30:00Z", "planned_at": "2026-12-04T09:37:12Z" })
+        );
+    }
+
+    #[test]
+    fn a_write_that_may_have_arrived_is_kept_as_that_in_every_outline() {
+        let mut whole = run();
+        let words = "no answer in time from https://api.example/a@x.example - the request was sent and may have arrived";
+        whole["error"] = json!(words);
+        whole["error_kind"] = json!("may_have_arrived");
+        whole["may_send_twice"] = json!(true);
+        whole["steps"][2]["error"] = json!(words);
+        whole["steps"][2]["error_kind"] = json!("may_have_arrived");
+        whole["steps"][2]["error_status"] = json!(504);
+        whole["steps"][2]["may_send_twice"] = json!(true);
+        let o = outline(&whole, Why::NothingKept, false);
+        assert!(!o.to_string().contains("a@x.example"), "{o}");
+        assert_eq!(o["error_kind"], json!({ "kind": "may have arrived" }));
+        assert_eq!(
+            o["steps"][2]["error_kind"],
+            json!({ "kind": "may have arrived", "status": 504 })
+        );
+        assert_eq!(
+            (&o["may_send_twice"], &o["steps"][2]["may_send_twice"]),
+            (&json!(true), &json!(true))
+        );
+        assert_eq!(
+            o["steps"][2]["error"],
+            "answered 504: may have arrived; its words are not kept: this installation keeps no record values"
+        );
+        assert_eq!(
+            o["error"],
+            "may have arrived; its words are not kept: this installation keeps no record values"
+        );
+        // A history that kept no structured kind (an older run): the words say it.
+        let mut older = run();
+        older["steps"][2]["error"] = json!(words);
+        let o = outline(&older, Why::NothingKept, false);
+        assert_eq!(o["steps"][2]["error_kind"], json!({ "kind": "may have arrived" }));
+        // Hidden values: the kind's fixed words are kept as they are.
+        let o = outline(&whole, Why::Hidden, false);
+        assert_eq!(
+            (
+                &o["steps"][2]["error_kind"],
+                &o["steps"][2]["error_status"],
+                &o["steps"][2]["may_send_twice"]
+            ),
+            (&json!("may_have_arrived"), &json!(504), &json!(true))
+        );
+        assert!(
+            o["steps"][1].get("error_kind").is_none(),
+            "a step that did not fail"
+        );
     }
 }

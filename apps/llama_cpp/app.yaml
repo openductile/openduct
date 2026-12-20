@@ -1,0 +1,153 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# llama.cpp server: written by hand from llama-server's own documentation, the README of tools/server in
+# ggml-org/llama.cpp (https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md, read 2026-12-19):
+# GET /health, POST /completion, POST /tokenize, POST /apply-template, GET /props, GET /slots, GET /v1/models,
+# POST /v1/chat/completions, POST /v1/embeddings, --api-key (sent as a bearer token; /health asks for none), the
+# port it listens on (9931 by default; 8080 in its Docker examples) and API errors ({error: {code, message, type}}).
+# Labels are our own words.
+format: 2
+app: llama_cpp
+name: llama.cpp server
+category: ai
+description: "Your own llama.cpp server (llama-server): an answer or a completion from the model it runs, embeddings, a text counted in tokens, and the server's health, settings and slots."
+docs: "https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md"
+base_url_field: url
+sign_in:
+  - id: llama_cpp
+    label: "Your llama.cpp server's address"
+    fields:
+      - { name: url, label: "Its address, such as http://localhost:9931 (8080 in its Docker examples)" }
+      - { name: api_key, label: "One of its API keys (--api-key), when any is set", secret: true, optional: true }
+    headers: { Authorization: '{{ If(IsBlank(credential.api_key), Blank(), "Bearer " & credential.api_key) }}' }
+# llama-server's refusals, in OpenAI's form: {error: {code, message, type}}.
+error: >-
+  status >= 400 && type(value) == map && has(value.error) && type(value.error) == map && has(value.error.message)
+  ? string(value.error.message) : null
+check: props
+default_action: chat
+actions:
+  chat:
+    label: Ask the model
+    description: "A conversation sent to the model the server runs, answered in the chat completions shape with its reply and the tokens used."
+    write: true
+    method: POST
+    path: /v1/chat/completions
+    timeout: 300
+    inputs:
+      - { name: messages, label: "The messages so far, each a record with role (system, user, assistant) and content", required: true, kind: list }
+      - { name: model, label: "The model's name (a server with one model needs none)" }
+      - { name: max_tokens, label: "At most this many tokens in the reply", kind: number }
+      - { name: temperature, label: "Randomness (lower is more predictable)", kind: number }
+      - { name: top_p, label: "Top-p sampling (0 to 1)", kind: number }
+      - { name: stop, label: "Stop when any of these texts appear", kind: list }
+      - { name: response_format, label: "The answer's form, such as a record with type json_object (and a schema)", kind: record }
+      - { name: reasoning_effort, label: "How much it thinks; none turns thinking off" }
+    send:
+      model: "{{ input.model }}"
+      messages: "{{ input.messages }}"
+      max_tokens: "{{ input.max_tokens }}"
+      temperature: "{{ input.temperature }}"
+      top_p: "{{ input.top_p }}"
+      stop: "{{ input.stop }}"
+      response_format: "{{ input.response_format }}"
+      reasoning_effort: "{{ input.reasoning_effort }}"
+    output: { id: text, object: text, created: number, model: text, choices: list, usage: record }
+  complete:
+    label: Continue a text
+    description: >-
+      A text continued by the model through llama.cpp's own completion address: the text it wrote (content), why it
+      stopped, and how many tokens it read and reused. A grammar or a JSON schema holds the answer to a form.
+    write: true
+    method: POST
+    path: /completion
+    timeout: 300
+    inputs:
+      - { name: prompt, label: "The text to continue from", required: true }
+      - { name: n_predict, label: "At most this many tokens (no limit when empty)", kind: number }
+      - { name: temperature, label: "Randomness (0.8 when empty)", kind: number }
+      - { name: top_k, label: "Keep the k most likely tokens (40 when empty)", kind: number }
+      - { name: top_p, label: "Top-p sampling (0.95 when empty)", kind: number }
+      - { name: stop, label: "Stop when any of these texts appear", kind: list }
+      - { name: seed, label: "A seed, for the same answer again", kind: number }
+      - { name: grammar, label: "A grammar (GBNF) the answer must follow" }
+      - { name: json_schema, label: "A JSON schema the answer must fit", kind: record }
+    send:
+      prompt: "{{ input.prompt }}"
+      n_predict: "{{ input.n_predict }}"
+      temperature: "{{ input.temperature }}"
+      top_k: "{{ input.top_k }}"
+      top_p: "{{ input.top_p }}"
+      stop: "{{ input.stop }}"
+      seed: "{{ input.seed }}"
+      grammar: "{{ input.grammar }}"
+      json_schema: "{{ input.json_schema }}"
+      stream: false
+    output: { content: text, stop: boolean, model: text, prompt: text, stop_type: text, stopping_word: text, tokens_cached: number, tokens_evaluated: number, truncated: boolean, timings: record, generation_settings: record }
+  embed:
+    label: Embed text
+    description: "Vectors for one text or a list of them, in the OpenAI shape, from a server started for embeddings."
+    write: true
+    method: POST
+    path: /v1/embeddings
+    timeout: 120
+    inputs:
+      - { name: input, label: "The text, or a list of texts", required: true, kind: list }
+      - { name: model, label: "The model's name (a server with one model needs none)" }
+    send:
+      input: "{{ input.input }}"
+      model: "{{ input.model }}"
+      encoding_format: float
+    output: { object: text, data: list, model: text, usage: record }
+  tokenize:
+    label: Count a text's tokens
+    description: "A text cut into the model's tokens: their ids, and each one's piece of the text when asked - to check a prompt fits before it is sent."
+    method: POST
+    path: /tokenize
+    inputs:
+      - { name: content, label: "The text", required: true }
+      - { name: add_special, label: "Add special tokens such as the start token (no when empty)", kind: boolean }
+      - { name: with_pieces, label: "Give each token's piece of the text too", kind: boolean }
+    send:
+      content: "{{ input.content }}"
+      add_special: "{{ input.add_special }}"
+      with_pieces: "{{ input.with_pieces }}"
+    result: "{'tokens': value.tokens, 'count': size(value.tokens)}"
+    output: { tokens: list, count: number }
+  apply_template:
+    label: Write messages as the model's prompt
+    description: "A list of chat messages written as the one text the model expects, by its own chat template, without asking the model anything - to change it before Continue a text."
+    method: POST
+    path: /apply-template
+    inputs:
+      - { name: messages, label: "The messages, each a record with role and content", required: true, kind: list }
+    send: { messages: "{{ input.messages }}" }
+    output: { prompt: text }
+  list_models:
+    label: List models
+    description: "The model the server has loaded: its name (the model file's path, or its alias), what it reads and gives, and its size."
+    method: GET
+    path: /v1/models
+    items: value.data
+    max_pages: 1
+    output: { id: text, object: text, architecture: record, created: number, owned_by: text, meta: record }
+  props:
+    label: The server's settings
+    description: "The server's settings: the model file, how many slots it has, the default generation settings, what the model takes besides text, the build, and whether it is sleeping."
+    method: GET
+    path: /props
+    output: { default_generation_settings: record, total_slots: number, model_path: text, chat_template: text, chat_template_caps: record, modalities: record, media_marker: text, build_info: text, is_sleeping: boolean }
+  slots:
+    label: What the server is doing
+    description: "Each slot of the server: whether it is working on a request now, its context size and its settings. A server started with --no-slots has none to show."
+    method: GET
+    path: /slots
+    items: value
+    max_pages: 1
+    output: { id: number, id_task: number, n_ctx: number, speculative: boolean, is_processing: boolean, params: record, next_token: record }
+  health:
+    label: Is the model ready
+    description: "Whether the model is loaded and the server ready (status ok). While the model is still loading it refuses, saying so. This address asks for no key."
+    method: GET
+    path: /health
+    output: { status: text }

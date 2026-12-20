@@ -33,9 +33,17 @@ if systemctl is-enabled --quiet openduct 2>/dev/null; then systemctl restart ope
 SCRIPT
 chmod 0755 /usr/local/sbin/openduct-upgrade
 
-data=/var/lib/openduct
-id openduct >/dev/null 2>&1 || useradd --system --home-dir "$data" --shell /usr/sbin/nologin openduct
-install -d -o openduct -g openduct -m 0700 "$data"
+# Everything OpenDuct keeps is in its workspace, /opt/openduct/workspace (docs/workspace.md). A machine this script
+# set up before kept it in /var/lib/openduct: that is used where it is, never moved.
+if [ -f /var/lib/openduct/meta.json ]; then
+  place="OPENDUCT_DATA_DIR=/var/lib/openduct"
+  kept=/var/lib/openduct
+else
+  place="OPENDUCT_WORKSPACE=/opt/openduct/workspace"
+  kept=/opt/openduct
+fi
+id openduct >/dev/null 2>&1 || useradd --system --home-dir /opt/openduct --shell /usr/sbin/nologin openduct
+install -d -o openduct -g openduct -m 0700 "$kept"
 
 cat > /etc/systemd/system/openduct.service <<'UNIT'
 [Unit]
@@ -45,7 +53,6 @@ Wants=network-online.target
 
 [Service]
 User=openduct
-Environment=OPENDUCT_DATA_DIR=/var/lib/openduct
 # Kafka clients on this machine only; the studio on its own port, reached by the names below.
 Environment=OPENDUCT_LISTEN=127.0.0.1:9092
 Environment=OPENDUCT_STUDIO_LISTEN=0.0.0.0:5480
@@ -61,11 +68,17 @@ NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
-ReadWritePaths=/var/lib/openduct
 
 [Install]
 WantedBy=multi-user.target
 UNIT
+# Where it keeps its work, beside the unit: the only place the service may write.
+install -d /etc/systemd/system/openduct.service.d
+cat > /etc/systemd/system/openduct.service.d/place.conf <<PLACE
+[Service]
+Environment=$place
+ReadWritePaths=$kept
+PLACE
 systemctl daemon-reload
 
 # The release asked for, unless it is the one in place.

@@ -287,11 +287,12 @@ fn an_agent_stopped_by_a_limit_keeps_what_it_did_and_one_that_never_asked_keeps_
         (2, 2)
     );
     assert_eq!(r["usage"]["total_tokens"], 100);
-    // It failed before its model was asked: there is nothing to keep but why.
+    // It failed before its model was asked: there is nothing to keep but why - and that no request was the cause, as
+    // every failed step says (`error_kind`).
     let record = go(OPS, json!({ "text": "" }), &Scripted::new(vec![says("never")]));
     assert_eq!(
         result(&record, "helper"),
-        json!({ "error": "input: the agent's goal is empty in this run" })
+        json!({ "error": "input: the agent's goal is empty in this run", "error_kind": "failed" })
     );
     // The first request was refused: the record says so, with no turns made.
     let effects = Scripted::new(vec![(401, json!({ "error": { "message": "bad key" } }))]);

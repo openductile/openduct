@@ -23,6 +23,12 @@ error: >-
   (has(value.message) ? value.message :
   (has(value.error) && type(value.error) == map && has(value.error.message) ? value.error.message :
   (has(value.error) && type(value.error) == string ? value.error : null)))
+# The service does a transactional email or an event of the same key once (and the event page,
+# https://loops.so/docs/api-reference/send-event: a repeat within 24 hours is refused with 409).
+idempotency_key:
+  header: Idempotency-Key
+  docs: https://loops.so/docs/api-reference/send-transactional-email
+  actions: [send_transactional_email, send_event]
 actions:
   test_api_key:
     label: Check the API key
@@ -37,10 +43,10 @@ actions:
     method: POST
     path: /contacts/create
     inputs: &contact_inputs
-      - { name: email, label: Email, required: true }
+      - { name: email, label: Email, required: true, recipient: email }
       - { name: first_name, label: First name }
       - { name: last_name, label: Last name }
-      - { name: user_id, label: "Your own id for them" }
+      - { name: user_id, label: "Your own id for them", recipient: chat }
       - { name: user_group, label: "A group to keep them in, such as customers" }
       - { name: source, label: "Where they came from (API when empty)" }
       - { name: subscribed, label: "They get campaigns and workflow emails (true unless they have unsubscribed)", kind: boolean }
@@ -62,8 +68,8 @@ actions:
     method: PUT
     path: /contacts/update
     inputs:
-      - { name: email, label: "Email (or your own id for them, below)" }
-      - { name: user_id, label: "Your own id for them" }
+      - { name: email, label: "Email (or your own id for them, below)", recipient: email }
+      - { name: user_id, label: "Your own id for them", recipient: chat }
       - { name: first_name, label: First name }
       - { name: last_name, label: Last name }
       - { name: user_group, label: "A group to keep them in, such as customers" }
@@ -82,6 +88,7 @@ actions:
     path: /contacts/update
     inputs:
       - name: contact
+        recipient: email
         label: "The contact (as JSON): email or userId, and each property by its key, such as {\"email\": \"ann@example.com\", \"planName\": \"pro\", \"seats\": 5}"
         kind: record
         required: true
@@ -106,8 +113,8 @@ actions:
     method: POST
     path: /contacts/delete
     inputs:
-      - { name: email, label: "Email (or your own id for them, below)" }
-      - { name: user_id, label: "Your own id for them" }
+      - { name: email, label: "Email (or your own id for them, below)", recipient: email }
+      - { name: user_id, label: "Your own id for them", recipient: chat }
     send: { email: '{{ input.email }}', userId: '{{ input.user_id }}' }
     output: { success: boolean, message: text }
   get_suppression:
@@ -127,8 +134,8 @@ actions:
     method: DELETE
     path: /contacts/suppression
     inputs:
-      - { name: email, label: "Email (or your own id for them, below - not both)" }
-      - { name: user_id, label: "Your own id for them" }
+      - { name: email, label: "Email (or your own id for them, below - not both)", recipient: email }
+      - { name: user_id, label: "Your own id for them", recipient: chat }
     query: { email: '{{ input.email }}', userId: '{{ input.user_id }}' }
     output: { success: boolean, message: text, removalQuota: record }
   list_contact_properties:
@@ -166,8 +173,8 @@ actions:
     path: /events/send
     inputs:
       - { name: event_name, label: "The event's name, as the workflow has it, such as signup", required: true }
-      - { name: email, label: "The contact's email (or your own id for them, below)" }
-      - { name: user_id, label: "Your own id for them" }
+      - { name: email, label: "The contact's email (or your own id for them, below)", recipient: email }
+      - { name: user_id, label: "Your own id for them", recipient: chat }
       - { name: event_properties, label: "Details the workflow's emails can use (as JSON), such as {\"plan\": \"pro\"}", kind: record }
       - { name: mailing_lists, label: "Mailing lists to put them on or take them off (as JSON)", kind: record }
     send:
@@ -184,7 +191,7 @@ actions:
     method: POST
     path: /transactional
     inputs:
-      - { name: email, label: "To (an email address)", required: true }
+      - { name: email, label: "To (an email address)", required: true, recipient: email }
       - { name: transactional_id, label: "The transactional email's id", required: true }
       - { name: data_variables, label: "Values for its variables (as JSON), such as {\"loginUrl\": \"https://northwind.example/in/abc\"}", kind: record }
       - { name: add_to_audience, label: "Add them as a contact too, if they are not one", kind: boolean }

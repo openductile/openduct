@@ -10,7 +10,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { useState } from "react";
 import { setWorkspace } from "./api";
 import { StepCard, fresh, KINDS } from "./Steps";
-import { FilesIn, filesIn, size } from "./StepsFiles";
+import { FilesIn, SharedLink, filesIn, size } from "./StepsFiles";
 import { summaryOf } from "./flow/look";
 
 afterEach(() => {
@@ -40,7 +40,7 @@ function Card(props: { start: Record<string, unknown>; seen: (s: Record<string, 
 
 describe("files between steps", () => {
   it("offers the file steps and makes each one the engine reads", () => {
-    for (const kind of ["extract_file", "convert", "file_details"]) {
+    for (const kind of ["extract_file", "convert", "file_details", "read_einvoice"]) {
       expect(KINDS.some((k) => k.kind === kind)).toBe(true);
     }
     expect(fresh("extract_file", new Set())).toEqual({ name: "extract_file_1", extract_file: { file: "{{ value.upload }}" } });
@@ -90,6 +90,20 @@ describe("files between steps", () => {
     expect(screen.getByText(/# a heading, \*\*bold\*\*/)).toBeTruthy();
   });
 
+  it("reads an e-invoice: its file, strictly or not, its documents kept or not", () => {
+    expect(KINDS.find((k) => k.kind === "read_einvoice")?.label).toBe("Read an e-invoice");
+    const made = fresh("read_einvoice", new Set());
+    expect(made).toEqual({ name: "read_einvoice_1", read_einvoice: { file: "{{ value.upload }}" } });
+    expect(summaryOf("read_einvoice", made)).toBe("of {{ value.upload }}");
+    let last: Record<string, unknown> = {};
+    render(<Card start={made} seen={(s) => (last = s)} />);
+    fireEvent.click(screen.getByLabelText(/Fail the step when a check finds a problem/));
+    expect(last.read_einvoice).toEqual({ file: "{{ value.upload }}", strict: true });
+    expect(summaryOf("read_einvoice", last)).toBe("strictly, of {{ value.upload }}");
+    fireEvent.click(screen.getByLabelText(/The documents the invoice carries/));
+    expect(last.read_einvoice).toEqual({ file: "{{ value.upload }}", strict: true, attachments: false });
+  });
+
   it("an HTTP step sends a file or a form with files, and says what its answer is made", () => {
     let last: Record<string, unknown> = {};
     render(<Card start={{ name: "send", http: { method: "POST", url: "https://example.com", json: {} } }} seen={(s) => (last = s)} />);
@@ -125,5 +139,41 @@ describe("files between steps", () => {
     fireEvent.click(screen.getByText("download"));
     await waitFor(() => expect(asked).toHaveLength(1));
     expect(asked[0]).toEqual({ path: `/api/runs/file?file=12.1%2F${sha}&name=invoice.pdf`, workspace: "w1" });
+  });
+
+  it("shares a file by link: for how long, how many downloads, or through a store", () => {
+    expect(KINDS.find((k) => k.kind === "share_file")?.label).toBe("Share a file by link");
+    const made = fresh("share_file", new Set());
+    expect(made).toEqual({ name: "share_file_1", share_file: { file: "{{ value.upload }}", expires: "1h" } });
+    expect(summaryOf("share_file", made)).toBe("link to {{ value.upload }} for 1h");
+    let last: Record<string, unknown> = {};
+    render(<Card start={made} seen={(s) => (last = s)} />);
+    fireEvent.change(screen.getByPlaceholderText("any until it expires"), { target: { value: "3" } });
+    expect(last.share_file).toEqual({ file: "{{ value.upload }}", expires: "1h", downloads: 3 });
+    // Through a store: its downloads are not counted, and a path is offered.
+    fireEvent.change(screen.getByPlaceholderText("none: OpenDuct serves it"), { target: { value: "media" } });
+    expect(screen.queryByPlaceholderText("any until it expires")).toBeNull();
+    fireEvent.change(screen.getByPlaceholderText("openduct-links/..."), { target: { value: "posts/a.jpg" } });
+    expect(last.share_file).toMatchObject({ via: "media", path: "posts/a.jpg" });
+    expect(summaryOf("share_file", last)).toBe("link to {{ value.upload }} via media for 1h");
+  });
+
+  it("revokes a shared file's link from the run, and offers none for a store's or an expired one", async () => {
+    const asked: { method?: string; path: string }[] = [];
+    vi.stubGlobal("fetch", async (path: string, init: RequestInit = {}) => {
+      asked.push({ method: init.method, path });
+      return new Response(JSON.stringify({ id: "5f2c0a9e1b7d4c3a", revoked: true }), { status: 200 });
+    });
+    const later = new Date(Date.now() + 3_600_000).toISOString();
+    const result = { url: "https://flows.example.com/links/odl_•••/a.png", id: "5f2c0a9e1b7d4c3a", expires_at: later };
+    render(<SharedLink result={result} />);
+    fireEvent.click(screen.getByText("revoke"));
+    await waitFor(() => expect(screen.getByText(/Link revoked/)).toBeTruthy());
+    expect(asked).toEqual([{ method: "DELETE", path: "/api/links/5f2c0a9e1b7d4c3a" }]);
+    cleanup();
+    render(<SharedLink result={{ ...result, via: "media" }} />);
+    render(<SharedLink result={{ ...result, expires_at: "2020-01-01T00:00:00Z" }} />);
+    expect(screen.queryByText("revoke")).toBeNull();
+    expect(screen.getByText(/Link expired/)).toBeTruthy();
   });
 });

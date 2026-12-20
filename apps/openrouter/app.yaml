@@ -1,0 +1,108 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# OpenRouter: written by hand from OpenRouter's own documentation (read 2026-12-19): API Reference overview
+# (https://openrouter.ai/docs/api-reference/overview: the bearer key, POST /api/v1/chat/completions, its request and
+# answer, usage), Errors (https://openrouter.ai/docs/api-reference/errors: {error: {code, message, metadata}} and the
+# codes), Limits (https://openrouter.ai/docs/api-reference/limits: GET /api/v1/key), Get credits
+# (https://openrouter.ai/docs/api-reference/credits/get-credits), Get a generation
+# (https://openrouter.ai/docs/api-reference/get-a-generation) and List models
+# (https://openrouter.ai/docs/api-reference/models/get-models). Labels and descriptions are our own words.
+format: 2
+app: openrouter
+name: OpenRouter
+category: ai
+description: "Many models behind one key at OpenRouter: an answer from any of them, the models on offer with their prices, what a key has spent and what one answer cost."
+docs: "https://openrouter.ai/docs/api-reference/overview"
+hosts: [openrouter.ai]
+base_url: https://openrouter.ai/api/v1
+sign_in:
+  - id: openrouter
+    label: "An OpenRouter API key"
+    fields:
+      - { name: api_key, label: "The API key (sk-or-...)", secret: true }
+    headers: { Authorization: "Bearer {{ credential.api_key }}" }
+# OpenRouter's refusals: {error: {code, message, metadata}}; the status is the code. An error while a model answers
+# can come with status 200 in the same shape.
+error: >-
+  type(value) == map && has(value.error) && type(value.error) == map && has(value.error.message)
+  ? string(value.error.message) : null
+check: key_info
+default_action: chat
+actions:
+  chat:
+    label: Ask a model
+    description: >-
+      A conversation sent to a model of your choice (openai/gpt-4o, anthropic/claude-sonnet-4.6, ...), answered with
+      its reply, why it stopped, and the tokens and credits it used. Its id (gen-...) is what "What an answer cost"
+      asks about.
+    write: true
+    method: POST
+    path: /chat/completions
+    timeout: 300
+    inputs:
+      - { name: model, label: "The model, such as openai/gpt-4o (your account's default when empty)" }
+      - { name: messages, label: "The messages so far, each a record with role (system, user, assistant) and content", required: true, kind: list }
+      - { name: max_tokens, label: "At most this many tokens in the reply", kind: number }
+      - { name: temperature, label: "Randomness (lower is more predictable)", kind: number }
+      - { name: top_p, label: "Top-p sampling (0 to 1)", kind: number }
+      - { name: stop, label: "Stop when any of these texts appear", kind: list }
+      - { name: response_format, label: "The answer's form, such as a record with type json_object", kind: record }
+      - { name: models, label: "Other models to fall back on, in order", kind: list }
+      - { name: provider, label: "Which providers may serve it (OpenRouter's provider preferences)", kind: record }
+      - { name: user, label: "An id for the person it is for, to help OpenRouter spot abuse" }
+    send:
+      model: "{{ input.model }}"
+      messages: "{{ input.messages }}"
+      max_tokens: "{{ input.max_tokens }}"
+      temperature: "{{ input.temperature }}"
+      top_p: "{{ input.top_p }}"
+      stop: "{{ input.stop }}"
+      response_format: "{{ input.response_format }}"
+      models: "{{ input.models }}"
+      provider: "{{ input.provider }}"
+      user: "{{ input.user }}"
+    output: { id: text, model: text, object: text, created: number, choices: list, usage: record }
+  list_models:
+    label: List models
+    description: "The models OpenRouter offers, each with its id, name, context length and prices per token; searched by words, or kept to those that take a parameter such as tools."
+    method: GET
+    path: /models
+    inputs:
+      - { name: q, label: "Words to search names, authors and descriptions for" }
+      - { name: output_modalities, label: "What they give: text (when empty), image, embeddings, ... or all" }
+      - { name: supported_parameters, label: "Only models that take this parameter, such as tools or reasoning" }
+      - { name: sort, label: "pricing-low-to-high, pricing-high-to-low, context-high-to-low, newest or most-popular" }
+      - { name: limit, label: "At most this many (up to 1000)", kind: number }
+    query:
+      q: "{{ input.q }}"
+      output_modalities: "{{ input.output_modalities }}"
+      supported_parameters: "{{ input.supported_parameters }}"
+      sort: "{{ input.sort }}"
+      limit: "{{ input.limit }}"
+    items: value.data
+    max_pages: 1
+    output: { id: text, canonical_slug: text, name: text, description: text, created: number, context_length: number, architecture: record, pricing: record, top_provider: record, supported_parameters: list }
+  key_info:
+    label: What this key has spent
+    description: "The key's label, its limit and what is left of it, and the credits it has used in all, today, this week and this month (1 credit is 1 US dollar)."
+    method: GET
+    path: /key
+    result: value.data
+    output: { label: text, limit: number, limit_reset: text, limit_remaining: number, usage: number, usage_daily: number, usage_weekly: number, usage_monthly: number, is_free_tier: boolean }
+  credits:
+    label: The account's credits
+    description: "The credits the account has bought and the credits it has used; what is left is the first less the second. An organisation's account needs a management key, or a key an admin made."
+    method: GET
+    path: /credits
+    result: value.data
+    output: { total_credits: number, total_usage: number }
+  get_generation:
+    label: What an answer cost
+    description: "One answer's record by its id (gen-...): the model and provider that served it, its tokens, how long it took and what it cost in US dollars."
+    method: GET
+    path: /generation
+    inputs:
+      - { name: id, label: "The answer's id (gen-...), as Ask a model gives it", required: true }
+    query: { id: "{{ input.id }}" }
+    result: value.data
+    output: { id: text, model: text, provider_name: text, created_at: text, total_cost: number, usage: number, tokens_prompt: number, tokens_completion: number, native_tokens_prompt: number, native_tokens_completion: number, latency: number, generation_time: number, finish_reason: text, streamed: boolean, is_byok: boolean }

@@ -65,10 +65,15 @@ pub trait Effects: Send + Sync {
     }
     /// The rows of the lookup file at `path`.
     fn file<'a>(&'a self, path: &'a str) -> Pending<'a>;
-    /// Sends an e-mail; answers `{sent, to, server}`.
+    /// Sends an e-mail; answers `{sent, to, server, message_id}`.
     fn email<'a>(&'a self, request: EmailRequest) -> Pending<'a> {
         let _ = request;
         Box::pin(async { Err("this run sends no e-mail".to_owned()) })
+    }
+    /// The workspace's send ledger and suppression list ([`crate::sending`]): none in a test run or a preview, which
+    /// send nothing.
+    fn sends(&self) -> Option<std::sync::Arc<dyn crate::sending::Sends>> {
+        None
     }
     /// Runs a script; answers `{result, logs}`.
     fn script<'a>(&'a self, request: ScriptRequest) -> Pending<'a> {
@@ -84,10 +89,21 @@ pub trait Effects: Send + Sync {
     fn workflow<'a>(&'a self, id: &'a str) -> Pending<'a> {
         Box::pin(async move { Err(format!("there is no workflow {id} this run can reach")) })
     }
+    /// The version of another workflow its definition is, for the answer of one with a contract: null where none.
+    fn workflow_version<'a>(&'a self, id: &'a str) -> Pending<'a> {
+        let _ = id;
+        Box::pin(async { Ok(Value::Null) })
+    }
     /// Runs a database step's statements; answers `{rows, count, columns, affected}`.
     fn database<'a>(&'a self, request: crate::databases::DatabaseRequest) -> Pending<'a> {
         let _ = request;
         Box::pin(async { Err("this run reaches no database".to_owned()) })
+    }
+    /// What DNS says of a domain's mail, for `email_check`: `{mx: [{host, preference}], address, nxdomain}`; an
+    /// error when it did not say.
+    fn mail_servers<'a>(&'a self, domain: &'a str) -> Pending<'a> {
+        let _ = domain;
+        Box::pin(async { Err("this run looks nothing up in DNS".to_owned()) })
     }
     /// Waits, for a `wait` step: a test run does not.
     fn sleep<'a>(&'a self, wait: Duration) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
@@ -124,6 +140,11 @@ pub trait Effects: Send + Sync {
     fn variables<'a>(&'a self) -> Pending<'a> {
         Box::pin(async { Ok(Value::Null) })
     }
+    /// The workspace's send guard ([`crate::send_guard`]): who its runs may reach, and its test customers. None
+    /// outside a studio's real runs.
+    fn send_guard(&self) -> Option<std::sync::Arc<crate::send_guard::Guard>> {
+        None
+    }
     /// Whether a request not sent is answered with a sample shaped like a real answer - an app's recorded example,
     /// the sample an HTTP step was given - and a table not made yet is an empty stand-in: a test run's.
     fn samples(&self) -> bool {
@@ -151,6 +172,11 @@ pub trait Effects: Send + Sync {
         let _ = step;
         None
     }
+    /// Where intake steps hold their records while a kept case plays a conversation, in place of their store
+    /// ([`crate::intake::Held`]): a case's. None in any other run.
+    fn intake_held(&self) -> Option<&crate::intake::Held> {
+        None
+    }
     /// The desktops computer steps may work: the admin's (a real run's), or none.
     fn computer(&self) -> crate::computer::Reach<'_> {
         crate::computer::Reach::Shown
@@ -168,6 +194,11 @@ pub trait Effects: Send + Sync {
     fn web(&self) -> crate::web::Reach<'_> {
         crate::web::Reach::Shown
     }
+    /// How an agent's device tools reach devices: a real run's, a preview's (functions that only read), or not at all
+    /// (a test run).
+    fn devices(&self) -> crate::devices::Reach {
+        crate::devices::Reach::Shown
+    }
     /// What `command` and `ssh` steps may do: run (a real run's), or only say what they would run.
     fn shell(&self) -> crate::shell::Reach<'_> {
         crate::shell::Reach::Shown
@@ -176,6 +207,12 @@ pub trait Effects: Send + Sync {
     fn approve<'a>(&'a self, ask: crate::approval::Ask) -> Pending<'a> {
         let _ = ask;
         Box::pin(async { Err("nobody can be asked here".to_owned()) })
+    }
+    /// A link that serves a run's file for a while (`share_file`): made by the installation when its admin turned
+    /// links on. `None`: shown, not made - a test run's and a preview's.
+    fn share_file<'a>(&'a self, link: crate::files::share::NewLink) -> Linked<'a> {
+        let _ = link;
+        Box::pin(async { Err(crate::files::share::OFF.to_owned()) })
     }
     /// The bytes of a file kept at `place`.
     fn load_file<'a>(&'a self, place: &'a str) -> Loaded<'a> {
@@ -190,6 +227,8 @@ pub trait Effects: Send + Sync {
 type Raw<'a> = Pin<Box<dyn Future<Output = Result<crate::files::RawAnswer, String>> + Send + 'a>>;
 type Kept<'a> = Pin<Box<dyn Future<Output = Result<Option<String>, String>> + Send + 'a>>;
 type Loaded<'a> = Pin<Box<dyn Future<Output = Result<Vec<u8>, String>> + Send + 'a>>;
+type Linked<'a> =
+    Pin<Box<dyn Future<Output = Result<Option<crate::files::share::Made>, String>> + Send + 'a>>;
 
 /// What a `postgres` step runs.
 #[derive(Debug, Clone)]
@@ -217,6 +256,12 @@ pub struct EmailRequest {
     pub html: Option<String>,
     /// The files it carries.
     pub attachments: Vec<crate::files::FileData>,
+    /// Its own `Message-ID`, without `<>`: made from its `once` key, or by the one asking (an approval's question).
+    /// None: OpenDuct makes one.
+    pub message_id: Option<String>,
+    /// The message it answers, by its id without `<>` (`In-Reply-To` and `References`), so it shows in the same
+    /// conversation.
+    pub in_reply_to: Option<String>,
 }
 
 /// What a `javascript` or `python` step runs.
@@ -320,12 +365,21 @@ impl Effects for DryRun {
         true
     }
 
+    /// A link is not made in a test run: the step says what it would make.
+    fn share_file<'a>(&'a self, _: crate::files::share::NewLink) -> Linked<'a> {
+        Box::pin(async { Ok(None) })
+    }
+
     fn stand_in(&self, step: &str) -> Option<crate::cases::Stand> {
         self.answers.as_ref()?.stand_in(step)
     }
 
     fn recorded_turns(&self, step: &str) -> Option<std::sync::Arc<Vec<crate::agent::recorded::Turn>>> {
         self.answers.as_ref()?.turns(step)
+    }
+
+    fn intake_held(&self) -> Option<&crate::intake::Held> {
+        self.answers.as_deref().map(crate::cases::Answers::held)
     }
 
     // data tables
@@ -368,6 +422,13 @@ impl Effects for DryRun {
             None => {
                 Box::pin(async move { Err(format!("there is no workflow {id} this test run can reach")) })
             }
+        }
+    }
+
+    fn workflow_version<'a>(&'a self, id: &'a str) -> Pending<'a> {
+        match &self.workflows {
+            Some(w) => w.version(id),
+            None => Box::pin(async { Ok(Value::Null) }),
         }
     }
 

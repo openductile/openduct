@@ -1,0 +1,80 @@
+format: 2
+name: New episodes of the podcasts you follow, summed up each Friday in Gmail
+description: >-
+  Each Friday afternoon this week's episodes of the shows on your list are looked up in the Podcast Index. An AI
+  agent writes three lines on each from the episode's own description - what it is about, who is on it, and who
+  would enjoy it - and one email arrives in your Gmail with the week's episodes, their length and their links, so
+  you know which ones are worth an hour before the weekend. A week with no new episodes sends nothing. Only the
+  episodes' titles and descriptions go to the model. Needs: a Podcast Index credential called podcast_index, a Gmail
+  credential called gmail, and an AI credential called model.
+category: Productivity
+trigger:
+  schedule: { every: week, on: [friday], at: "16:00", timezone: Europe/London }
+# What a test runs on: the time the schedule was due.
+sample:
+  scheduled_at: "2026-12-18T16:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the shows (a name and the show's id in the Podcast Index - the number in its
+      # page's address on podcastindex.org), and who the email goes to.
+      shows: '{{ [{ name: "The Example Hour", id: "920666" }, { name: "Small Business Stories", id: "1529389" }] }}'
+      to: '{{ "you@example.com" }}'
+  - name: shows
+    for_each:
+      items: "{{ steps.settings.shows }}"
+      steps:
+        - name: found
+          podcast_index:
+            action: episodes_by_feed
+            credential: podcast_index
+            id: "{{ item.id }}"
+            max: 10
+            since: '{{ to_unix(add_time(now(), -8, "days")) }}'
+          retry: { attempts: 3, wait: 20s }
+          on_error: continue
+        - name: named
+          set:
+            list: '{{ ForAll(If(IsTable(steps.found), steps.found, []) As e, Patch(e, { feedTitle: item.name })) }}'
+  # This week's episodes only, a line for each.
+  - name: week
+    set:
+      episodes: >-
+        {{ With({ episodes: Flatten(ForAll(steps.shows As s, Coalesce(s.named.list, []))) },
+        filter(episodes, e -> diff_time(now(), from_unix(e.datePublished), "days") <= 7)) }}
+  - where: "{{ CountRows(steps.week.episodes) > 0 }}"
+  - name: listed
+    set:
+      lines: '{{ With({ episodes: steps.week.episodes }, join(map(episodes, e -> "- " & e.feedTitle & ": " & e.title), Char(10))) }}'
+  - name: summed
+    for_each:
+      items: "{{ FirstN(steps.week.episodes, 25) }}"
+      steps:
+        - name: lines
+          ai:
+            credential: model
+            system: >-
+              You are given a podcast episode's title and its own description. Write exactly three short lines:
+              what it is about, who is on it or what it covers in detail, and who would find it worth an hour.
+              Use only what the description says. Plain text, no headings.
+            prompt: >-
+              {{ item.feedTitle & ": " & item.title & Char(10) & Char(10) & Left(regex_replace(Coalesce(item.description, ""), "<[^>]+>", " "), 3000) }}
+            temperature: 0.2
+            max_tokens: 200
+          retry: { attempts: 2, wait: 15s }
+          on_error: continue
+        - name: episode
+          set:
+            text: >-
+              {{ item.feedTitle & ": " & item.title & " (" & RoundDown(Coalesce(item.duration, 0) / 60, 0) & " min, " & format_time(from_unix(item.datePublished), "%A") & ")" & Char(10) &
+              Coalesce(steps.lines.text, "(no summary this week)") & Char(10) & Coalesce(item.enclosureUrl, "") }}
+  - name: send
+    gmail:
+      action: send_email
+      credential: gmail
+      to: "{{ steps.settings.to }}"
+      subject: "This week's podcast episodes: {{ CountRows(steps.week.episodes) }} new"
+      text: >-
+        {{ "New this week:" & Char(10) & steps.listed.lines & Char(10) & Char(10) &
+        Concat(steps.summed As s, s.episode.text, Char(10) & Char(10)) }}
+    retry: { attempts: 3, wait: 30s }

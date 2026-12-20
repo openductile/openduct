@@ -1,0 +1,196 @@
+format: 2
+name: A question researched in depth and published as a web page on GitHub Pages
+description: >-
+  Type a question into a short form - "which payment providers suit a small online shop in Europe, and what do they
+  cost", "what changed in the EU rules on product labels this year" - and Tavily researches it: many searches, the
+  sources read and weighed, a report with numbered citations. The report becomes a clean web page with a short summary
+  and the key points at the top and every source listed at the bottom, saved in a GitHub repository with GitHub Pages
+  turned on, beside an index of all the questions asked so far. You get an e-mail with the page's address once it is
+  up - a quick question in a few minutes, a thorough one in up to twenty. Only the question and the public report go to
+  the model, which writes the title, the summary and the key points; the report itself is shown as Tavily wrote it.
+  Needs: a Tavily credential called tavily, an AI credential called model, a GitHub credential called github that may
+  write to the repository, and a Gmail sign-in called gmail.
+category: AI
+trigger:
+  form:
+    title: Research a question
+    description: The answer comes as a web page, with its sources. You get its address by e-mail.
+    fields:
+      - { name: question, label: The question, type: long_text, required: true, max_length: 1000 }
+      - { name: audience, label: "Who will read it (optional), such as: our sales team", type: text, max_length: 120 }
+      - { name: depth, label: How deep, type: dropdown, options: ["Quick (a few minutes)", "Thorough (up to 20 minutes)"], required: true }
+    thanks: The research has started. The page's address comes by e-mail when it is ready.
+sample:
+  question: Which payment providers suit a small online shop selling across the EU, and what do their fees look like?
+  audience: the shop's two owners
+  depth: Quick (a few minutes)
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the repository GitHub Pages publishes (Settings > Pages), its branch, the folder
+      # the pages go in, the site's address, and where the e-mail goes.
+      owner: '{{ "your-github-name" }}'
+      repo: '{{ "research" }}'
+      branch: '{{ "main" }}'
+      folder: '{{ "pages" }}'
+      site: '{{ "https://your-github-name.github.io/research" }}'
+      to: '{{ "you@example.com" }}'
+  - name: page_name
+    set:
+      thorough: '{{ StartsWith(value.depth, "Thorough") }}'
+      slug: >-
+        {{ format_time(Now(), "%Y-%m-%d") & "-" &
+           With({s: regex_replace(regex_replace(Lower(value.question), "[^a-z0-9]+", "-"), "^-+|-+$", "")},
+             If(Len(s) <= 60, s, regex_replace(Left(s, 61), "-[^-]*$", ""))) }}
+  - name: started
+    tavily:
+      action: start_research
+      credential: tavily
+      input: >-
+        {{ Trim(value.question) & If(IsBlank(Trim(Coalesce(value.audience, ""))), "", Char(10) & "Written for: " & Trim(value.audience)) }}
+      model: '{{ If(steps.page_name.thorough, "pro", "mini") }}'
+      citation_format: numbered
+      output_length: '{{ If(steps.page_name.thorough, "long", "standard") }}'
+    retry: { attempts: 3, wait: 30s }
+  # A report takes minutes: look every 30 seconds, for up to twenty minutes.
+  - name: checks
+    for_each:
+      items: "{{ Sequence(40) }}"
+      steps:
+        - name: pause
+          wait: 30s
+        - name: report
+          tavily: { action: get_research, credential: tavily, request_id: "{{ steps.started.request_id }}" }
+          retry: { attempts: 3, wait: 15s }
+        - name: finished
+          if:
+            when: '{{ steps.report.status in ["completed", "failed"] }}'
+            then:
+              - stop: {}
+  - name: final
+    tavily: { action: get_research, credential: tavily, request_id: "{{ steps.started.request_id }}" }
+    retry: { attempts: 3, wait: 15s }
+  - name: ready
+    if:
+      when: '{{ And(steps.final.status = "completed", Not(IsBlank(steps.final.content))) }}'
+      then:
+        - name: body
+          markdown: { to: html, text: "{{ steps.final.content }}" }
+        - name: about
+          ai:
+            credential: model
+            system: >-
+              You are given a research report. Give it a plain title, a summary of two or three sentences that answers
+              the question for a busy reader, and three to five key points, each one sentence. Use only what the
+              report says; keep its numbers as they are. No Markdown.
+            prompt: '{{ "The question: " & value.question & Char(10) & Char(10) & "The report:" & Char(10) & Left(steps.final.content, 30000) }}'
+            schema:
+              type: object
+              properties:
+                title: { type: string, maxLength: 90 }
+                summary: { type: string, maxLength: 600 }
+                key_points: { type: array, items: { type: string, maxLength: 240 }, maxItems: 5 }
+              required: [title, summary, key_points]
+            max_tokens: 800
+          retry: { attempts: 2, wait: 30s }
+          # The page goes up with the question as its title if the model cannot be reached.
+          on_error: continue
+        - name: words
+          set:
+            title: '{{ If(steps.about.json.title <> Blank(), steps.about.json.title, Trim(Left(value.question, 90))) }}'
+            summary: '{{ Coalesce(steps.about.json.summary, "") }}'
+            key_points: '{{ Coalesce(steps.about.json.key_points, []) }}'
+        - name: html
+          set:
+            text: >-
+              {{ "<!doctype html><html lang=""en""><head><meta charset=""utf-8""><meta name=""viewport"" content=""width=device-width,initial-scale=1"">" &
+                 "<title>" & htmlencode(steps.words.title) & "</title>" &
+                 "<style>body{font-family:system-ui,sans-serif;max-width:760px;margin:40px auto;padding:0 20px;line-height:1.6;color:#0b111a}" &
+                 "h1{line-height:1.25}.q{color:#5b6573}.box{background:#f1f6fc;border-left:4px solid #0b5fbf;padding:14px 18px;border-radius:6px;margin:20px 0}" &
+                 "a{color:#0b5fbf}table{border-collapse:collapse}td,th{border:1px solid #d5dbe3;padding:4px 8px}.src li{margin:4px 0}footer{color:#5b6573;font-size:14px;margin-top:40px}</style></head><body>" &
+                 "<p><a href=""index.html"">All questions</a></p>" &
+                 "<h1>" & htmlencode(steps.words.title) & "</h1><p class=""q"">" & htmlencode(value.question) & "</p>" &
+                 If(IsBlank(steps.words.summary), "", "<div class=""box""><strong>In short.</strong> " & htmlencode(steps.words.summary) &
+                   If(CountRows(steps.words.key_points) = 0, "", "<ul>" & Concat(steps.words.key_points, "<li>" & htmlencode(Value) & "</li>", "") & "</ul>") & "</div>") &
+                 steps.body.text &
+                 "<h2>Sources</h2><ol class=""src"">" &
+                 Concat(Coalesce(steps.final.sources, []),
+                   "<li><a href=""" & htmlencode(If(Or(StartsWith(url, "https://"), StartsWith(url, "http://")), url, "#")) & """ rel=""noopener"">" &
+                   htmlencode(Coalesce(title, url)) & "</a></li>", "") & "</ol>" &
+                 "<footer>Researched " & format_time(Now(), "%d %B %Y") & " by Tavily; the summary and key points written by a model. Check the sources before relying on it.</footer>" &
+                 "</body></html>" }}
+        - name: saved
+          github:
+            action: save_file
+            credential: github
+            owner: "{{ steps.settings.owner }}"
+            repo: "{{ steps.settings.repo }}"
+            branch: "{{ steps.settings.branch }}"
+            path: '{{ steps.settings.folder & "/" & steps.page_name.slug & ".html" }}'
+            text: "{{ steps.html.text }}"
+            message: '{{ "Research: " & steps.words.title }}'
+          retry: { attempts: 3, wait: 30s }
+        # The index: every page in the folder, the newest first, named by its file.
+        - name: folder
+          github:
+            action: list_files
+            credential: github
+            owner: "{{ steps.settings.owner }}"
+            repo: "{{ steps.settings.repo }}"
+            folder: "{{ steps.settings.folder }}"
+            ref: "{{ steps.settings.branch }}"
+          retry: { attempts: 3, wait: 30s }
+        - name: index
+          set:
+            sha: '{{ First(Filter(Coalesce(steps.folder, []) As f, f.name = "index.html")).sha }}'
+            pages: >-
+              {{ Sort(Distinct(Flatten([ForAll(Filter(Coalesce(steps.folder, []) As f, And(EndsWith(f.name, ".html"), f.name <> "index.html")) As f, f.name),
+                 [steps.page_name.slug & ".html"]])), Value, "desc") }}
+        - name: index_page
+          set:
+            text: >-
+              {{ "<!doctype html><html lang=""en""><head><meta charset=""utf-8""><meta name=""viewport"" content=""width=device-width,initial-scale=1"">" &
+                 "<title>Research</title><style>body{font-family:system-ui,sans-serif;max-width:760px;margin:40px auto;padding:0 20px;line-height:1.6;color:#0b111a}" &
+                 "a{color:#0b5fbf}li{margin:6px 0}.d{color:#5b6573}</style></head><body><h1>Research</h1><ul>" &
+                 Concat(steps.index.pages,
+                   "<li><span class=""d"">" & Left(Value, 10) & "</span> <a href=""" & htmlencode(Value) & """>" &
+                   htmlencode(With({t: Substitute(Mid(Value, 12, Len(Value) - 16), "-", " ")}, Upper(Left(t, 1)) & Mid(t, 2))) & "</a></li>", "") &
+                 "</ul></body></html>" }}
+        - name: saved_index
+          github:
+            action: save_file
+            credential: github
+            owner: "{{ steps.settings.owner }}"
+            repo: "{{ steps.settings.repo }}"
+            branch: "{{ steps.settings.branch }}"
+            path: '{{ steps.settings.folder & "/index.html" }}'
+            text: "{{ steps.index_page.text }}"
+            sha: "{{ steps.index.sha }}"
+            message: Research index
+          retry: { attempts: 3, wait: 30s }
+          # The page itself is up; an index that could not be saved is made again next time.
+          on_error: continue
+        - name: tell
+          gmail:
+            action: send_email
+            credential: gmail
+            to: "{{ steps.settings.to }}"
+            subject: '{{ "Researched: " & steps.words.title }}'
+            text: >-
+              {{ "The page is at " & steps.settings.site & "/" & steps.settings.folder & "/" & steps.page_name.slug & ".html" &
+                 " (GitHub Pages takes a minute or two to publish it)." & Char(10) & Char(10) &
+                 If(IsBlank(steps.words.summary), "", steps.words.summary & Char(10) & Char(10)) &
+                 CountRows(Coalesce(steps.final.sources, [])) & " sources. All questions: " & steps.settings.site & "/" & steps.settings.folder & "/" }}
+          retry: { attempts: 3, wait: 30s }
+      else:
+        - name: tell_unfinished
+          gmail:
+            action: send_email
+            credential: gmail
+            to: "{{ steps.settings.to }}"
+            subject: The research did not finish
+            text: >-
+              {{ "Tavily's report on """ & Left(value.question, 200) & """ " &
+                 If(steps.final.status = "failed", "failed.", "was not finished after twenty minutes (" & Coalesce(steps.final.status, "no answer") & ").") &
+                 " Ask again, or choose Quick for a narrower question." }}
+          retry: { attempts: 3, wait: 30s }

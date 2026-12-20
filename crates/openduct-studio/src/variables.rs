@@ -70,7 +70,7 @@ async fn get(state: &State, call: &Call) -> Answer {
     let values = values_of(&state.model, &access.workspace.id).await;
     json(
         StatusCode::OK,
-        &json!({ "values": values, "change": access.role != Role::Viewer }),
+        &json!({ "values": values, "change": access.may(crate::roles::Permission::EditData) }),
     )
 }
 

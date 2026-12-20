@@ -4,7 +4,8 @@
 //! Forms the studio serves, and the one-time addresses of runs that wait.
 //!
 //! - `/forms/<hook>`: a form trigger's page (its workflow's random hook, as a webhook's), and its answers - each
-//!   checked as the page checks it, then a run started with it.
+//!   checked as the page checks it, then a run started with it. Of a workflow's several triggers, each form is at
+//!   `/forms/<hook>/<name>` (and at `/forms/<hook>` too when it is the workflow's only form).
 //! - `/waits/<token>`: a run that waits. For a form or an approval, its page and its answer; for a wait for a call,
 //!   any call (its method, body, query and headers are the step's result). The first answer is the one; later ones
 //!   are told the address has had its answer.
@@ -92,8 +93,10 @@ impl Guard {
 pub(crate) async fn route(state: &State, call: &Call) -> Option<Answer> {
     let segments: Vec<&str> = call.path.trim_matches('/').split('/').collect();
     Some(match (&call.method, segments.as_slice()) {
-        (&Method::GET, ["forms", hook]) => form_trigger(state, call, hook, false).await,
-        (&Method::POST, ["forms", hook]) => form_trigger(state, call, hook, true).await,
+        (&Method::GET, ["forms", hook]) => form_trigger(state, call, (hook, ""), false).await,
+        (&Method::POST, ["forms", hook]) => form_trigger(state, call, (hook, ""), true).await,
+        (&Method::GET, ["forms", hook, name]) => form_trigger(state, call, (hook, name), false).await,
+        (&Method::POST, ["forms", hook, name]) => form_trigger(state, call, (hook, name), true).await,
         (_, ["waits", token]) => wait(state, call, token).await,
         (&Method::GET, ["api", "workflows", id, "waiting"]) => waiting(state, call, id).await,
         _ => return None,
@@ -134,8 +137,17 @@ fn from_elsewhere(call: &Call) -> bool {
     !host.eq_ignore_ascii_case(&call.host)
 }
 
-/// The workflow whose form is at `hook`, and its form.
-async fn form_of(state: &State, hook: &str) -> Option<(WorkflowRecord, Form)> {
+/// A form trigger found: its workflow, its form, the trigger's name, and the workflow's contract (what it takes).
+type FormOf = (
+    WorkflowRecord,
+    Form,
+    Option<String>,
+    Option<openduct_flow::contract::Contract>,
+);
+
+/// The workflow whose form is at `hook` (followed by `rest`: of several triggers, the form's name), its form, the
+/// form trigger's name and the workflow's contract.
+async fn form_of(state: &State, hook: &str, rest: &str) -> Option<FormOf> {
     let record = state
         .model
         .workflows
@@ -150,15 +162,21 @@ async fn form_of(state: &State, hook: &str) -> Option<(WorkflowRecord, Form)> {
         Some(&record.id),
     )
     .ok()?;
-    match workflow.trigger {
-        Trigger::Form(form) => Some((record, *form)),
+    let (named, after) = crate::hooks::addressed(&workflow, rest, |t| matches!(t, Trigger::Form(_)))?;
+    match &named.trigger {
+        Trigger::Form(form) if after.is_empty() => Some((
+            record,
+            (**form).clone(),
+            named.name.clone(),
+            workflow.contract.clone(),
+        )),
         _ => None,
     }
 }
 
 /// A form trigger's page, or its answer.
-async fn form_trigger(state: &State, call: &Call, hook: &str, answering: bool) -> Answer {
-    let Some((record, form)) = form_of(state, hook).await else {
+async fn form_trigger(state: &State, call: &Call, (hook, rest): (&str, &str), answering: bool) -> Answer {
+    let Some((record, form, name, contract)) = form_of(state, hook, rest).await else {
         return html(
             StatusCode::NOT_FOUND,
             message_page("No such form", "There is no form at this address."),
@@ -170,7 +188,10 @@ async fn form_trigger(state: &State, call: &Call, hook: &str, answering: bool) -
             message_page(&form.title, "This form is closed for now."),
         );
     }
-    let target = format!("trigger|{hook}");
+    let target = match &name {
+        Some(name) => format!("trigger|{hook}|{name}"),
+        None => format!("trigger|{hook}"),
+    };
     let page = |status: StatusCode, values: &[(String, String)], problems: &[(String, String)]| {
         let token = page_token(state, &target);
         let filled = Filled {
@@ -223,7 +244,18 @@ async fn form_trigger(state: &State, call: &Call, hook: &str, answering: bool) -
         Ok(a) => a,
         Err(problems) => return page(StatusCode::UNPROCESSABLE_ENTITY, &values, &problems),
     };
-    let details = json!({ "trigger": "form", "form": form.title, "at": runner::iso(now_ms()) });
+    // contract: the answers checked against what the workflow takes, before anything runs.
+    if let Some(contract) = &contract {
+        let fields: Vec<&str> = form.fields.iter().map(|f| f.name.as_str()).collect();
+        let problems = crate::contract::form_problems(contract, &answers, &fields);
+        if !problems.is_empty() {
+            return page(StatusCode::UNPROCESSABLE_ENTITY, &values, &problems);
+        }
+    }
+    let details = runner::named_json(
+        json!({ "trigger": "form", "form": form.title, "at": runner::iso(now_ms()) }),
+        name.as_deref(),
+    );
     match queued(state, &record.id, &answers, &details).await {
         Ok(_) => html(StatusCode::OK, thanks_page(&form)),
         Err(e) => {
@@ -279,6 +311,12 @@ async fn wait(state: &State, call: &Call, token: &str) -> Answer {
     if !is_token(token) {
         return gone();
     }
+    // Answered already, or expired: a late press is told so, and nothing is taken.
+    match state.waits.closed(token).await {
+        Ok(Some(closed)) => return crate::late::page(state, call, &closed).await,
+        Ok(None) => {}
+        Err(e) => return problem(StatusCode::SERVICE_UNAVAILABLE, &e),
+    }
     let (summary, form) = match found(state, token).await {
         Ok(Some(found)) => found,
         Ok(None) => return gone(),
@@ -312,7 +350,7 @@ async fn wait(state: &State, call: &Call, token: &str) -> Answer {
     let choice = query
         .get("choice")
         .and_then(Value::as_str)
-        .filter(|c| matches!(*c, "approve" | "reject"));
+        .filter(|c| form.approval.as_ref().is_some_and(|a| a.chosen(c).is_some()));
     let page = |status: StatusCode, values: &[(String, String)], problems: &[(String, String)]| {
         let shown = page_token(state, &target);
         let filled = Filled {
@@ -375,13 +413,16 @@ async fn wait(state: &State, call: &Call, token: &str) -> Answer {
     }
     match state.waits.answer(token, "answer", &answers).await {
         Ok(Answered::Taken) => html(StatusCode::OK, thanks_page(&form)),
-        Ok(Answered::Already(_)) => html(
-            StatusCode::CONFLICT,
-            message_page(
-                &form.title,
-                "This form has had its answer already: yours was not taken.",
+        Ok(Answered::Already(_)) => match state.waits.closed(token).await {
+            Ok(Some(closed)) => crate::late::page(state, call, &closed).await,
+            _ => html(
+                StatusCode::CONFLICT,
+                message_page(
+                    &form.title,
+                    "This form has had its answer already: yours was not taken.",
+                ),
             ),
-        ),
+        },
         Ok(Answered::Unknown) => gone(),
         Err(e) => {
             tracing::warn!(error = e, "an answer to a form could not be kept");
@@ -398,7 +439,7 @@ async fn wait(state: &State, call: &Call, token: &str) -> Answer {
 
 /// The e-mail address of the person signed in to the studio with this call, if they are one of the workspace of
 /// `workflow`.
-async fn answerer(state: &State, call: &Call, workflow: &str) -> Option<String> {
+pub(crate) async fn answerer(state: &State, call: &Call, workflow: &str) -> Option<String> {
     let (user, _) = crate::api::signed_in(state, call).await.ok()?;
     let workspace = state.model.workflows.get(workflow).await?.workspace;
     let member = state

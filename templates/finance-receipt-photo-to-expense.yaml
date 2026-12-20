@@ -2,16 +2,18 @@ format: 2
 name: Expense claims from a photo of the receipt
 description: >-
   For small teams without an expense tool: a person photographs a receipt and uploads it on a form page; the text on it
-  is read (OCR.space) and a model picks out the shop, the day, the total and a likely category. The person gets an email
-  to check those on a short form (filled in already), then their manager gets one to approve or reject, with a comment,
+  is read by OCR.space and a model picks out the shop, the day, the total and a likely category - or, with
+  read_with_model set to false, no model sees the receipt and the person types them in beside its text. The person
+  gets an email to check those on a short form, then their manager gets one to approve or reject, with a comment,
   within five days - and the claim is kept in an expenses data table with how it ended, and the person is told. Needs:
-  an OCR.space key as a header credential called ocr (apikey), an AI credential called model, a mail server credential
-  called mail, and a data table expenses (person, email, shop, day, amount, currency, category, note, status, comment).
+  an OCR.space credential called ocr (a free API key takes receipts up to 1 MB), an AI credential called model (not
+  with read_with_model false), a mail server credential called mail, and a data table expenses (person, email, shop,
+  day, amount, currency, category, note, status, comment).
 category: Finance
 trigger:
   form:
     title: Claim an expense
-    description: A clear photo of the whole receipt, up to 1 MB. You will get an email to check what we read.
+    description: A clear photo of the whole receipt, up to 1 MB. An email follows, to check what was read.
     fields:
       - { name: name, label: Your name, type: text, required: true, max_length: 80 }
       - { name: email, label: Your work email, type: email, required: true }
@@ -34,47 +36,45 @@ steps:
       # Who approves, and the categories you book expenses under.
       manager: '{{ "manager@example.com" }}'
       categories: '{{ ["Travel", "Meals", "Supplies", "Software", "Other"] }}'
+      # true: a model picks the figures out of the receipt's text. false: no model sees the receipt; the person types
+      # the figures in, its text shown above the form.
+      read_with_model: '{{ true }}'
+  # The form's upload as a file of the run (its type from its name), read by OCR.space line by line.
+  - name: photo
+    convert: { format: base64, base64: '{{ value.receipt.base64 }}', name: '{{ value.receipt.name }}' }
   - name: ocr
-    http:
-      method: POST
-      url: https://api.ocr.space/parse/image
-      credential: ocr
-      form:
-        base64Image: "data:{{ value.receipt.type }};base64,{{ value.receipt.base64 }}"
-        OCREngine: "2"
-        scale: "true"
-      timeout: 60s
-      fail_on_status: true
-      sample:
-        IsErroredOnProcessing: false
-        ParsedResults:
-          - ParsedText: "CORNER BISTRO\n12 Example Street\n27/11/2026 12:41\n2 x Soup of the day 13.00\n1 x Sparkling water 3.50\nTOTAL EUR 16.50\nCard ****1234"
+    ocr_space: { action: read_file, credential: ocr, file: '{{ steps.photo }}', table: true, scale: true }
     retry: { attempts: 2, wait: 10s }
-  - name: read
-    extract:
-      credential: model
-      text: '{{ If((Len(steps.ocr.body.ParsedResults) > 0), steps.ocr.body.ParsedResults[0].ParsedText, "") }}'
-      instructions: "The text of a shop's receipt, read from a photo: it may have mistakes. Take the total paid, not a line."
-      fields:
-        - { name: shop, type: string, description: "the shop's or restaurant's name" }
-        - { name: day, type: date, description: the day of the purchase }
-        - { name: total, type: number, description: the total paid }
-        - { name: currency, type: string, description: "the currency's code, as EUR or USD" }
-        - { name: category, type: string, description: "one of: Travel, Meals, Supplies, Software, Other" }
+  - name: with_model
+    if:
+      when: '{{ steps.settings.read_with_model }}'
+      then:
+        - name: read
+          extract:
+            credential: model
+            text: '{{ steps.ocr.text }}'
+            instructions: "The text of a shop's receipt, read from a photo: it may have mistakes. Take the total paid, not a line."
+            fields:
+              - { name: shop, type: string, description: "the shop's or restaurant's name" }
+              - { name: day, type: date, description: the day of the purchase }
+              - { name: total, type: number, description: the total paid }
+              - { name: currency, type: string, description: "the currency's code, as EUR or USD" }
+              - { name: category, type: string, description: "one of: Travel, Meals, Supplies, Software, Other" }
   - name: ask_to_check
     email:
       credential: mail
       to: "{{ value.email }}"
       subject: Check your expense claim
       text: >-
-        Hello {{ value.name }}, we read your receipt as {{ steps.read.json.total }} {{ steps.read.json.currency }} at
-        {{ steps.read.json.shop }} on {{ steps.read.json.day }}. Check it, change what is wrong and send it on here:
-        {{ links.check }}
+        Hello {{ value.name }}, your receipt {{ value.receipt.name }} has been read. Check what it says, change what is
+        wrong, fill in what is missing and send it on here: {{ links.check }}
     retry: { attempts: 3, wait: 30s }
   - name: check
     form:
       title: Your expense claim
-      description: "What we read from {{ value.receipt.name }}. Change anything that is wrong, then send it to {{ steps.settings.manager }}."
+      description: >-
+        {{ value.receipt.name }} reads: "{{ Left(steps.ocr.text, 600) }}". Change anything that is wrong, then send it to
+        {{ steps.settings.manager }}.
       fields:
         - { name: shop, label: Shop, type: text, required: true, default: "{{ steps.read.json.shop }}" }
         - { name: day, label: Day, type: date, required: true, default: "{{ steps.read.json.day }}" }

@@ -5,6 +5,8 @@
 //! changed or deleted, started again after a failure. Each runs with effects that open only its own workspace's
 //! credentials and files, so a workflow of one client cannot use another's. The manager also keeps each workflow's
 //! trigger record - its webhook's address, its schedule, its topic - so every trigger of a workspace can be listed.
+//! A workflow with several triggers has each one's in its record, by name, and each one's tasks (its schedule, its
+//! polls, its listening) going beside its runner.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -19,7 +21,7 @@ use tokio::sync::{Mutex, watch};
 use crate::State;
 use crate::api::access;
 use crate::http::{Answer, Call, json, problem};
-use crate::model::{PRODUCTION, Role, SCHEMA, TriggerRecord, WorkflowRecord, now};
+use crate::model::{NamedTriggerRecord, PRODUCTION, Role, SCHEMA, TriggerRecord, WorkflowRecord, now};
 use crate::workflows::trigger_name;
 
 type Task = tokio::task::JoinHandle<()>;
@@ -43,11 +45,56 @@ impl std::fmt::Debug for Manager {
     }
 }
 
-/// The trigger record a workflow that is on has.
+/// The trigger record a workflow that is on has: of several triggers, the first's - and each one's, by name.
 fn trigger_of(record: &WorkflowRecord, workflow: &Workflow, last_tick: Option<i64>) -> TriggerRecord {
-    let (hook, every_ms, topic) = match &workflow.trigger {
-        Trigger::Webhook { .. } => (Some(format!("/hooks/{}", record.hook)), None, None),
-        Trigger::Every(every) => (None, u64::try_from(every.as_millis()).ok(), None),
+    let (hook, every_ms, topic) = workflow.triggers.first().map_or((None, None, None), |t| {
+        shown_of(record, &t.trigger, t.name.as_deref())
+    });
+    let several = workflow
+        .triggers
+        .iter()
+        .filter_map(|t| {
+            let name = t.name.clone()?;
+            let (hook, every_ms, topic) = shown_of(record, &t.trigger, Some(&name));
+            Some(NamedTriggerRecord {
+                name,
+                kind: t.trigger.kind().to_owned(),
+                hook,
+                every_ms,
+                topic,
+            })
+        })
+        .collect();
+    TriggerRecord {
+        schema: SCHEMA,
+        workflow: record.id.clone(),
+        workspace: record.workspace.clone(),
+        kind: trigger_name(workflow).to_owned(),
+        version: record.version,
+        hook,
+        every_ms,
+        last_tick,
+        topic,
+        several,
+        active: true,
+        updated: now(),
+    }
+}
+
+/// What a trigger record says of one trigger (called `name`, of several): its address, how often it runs, the topic
+/// it reads.
+fn shown_of(
+    record: &WorkflowRecord,
+    trigger: &Trigger,
+    name: Option<&str>,
+) -> (Option<String>, Option<u64>, Option<String>) {
+    let address = |prefix: &str| match name {
+        Some(name) => Some(format!("{prefix}{}/{name}", record.hook)),
+        None => Some(format!("{prefix}{}", record.hook)),
+    };
+    match trigger {
+        Trigger::Webhook { .. } => (address("/hooks/"), None, None),
+        Trigger::Every(interval) => (None, u64::try_from(interval.every.as_millis()).ok(), None),
         Trigger::Calendar(_) => (None, None, None), // cron-schedules
         // Shown as its workspace writes it: `orders`, not the broker's `w.<workspace>.orders`.
         Trigger::Topic { name, .. } => (
@@ -62,7 +109,7 @@ fn trigger_of(record: &WorkflowRecord, workflow: &Workflow, last_tick: Option<i6
         Trigger::Manual => (None, None, None),
         Trigger::Chat(_) => (Some(format!("/chat/{}", record.hook)), None, None), // chat trigger
         // forms-and-resume
-        Trigger::Form(_) => (Some(format!("/forms/{}", record.hook)), None, None),
+        Trigger::Form(_) => (address("/forms/"), None, None),
         Trigger::Failed { workflow, .. } => (
             None,
             None,
@@ -72,7 +119,7 @@ fn trigger_of(record: &WorkflowRecord, workflow: &Workflow, last_tick: Option<i6
         // app triggers: how often a poll asks, or the address an app sends its deliveries to.
         Trigger::App(t) => match t.every {
             Some(every) => (None, u64::try_from(every.as_millis()).ok(), None),
-            None => (Some(format!("/hooks/{}", record.hook)), None, None),
+            None => (address("/hooks/"), None, None),
         },
         Trigger::Rows(t) => (None, u64::try_from(t.every.as_millis()).ok(), None), // sql databases
         // storage: how often a folder is polled; a channel's messages come as they are published.
@@ -83,19 +130,7 @@ fn trigger_of(record: &WorkflowRecord, workflow: &Workflow, last_tick: Option<i6
         ),
         Trigger::Feed(t) => (None, u64::try_from(t.every().as_millis()).ok(), None), // web: how often a feed is asked
         Trigger::Mailbox(w) => (None, u64::try_from(w.every.as_millis()).ok(), None), // messaging
-    };
-    TriggerRecord {
-        schema: SCHEMA,
-        workflow: record.id.clone(),
-        workspace: record.workspace.clone(),
-        kind: trigger_name(&workflow.trigger).to_owned(),
-        version: record.version,
-        hook,
-        every_ms,
-        last_tick,
-        topic,
-        active: true,
-        updated: now(),
+        Trigger::Devices(_) => (None, None, None), // devices: events come as they are sent
     }
 }
 
@@ -105,6 +140,7 @@ impl Manager {
             tracing::warn!(error = e, "cannot read the studio's records");
             return;
         }
+        crate::policies::sync(state).await; // policies: before the workflows they may refuse
         crate::custom_apps::sync(state).await; // app generator: the custom apps, before the workflows that use them
         let mut wanted: HashMap<String, (WorkflowRecord, Workflow)> = HashMap::new();
         for (id, record) in state.model.workflows.all().await {
@@ -116,8 +152,11 @@ impl Manager {
                 .definition(&record.workspace, &record.hash)
                 .await
                 .unwrap_or(Value::Null);
-            // Its steps' packages, on this node too (a workflow saved on another node of the cluster).
-            crate::packages::ensure(state, &definition);
+            // Its steps' packages, on this node too (a workflow saved on another node of the cluster) - but not in a
+            // restore's test copy, which fetches nothing from outside.
+            if state.installation.test_copy().is_none() {
+                crate::packages::ensure(state, &definition);
+            }
             // app generator: read with the workspace's custom apps in reach.
             match crate::custom_apps::workflow(&record.workspace, &definition, Some(&id)) {
                 // Keep nothing: a workflow that keeps values between its runs does not run, saying why.
@@ -126,26 +165,12 @@ impl Manager {
                 }
                 Ok(mut w) => {
                     // A workflow reads its own workspace's topics, and watches only its own workspace's workflows.
-                    match &mut w.trigger {
-                        Trigger::Topic { name, .. } => {
-                            *name = openduct_flow::workspace_topic(&record.workspace, name)
-                        }
-                        Trigger::Failed { workflow, .. } => {
-                            let same = state
-                                .model
-                                .workflows
-                                .get(workflow)
-                                .await
-                                .is_some_and(|other| other.workspace == record.workspace);
-                            if !same {
-                                tracing::warn!(
-                                    workflow = id,
-                                    "it watches a workflow of another workspace, or none: it does not run"
-                                );
-                                continue;
-                            }
-                        }
-                        _ => {}
+                    if !own_workspace_only(state, &record, &mut w).await {
+                        tracing::warn!(
+                            workflow = id,
+                            "it watches a workflow of another workspace, or none: it does not run"
+                        );
+                        continue;
                     }
                     // Its failed runs go only to a workflow of its own workspace.
                     if let Some(to) = w.runs.on_failure.clone()
@@ -180,6 +205,11 @@ impl Manager {
             }
         }
         self.keep_triggers(state, &wanted).await;
+        // A restore's test copy starts no runner: no schedule fires, nothing is polled, no topic's records and no
+        // wait's answer start or resume a run. Its workflows stay on, as they were, for when it goes live.
+        if state.installation.test_copy().is_some() {
+            return;
+        }
         let mut running = self.running.lock().await;
         let gone: Vec<String> = running
             .iter()
@@ -199,7 +229,9 @@ impl Manager {
             if running.contains_key(&id) {
                 continue;
             }
-            let effects = match state.effects_for(&record.workspace) {
+            // credential sharing: its runs act as who saved the version that runs.
+            let by = crate::credential_sharing::acting(state, &record).await;
+            let effects = match state.effects_as(&record.workspace, by.as_deref()) {
                 Ok(e) => e,
                 Err(e) => {
                     tracing::warn!(workflow = id, error = e, "cannot set up the workflow's effects");
@@ -211,6 +243,7 @@ impl Manager {
             // storage: a folder's polls are queued as a schedule's times are; a channel is listened to on one node.
             let storage = crate::storage::tasks(&id, &workflow, state, &effects, &stopping);
             let messaging = crate::messaging::tasks(&id, &workflow, state, &effects, &stopping); // messaging
+            let devices = crate::devices::tasks(&id, &workflow, state, &effects, &stopping); // devices
             let mut tasks = vec![tokio::spawn(keep_running(
                 Arc::clone(&workflow),
                 Arc::clone(&state.shared),
@@ -220,52 +253,49 @@ impl Manager {
             ))];
             tasks.extend(storage); // storage
             tasks.extend(messaging); // messaging
-            // cron-schedules: set times, queued by every node and claimed once.
-            if let Trigger::Calendar(calendar) = &workflow.trigger {
-                tasks.push(tokio::spawn(openduct_flow::calendar::schedule(
-                    id.clone(),
-                    calendar.clone(),
-                    Arc::clone(&state.shared),
-                    stopping.clone(),
-                )));
-            }
-            // app triggers: a poll's times are queued as a schedule's are, and its runner polls at each.
-            if let Trigger::App(t) = &workflow.trigger
-                && let Some(every) = t.every
-            {
-                tasks.push(tokio::spawn(keep_scheduling(
-                    id.clone(),
-                    every,
-                    Arc::clone(&state.shared),
-                    stopping.clone(),
-                )));
-            }
-            // web: a feed's polls are queued as a schedule's times are, and its runner polls at each.
-            if let Trigger::Feed(t) = &workflow.trigger {
-                let (id, shared) = (id.clone(), Arc::clone(&state.shared));
-                tasks.push(tokio::spawn(keep_scheduling(
-                    id,
-                    t.every(),
-                    shared,
-                    stopping.clone(),
-                )));
-            }
-            // sql databases: a table's polls are queued as a schedule's times are, and its runner polls at each.
-            if let Trigger::Rows(t) = &workflow.trigger {
-                tasks.push(tokio::spawn(keep_scheduling(
-                    id.clone(),
-                    t.every,
-                    Arc::clone(&state.shared),
-                    stopping.clone(),
-                )));
-            }
-            if let Trigger::Every(every) = workflow.trigger {
-                tasks.push(tokio::spawn(keep_scheduling(
-                    id.clone(),
-                    every,
-                    Arc::clone(&state.shared),
-                    stopping,
-                )));
+            tasks.extend(devices); // devices
+            for named in &workflow.triggers {
+                let name = named.name.clone();
+                // A schedule's times, and the times of a poll (an app's, a feed's, a table's): queued by every node,
+                // claimed once, and its runner polls at each.
+                let every = match &named.trigger {
+                    // Give or take: each time queued at its planned time, the same on every node.
+                    Trigger::Every(interval) if !interval.spread.is_zero() => {
+                        tasks.push(tokio::spawn(openduct_flow::calendar::every(
+                            id.clone(),
+                            name.clone(),
+                            *interval,
+                            Arc::clone(&state.shared),
+                            stopping.clone(),
+                        )));
+                        None
+                    }
+                    Trigger::Every(interval) => Some(interval.every),
+                    Trigger::App(t) => t.every,          // app triggers
+                    Trigger::Feed(t) => Some(t.every()), // web
+                    Trigger::Rows(t) => Some(t.every),   // sql databases
+                    // cron-schedules: set times.
+                    Trigger::Calendar(calendar) => {
+                        tasks.push(tokio::spawn(openduct_flow::calendar::schedule(
+                            id.clone(),
+                            name.clone(),
+                            calendar.clone(),
+                            Arc::clone(&state.shared),
+                            stopping.clone(),
+                        )));
+                        None
+                    }
+                    _ => None,
+                };
+                if let Some(every) = every {
+                    tasks.push(tokio::spawn(keep_scheduling(
+                        id.clone(),
+                        name,
+                        every,
+                        Arc::clone(&state.shared),
+                        stopping.clone(),
+                    )));
+                }
             }
             tracing::info!(workflow = id, "workflow running");
             running.insert(
@@ -292,6 +322,7 @@ impl Manager {
                     && t.hook == fresh.hook
                     && t.every_ms == fresh.every_ms
                     && t.topic == fresh.topic
+                    && t.several == fresh.several
             });
             if !same && let Err(e) = state.model.triggers.put(id, &fresh).await {
                 tracing::warn!(workflow = id, error = e, "cannot keep the workflow's trigger");
@@ -317,6 +348,29 @@ impl Manager {
         }
         finish(all.into_iter().flat_map(|r| r.tasks).collect()).await;
     }
+}
+
+/// A workflow's topics made its own workspace's; and whether each workflow whose failures it watches is of its own
+/// workspace - one that watches another's does not run.
+async fn own_workspace_only(state: &State, record: &WorkflowRecord, workflow: &mut Workflow) -> bool {
+    for named in &mut workflow.triggers {
+        match &mut named.trigger {
+            Trigger::Topic { name, .. } => *name = openduct_flow::workspace_topic(&record.workspace, name),
+            Trigger::Failed { workflow: other, .. } => {
+                let same = state
+                    .model
+                    .workflows
+                    .get(other)
+                    .await
+                    .is_some_and(|other| other.workspace == record.workspace);
+                if !same {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    true
 }
 
 /// How long a stopped workflow's tasks have to finish their runs, commit and leave, before they are cut off.
@@ -350,12 +404,27 @@ pub(crate) async fn triggers(state: &State, call: &Call) -> Answer {
         .await
         .into_iter()
         .filter(|(_, t)| t.workspace == access.workspace.id && t.active)
-        .map(|(id, t)| {
-            json!({
-                "workflow": id, "name": workflows.get(&id).map(|w| w.name.clone()), "kind": t.kind,
+        .flat_map(|(id, t)| {
+            let name = workflows.get(&id).map(|w| w.name.clone());
+            let one = json!({
+                "workflow": id, "name": name, "kind": t.kind,
                 "version": t.version, "hook": t.hook, "every_ms": t.every_ms, "topic": t.topic,
                 "environment": PRODUCTION,
-            })
+            });
+            if t.several.is_empty() {
+                return vec![one];
+            }
+            // Several triggers: each one, by its name.
+            t.several
+                .iter()
+                .map(|n| {
+                    json!({
+                        "workflow": id, "name": name, "trigger": n.name, "kind": n.kind,
+                        "version": t.version, "hook": n.hook, "every_ms": n.every_ms, "topic": n.topic,
+                        "environment": PRODUCTION,
+                    })
+                })
+                .collect()
         })
         .collect();
     json(StatusCode::OK, &json!({ "triggers": out }))
@@ -395,14 +464,18 @@ async fn keep_running(
     }
 }
 
+/// The times of a workflow's trigger called `name` (none: its one trigger), every `every`, queued until `stop` says so.
 pub(crate) async fn keep_scheduling(
     id: String,
+    name: Option<String>,
     every: Duration,
     shared: Arc<openduct_broker::client::Shared>,
     stop: watch::Receiver<bool>,
 ) {
     while !*stop.borrow() {
-        if let Err(e) = runner::schedule(id.clone(), every, Arc::clone(&shared), stop.clone()).await {
+        if let Err(e) =
+            runner::schedule(id.clone(), name.clone(), every, Arc::clone(&shared), stop.clone()).await
+        {
             tracing::warn!(
                 workflow = id,
                 error = e,

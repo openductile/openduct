@@ -1,0 +1,218 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Cashfree: written by hand from Cashfree Payments' API reference, https://www.cashfree.com/docs/api-reference
+# (read 2026-12-19): the Payments API description 2026-01-01 (https://www.cashfree.com/docs/openapi/payments/v2026-01-01.yaml:
+# servers https://api.cashfree.com/pg and https://sandbox.cashfree.com/pg, x-client-id, x-client-secret and
+# x-api-version headers, Create Order, Get Order, Get Payments for an Order, Create Refund, Create Payment Link,
+# Get Settlements by Order ID, errors as {message, code, type}); and for Payouts the pages Standard Transfer V2 and
+# Get Transfer Status V2 with their API descriptions (version 2024-01-01, servers https://api.cashfree.com/payout
+# and https://sandbox.cashfree.com/payout), Getting Started and 2FA - IP Whitelisting and Public Keys.
+format: 2
+app: cashfree
+name: Cashfree
+category: payments
+description: "Cashfree Payments in India: orders and payment links to collect money, an order's payments and settlement read, refunds - and, with a Payouts account, money sent to a bank account or UPI id and its status read."
+docs: https://www.cashfree.com/docs/api-reference
+hosts: [api.cashfree.com, sandbox.cashfree.com]
+base_url: "https://api.cashfree.com/pg"
+sign_in:
+  - id: cashfree
+    label: Payment gateway API keys
+    fields: &pg_fields
+      - { name: app_id, label: "The app id (Merchant Dashboard: Payment Gateway, Developers, API Keys)" }
+      - { name: secret_key, label: "The secret key", secret: true }
+    headers: &pg_headers
+      x-client-id: "{{ credential.app_id }}"
+      x-client-secret: "{{ credential.secret_key }}"
+      x-api-version: "2026-01-01"
+  - id: cashfree_sandbox
+    label: Payment gateway API keys (the sandbox, for testing)
+    base_url: "https://sandbox.cashfree.com/pg"
+    fields: *pg_fields
+    headers: *pg_headers
+  - id: cashfree_payouts
+    label: Payouts API keys
+    base_url: "https://api.cashfree.com/payout"
+    fields: &po_fields
+      - { name: app_id, label: "The client id (Merchant Dashboard: Payouts, Developers, API Keys)" }
+      - { name: secret_key, label: "The client secret", secret: true }
+    headers: &po_headers
+      x-client-id: "{{ credential.app_id }}"
+      x-client-secret: "{{ credential.secret_key }}"
+      x-api-version: "2024-01-01"
+  - id: cashfree_payouts_sandbox
+    label: Payouts API keys (the sandbox, for testing)
+    base_url: "https://sandbox.cashfree.com/payout"
+    fields: *po_fields
+    headers: *po_headers
+error: "status < 400 ? null : (type(value) == map && has(value.message) ? value.message + (has(value.code) ? ' (' + string(value.code) + ')' : '') : null)"
+actions:
+  create_order:
+    label: Create an order
+    description: "An order to collect a payment for: its amount, currency and customer. Gives the order's id and the payment session id a checkout page pays it with."
+    write: true
+    method: POST
+    path: /orders
+    inputs:
+      - { name: order_amount, label: "The amount, with up to two decimals (10.15)", required: true, kind: number }
+      - { name: order_currency, label: "The currency, such as INR", required: true }
+      - { name: customer_id, label: "Your id for the customer (letters and digits)", required: true }
+      - { name: customer_phone, label: "The customer's phone number", required: true }
+      - { name: order_id, label: "An order id of your own, never used before (Cashfree makes one when empty)" }
+      - { name: customer_email, label: "The customer's email address" }
+      - { name: customer_name, label: "The customer's name" }
+      - { name: return_url, label: "Where the customer is sent after paying" }
+      - { name: notify_url, label: "Where Cashfree tells of the payment (an https address)" }
+      - { name: order_note, label: "A note" }
+    send:
+      order_id: "{{ input.order_id }}"
+      order_amount: "{{ input.order_amount }}"
+      order_currency: "{{ input.order_currency }}"
+      customer_details:
+        customer_id: "{{ input.customer_id }}"
+        customer_phone: "{{ input.customer_phone }}"
+        customer_email: "{{ input.customer_email }}"
+        customer_name: "{{ input.customer_name }}"
+      order_meta:
+        return_url: "{{ input.return_url }}"
+        notify_url: "{{ input.notify_url }}"
+      order_note: "{{ input.order_note }}"
+    by: &not_payouts
+      cashfree_payouts: { refuse: "'this action needs a credential of the payment gateway keys, not the Payouts keys'" }
+      cashfree_payouts_sandbox: { refuse: "'this action needs a credential of the payment gateway keys, not the Payouts keys'" }
+    output: &order { cf_order_id: text, order_id: text, entity: text, order_currency: text, order_amount: number, order_status: text, payment_session_id: text, order_expiry_time: text, order_note: text, created_at: text, customer_details: record, order_meta: record }
+  get_order:
+    label: Look up an order
+    description: "One order and its status: ACTIVE (not yet paid), PAID, EXPIRED and the like."
+    method: GET
+    path: "/orders/{{ input.order_id }}"
+    inputs:
+      - &order_id { name: order_id, label: "The order's id (your own)", required: true }
+    by: *not_payouts
+    output: *order
+  get_payments:
+    label: List an order's payments
+    description: "Every payment tried for an order, each with its status (SUCCESS, FAILED, PENDING...), amount, time, method and, when it failed, why."
+    method: GET
+    path: "/orders/{{ input.order_id }}/payments"
+    inputs: [*order_id]
+    items: value
+    by: *not_payouts
+    output: { cf_payment_id: text, order_id: text, entity: text, payment_status: text, payment_amount: number, payment_currency: text, order_amount: number, payment_time: text, payment_completion_time: text, payment_message: text, payment_group: text, bank_reference: text, is_captured: boolean, payment_method: record, error_details: record }
+  create_refund:
+    label: Refund an order
+    description: "All or part of a paid order's amount sent back, within six months of the payment."
+    write: true
+    method: POST
+    path: "/orders/{{ input.order_id }}/refunds"
+    inputs:
+      - *order_id
+      - { name: refund_amount, label: "The amount to send back (no more than was paid)", required: true, kind: number }
+      - { name: refund_id, label: "A refund id of your own (letters and digits)", required: true }
+      - { name: refund_note, label: "A note for your own reference" }
+      - { name: refund_speed, label: "STANDARD (when empty) or INSTANT" }
+    send:
+      refund_amount: "{{ input.refund_amount }}"
+      refund_id: "{{ input.refund_id }}"
+      refund_note: "{{ input.refund_note }}"
+      refund_speed: "{{ input.refund_speed }}"
+    by: *not_payouts
+    output: { cf_payment_id: text, cf_refund_id: text, order_id: text, refund_id: text, entity: text, refund_amount: number, refund_currency: text, refund_note: text, refund_status: text, refund_arn: text, refund_charge: number, status_description: text, refund_type: text, refund_mode: text, created_at: text, processed_at: text, refund_speed: record }
+  create_payment_link:
+    label: Create a payment link
+    description: "A link a customer pays through, for an amount and a purpose shown to them; Cashfree texts or e-mails it when asked."
+    write: true
+    method: POST
+    path: /links
+    inputs:
+      - { name: link_amount, label: "The amount, with up to two decimals", required: true, kind: number }
+      - { name: link_currency, label: "The currency, such as INR", required: true }
+      - { name: link_purpose, label: "What the payment is for (the customer sees it)", required: true }
+      - { name: customer_phone, label: "The customer's phone number", required: true, recipient: phone }
+      - { name: link_id, label: "A link id of your own (letters, digits, - and _)" }
+      - { name: customer_email, label: "The customer's email address", recipient: email }
+      - { name: customer_name, label: "The customer's name" }
+      - { name: send_sms, label: "Cashfree texts the link to the phone number", kind: boolean, notifies: true }
+      - { name: send_email, label: "Cashfree e-mails the link", kind: boolean, notifies: true }
+      - { name: link_expiry_time, label: "When it stops taking payment (such as 2027-01-18T10:20:12+05:30)" }
+      - { name: return_url, label: "Where the customer is sent after paying" }
+    send:
+      link_id: "{{ input.link_id }}"
+      link_amount: "{{ input.link_amount }}"
+      link_currency: "{{ input.link_currency }}"
+      link_purpose: "{{ input.link_purpose }}"
+      customer_details:
+        customer_phone: "{{ input.customer_phone }}"
+        customer_email: "{{ input.customer_email }}"
+        customer_name: "{{ input.customer_name }}"
+      link_notify:
+        send_sms: "{{ input.send_sms }}"
+        send_email: "{{ input.send_email }}"
+      link_expiry_time: "{{ input.link_expiry_time }}"
+      link_meta:
+        return_url: "{{ input.return_url }}"
+    by: *not_payouts
+    output: { cf_link_id: text, link_id: text, link_status: text, link_currency: text, link_amount: number, link_amount_paid: number, link_partial_payments: boolean, link_purpose: text, link_created_at: text, link_url: text, link_expiry_time: text, customer_details: record, link_notify: record }
+  get_settlements:
+    label: Look up an order's settlement
+    description: "The latest settlement of an order to the merchant's bank: its status, amount after charges, reference (UTR) and when."
+    method: GET
+    path: "/orders/{{ input.order_id }}/settlements"
+    inputs: [*order_id]
+    by: *not_payouts
+    output: { order_details: record, payment_details: record, customer_details: record, settlement_details: record }
+  create_transfer:
+    label: Send a payout
+    description: "Money sent from the Payouts account to a beneficiary - one added in Cashfree before, or a bank account or UPI id given here. Cashfree takes the request and pays later: its status says RECEIVED first; read it again with the transfer's id."
+    write: true
+    method: POST
+    path: /transfers
+    inputs:
+      - { name: transfer_id, label: "A transfer id of your own, never used before (40 characters at most: letters, digits and _)", required: true }
+      - { name: transfer_amount, label: "The amount (1.00 or more)", required: true, kind: number }
+      - { name: beneficiary_id, label: "The beneficiary's id, when added in Cashfree before" }
+      - { name: beneficiary_name, label: "The beneficiary's name (needed when no id is given; letters and spaces)" }
+      - { name: bank_account_number, label: "Their bank account number (for a bank transfer without an id)" }
+      - { name: bank_ifsc, label: "Their bank's IFSC (11 characters)" }
+      - { name: vpa, label: "Their UPI id (for a UPI transfer without an id)" }
+      - { name: beneficiary_email, label: "Their email address" }
+      - { name: beneficiary_phone, label: "Their phone number (Indian)" }
+      - { name: transfer_mode, label: "banktransfer (when empty), imps, neft, rtgs, upi, paytm, amazonpay or card" }
+      - { name: transfer_currency, label: "The currency (INR when empty)" }
+      - { name: transfer_remarks, label: "Remarks (70 characters at most: letters, digits and spaces)" }
+      - { name: fundsource_id, label: "The fund source to pay from" }
+    send:
+      transfer_id: "{{ input.transfer_id }}"
+      transfer_amount: "{{ input.transfer_amount }}"
+      transfer_currency: "{{ input.transfer_currency }}"
+      transfer_mode: "{{ input.transfer_mode }}"
+      beneficiary_details:
+        beneficiary_id: "{{ input.beneficiary_id }}"
+        beneficiary_name: "{{ input.beneficiary_name }}"
+        beneficiary_instrument_details:
+          bank_account_number: "{{ input.bank_account_number }}"
+          bank_ifsc: "{{ input.bank_ifsc }}"
+          vpa: "{{ input.vpa }}"
+        beneficiary_contact_details:
+          beneficiary_email: "{{ input.beneficiary_email }}"
+          beneficiary_phone: "{{ input.beneficiary_phone }}"
+      transfer_remarks: "{{ input.transfer_remarks }}"
+      fundsource_id: "{{ input.fundsource_id }}"
+    by: &not_pg
+      cashfree: { refuse: "'this action needs a credential of the Payouts keys, not the payment gateway keys'" }
+      cashfree_sandbox: { refuse: "'this action needs a credential of the Payouts keys, not the payment gateway keys'" }
+    output: &transfer { transfer_id: text, cf_transfer_id: text, status: text, status_code: text, status_description: text, beneficiary_details: record, transfer_amount: number, transfer_service_charge: number, transfer_service_tax: number, transfer_mode: text, transfer_utr: text, fundsource_id: text, added_on: text, updated_on: text }
+  get_transfer:
+    label: Look up a payout
+    description: "A payout's status - RECEIVED, PENDING, APPROVAL_PENDING, SUCCESS, FAILED, REJECTED and the like, with Cashfree's reason - by your transfer id or Cashfree's."
+    method: GET
+    path: /transfers
+    inputs:
+      - { name: transfer_id, label: "Your transfer id (this, or Cashfree's)" }
+      - { name: cf_transfer_id, label: "Cashfree's transfer id" }
+    query:
+      transfer_id: "{{ input.transfer_id }}"
+      cf_transfer_id: "{{ input.cf_transfer_id }}"
+    refuse: "(has(input.transfer_id) && input.transfer_id != null && input.transfer_id != '') || (has(input.cf_transfer_id) && input.cf_transfer_id != null && input.cf_transfer_id != '') ? null : 'give your transfer id or Cashfree\\'s'"
+    by: *not_pg
+    output: *transfer

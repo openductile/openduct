@@ -1,15 +1,16 @@
 # DataForSEO
 
-Search-marketing data from [DataForSEO](https://dataforseo.com): Google's results for a search, how often keywords
-are searched and how hard they are to rank for, what a site ranks for and who competes with it, the links that point
+Search-marketing data from [DataForSEO](https://dataforseo.com): Google's results and autocomplete suggestions for a
+search, how often keywords are searched and how hard they are to rank for, what a site ranks for and who competes with it, the links that point
 to it, and a check of one page - for rank tracking, keyword research, a competitor report or a weekly site check.
 
 Written by hand, in our own words, from DataForSEO's own API description,
 <https://github.com/dataforseo/OpenApiDocumentation> at commit f80d358027ae (`openapi_specification.yaml`, OpenAPI
 3.0.1; the repository names no licence, so it was read for the facts only and nothing was copied), and its
 [errors](https://docs.dataforseo.com/v3/appendix/errors/) and [Sandbox](https://docs.dataforseo.com/v3/appendix/sandbox/)
-pages (read 2026-11-28). The description has 448 addresses;
-these are 16 of the ones that answer at once ("live"). `openduct app from-openapi` was not used: every request's body
+pages (read 2026-11-28), and its [Live Google Autocomplete Advanced](https://docs.dataforseo.com/v3/serp/google/autocomplete/live/advanced/)
+page (read 2026-12-13). The description has 448 addresses;
+these are 17 of the ones that answer at once ("live"). `openduct app from-openapi` was not used: every request's body
 is a list of tasks, which the app writes as a list of one.
 
 ## Signing in
@@ -27,6 +28,10 @@ Google's results, read now:
   (organic, paid, people_also_ask, ai_overview ...), with its place (`rank_group`, `rank_absolute`), `title`, `url`
   and `description`. A place (`location_name` or `location_code`) and a language are needed.
 - **Search Google News** (`google_news_search`) and **Search Google Maps** (`google_maps_search`).
+- **Get Google's autocomplete suggestions** (`google_autocomplete`): the searches Google suggests as a keyword is
+  typed, each its `suggestion` with its place (`rank_group`); with the cursor elsewhere in the keyword
+  (`cursor_pointer`) and as another client (`client`). `relevance` and `suggestion_type` come with the chrome clients,
+  `highlighted` with gws-wiz, psy-ab and gws-wiz-local. A place and a language are needed.
 
 Keywords:
 
@@ -64,8 +69,8 @@ answer or of its task, fails the step with DataForSEO's message - but "no search
 
 Not run against a live account; tested against recorded exchanges.
 
-Recorded exchanges written from the API description with made-up results (`tests/`): every action, a search on the
-Sandbox, a search with no results, a task refused inside a 200 answer (40501), and a wrong login refused (401) in the
+Recorded exchanges written from the API description and the autocomplete page with made-up results (`tests/`):
+every action, autocomplete with the cursor moved and the chrome client, a search on the Sandbox, a search with no results, a task refused inside a 200 answer (40501), and a wrong login refused (401) in the
 words of DataForSEO's errors page.
 
 ```sh

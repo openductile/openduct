@@ -6,8 +6,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
-use std::io::{ErrorKind, Read, Write};
-use std::path::PathBuf;
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -90,9 +90,12 @@ pub(super) enum Frame {
     },
     End,
     /// The frame here is damaged. `torn` when it is the file's unfinished last write (it runs into the end of the
-    /// file), and not acknowledged data damaged in place.
+    /// file), and not acknowledged data damaged in place. `reach`: the bytes the damaged frame takes from its start,
+    /// as far as its length can be believed (none, for a length that cannot be): what lies past them decides whether
+    /// a frame that is not `torn` is still the end of the log ([`only_zeros_from`]).
     Damaged {
         torn: bool,
+        reach: u64,
         why: String,
     },
 }
@@ -105,6 +108,7 @@ pub(super) fn read_frame(reader: &mut impl Read, remaining: u64) -> Frame {
     if remaining < FRAME_HEADER as u64 {
         return Frame::Damaged {
             torn: true,
+            reach: remaining,
             why: format!("{remaining} stray bytes"),
         };
     }
@@ -118,6 +122,7 @@ pub(super) fn read_frame(reader: &mut impl Read, remaining: u64) -> Frame {
     }) {
         return Frame::Damaged {
             torn: true,
+            reach: remaining,
             why: e.to_string(),
         };
     }
@@ -130,12 +135,14 @@ pub(super) fn read_frame(reader: &mut impl Read, remaining: u64) -> Frame {
         // it, it is damage in place.
         return Frame::Damaged {
             torn: body_room < HEADER_LEN as u64,
+            reach: 0,
             why: format!("a frame length of {len}"),
         };
     }
     if len as u64 > body_room {
         return Frame::Damaged {
             torn: true,
+            reach: remaining,
             why: format!("a frame of {len} bytes with {body_room} left in the file"),
         };
     }
@@ -149,6 +156,7 @@ pub(super) fn read_frame(reader: &mut impl Read, remaining: u64) -> Frame {
     }) {
         return Frame::Damaged {
             torn: true,
+            reach: remaining,
             why: e.to_string(),
         };
     }
@@ -157,12 +165,33 @@ pub(super) fn read_frame(reader: &mut impl Read, remaining: u64) -> Frame {
             // The very last frame of the file whose bytes never all reached the device; anything after it means the
             // damage is in place.
             torn: len as u64 == body_room,
+            reach: (FRAME_HEADER + len) as u64,
             why: "a frame checksum mismatch".to_owned(),
         };
     }
     Frame::Ok {
         batch: Bytes::from(batch),
         len: (FRAME_HEADER + len) as u64,
+    }
+}
+
+/// Whether the file holds nothing but zeros from `from` to its end (true when `from` is its end).
+///
+/// A file that grew without its data reaching the device reads as zeros there: what a crash leaves at the end of a
+/// log whose writes were not flushed (`FsyncPolicy::Never`), or whose last flush never finished. A frame is never
+/// all zeros (its length is at least a batch header's), so zeros to the end of the file hold no batch.
+pub(super) fn only_zeros_from(path: &Path, from: u64) -> std::io::Result<bool> {
+    let mut file = File::open(path)?;
+    file.seek(SeekFrom::Start(from))?;
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = read_full(&mut file, &mut buf)?;
+        if buf.iter().take(n).any(|b| *b != 0) {
+            return Ok(false);
+        }
+        if n < buf.len() {
+            return Ok(true);
+        }
     }
 }
 
@@ -242,20 +271,27 @@ impl FilePartition {
                         index.note_transaction(&header, header.base_offset, marker_of(&batch));
                         position += len;
                     }
-                    Frame::Damaged { torn, why } => {
-                        if !newest || !torn {
+                    Frame::Damaged { torn, reach, why } => {
+                        // The end of the log: a frame that runs into the end of the newest segment, or one with
+                        // nothing but zeros after it there - space the file grew by whose data never reached the
+                        // device. Anything else has data after the damage, or is in a closed segment.
+                        let end = newest && (torn || only_zeros_from(&path, position.saturating_add(reach))?);
+                        if !end {
                             return Err(StoreError::Corrupt(format!(
                                 "{} at byte {position}: {why} - acknowledged data is damaged; refusing to serve a \
                                  log with a hole in it",
                                 path.display()
                             )));
                         }
-                        // An unfinished final write, never acknowledged: cut it off.
+                        // An unfinished final write: cut it off.
+                        let dropped = file_len.saturating_sub(position);
                         tracing::warn!(
                             segment = %path.display(),
                             at = position,
-                            dropped = file_len.saturating_sub(position),
-                            "recovery: removing an unfinished write at the end of the log ({why})"
+                            dropped,
+                            "recovery: cut {dropped} bytes off the end of {}, from byte {position}: an unfinished \
+                             write ({why})",
+                            path.display()
                         );
                         let f = OpenOptions::new().write(true).open(&path)?;
                         f.set_len(position)?;
@@ -340,9 +376,12 @@ impl FilePartition {
     fn start_segment(&mut self) -> Result<(), StoreError> {
         let base = self.index.next_offset;
         let path = self.dir.join(segment_name(base));
+        // What was written to the old segment is on the device before the new one exists, whatever the flush
+        // policy: a crash then leaves an unfinished end only in the newest segment, where recovery cuts it off -
+        // never in a closed one, with a newer segment after it, which recovery refuses.
+        self.commits.flush()?;
         let file = Arc::new(OpenOptions::new().create_new(true).append(true).open(&path)?);
         sync_dir(&self.dir)?;
-        // What was written to the old segment is flushed before anything goes to the new one.
         self.commits.rolled(Arc::clone(&file))?;
         self.segments.insert(
             base,

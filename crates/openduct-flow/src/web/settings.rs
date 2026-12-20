@@ -16,7 +16,9 @@ use super::crawl::{
 use super::feed::{FEED_ITEMS, MOST_FEED_ITEMS};
 use super::fetch::Limits;
 use super::fields::{Field, MAX_FIELD_DEPTH, MAX_FIELDS, Shape};
+use super::page::tables::Header;
 use super::page::{Part, Selector};
+use super::tables::{MOST_TABLE, MOST_TABLE_ROWS, MOST_TABLES, TABLE_ROWS, TABLES, Tables, Which};
 use super::{
     Action, HtmlOut, MOST_CHARS, MOST_PAGE_BYTES, MOST_PAGE_TIME, MOST_REDIRECTS, MOST_SITEMAP_URLS,
     PAGE_BYTES, PAGE_TIME, REDIRECTS, SITEMAP_URLS, WebStep,
@@ -248,6 +250,19 @@ fn settings_of(action: Action) -> &'static [&'static str] {
             "fail_on_status",
         ],
         Action::Select => &["fields", "html", "from", "headers", "fail_on_status"],
+        Action::Tables => &[
+            "table",
+            "within",
+            "caption",
+            "header",
+            "links",
+            "max_tables",
+            "max_rows",
+            "csv",
+            "from",
+            "headers",
+            "fail_on_status",
+        ],
         Action::Crawl => &[
             "format",
             "content",
@@ -268,6 +283,46 @@ fn settings_of(action: Action) -> &'static [&'static str] {
         Action::Sitemap => &["max_urls", "headers"],
         Action::Feed => &["max_items", "from", "headers"],
     }
+}
+
+/// A `tables` step's own settings: which table, its header, how many tables and rows, and CSV files.
+fn tables(s: &Map<String, Json>, at: &str) -> Result<Tables, String> {
+    let which = match s.get("table") {
+        None | Some(Json::Null) => Which::Nth(1),
+        Some(Json::String(all)) if all == "all" => Which::All,
+        Some(n) => Which::Nth(
+            n.as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|n| (1..=MOST_TABLE).contains(n))
+                .ok_or_else(|| {
+                    format!("{at}.table: which table - a number, 1 (the first) to {MOST_TABLE}, or all")
+                })?,
+        ),
+    };
+    let caption = match s.get("caption") {
+        None | Some(Json::Null) => None,
+        Some(Json::String(c)) if !c.trim().is_empty() && c.len() <= 200 => Some(c.trim().to_owned()),
+        Some(_) => {
+            return Err(format!(
+                "{at}.caption: words of the table's caption, or of the heading before it - at most 200 characters"
+            ));
+        }
+    };
+    let header = match s.get("header") {
+        None | Some(Json::Null) => Header::Auto,
+        Some(Json::String(h)) if h == "auto" => Header::Auto,
+        Some(Json::String(h)) if h == "first_row" => Header::FirstRow,
+        Some(Json::String(h)) if h == "none" => Header::None,
+        Some(other) => return Err(format!("{at}.header: auto, first_row or none, not {other}")),
+    };
+    Ok(Tables {
+        which,
+        caption,
+        header,
+        max_tables: size(s, "max_tables", at, TABLES, (1, MOST_TABLES))?,
+        max_rows: size(s, "max_rows", at, TABLE_ROWS, (1, MOST_TABLE_ROWS))?,
+        csv: flag(s, "csv", at, false)?,
+    })
 }
 
 /// A `web` step's settings, read.
@@ -430,7 +485,8 @@ pub(crate) fn parse(
         from,
         markdown,
         part,
-        links: flag(&s, "links", at, !crawling)?,
+        // A table's links are asked for; a page's are given unless a crawl's.
+        links: flag(&s, "links", at, !crawling && action != Action::Tables)?,
         images: flag(&s, "images", at, !crawling)?,
         max_chars,
         html,
@@ -457,6 +513,7 @@ pub(crate) fn parse(
             Vec::new()
         },
         crawl,
+        tables: (action == Action::Tables).then(|| tables(&s, at)).transpose()?,
         max_items,
     })
 }

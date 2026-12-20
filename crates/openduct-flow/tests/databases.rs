@@ -672,7 +672,7 @@ async fn a_trigger_notes_where_the_table_is_then_takes_each_new_row_once() {
         "name: new orders\ntrigger:\n  mysql: { credential: db, table: orders, cursor: id, where: \"status = 'paid'\", every: 30s, max_rows: 2 }\nsteps:\n  - name: s\n    set: { id: value.id }\n",
     )
     .unwrap();
-    let Trigger::Rows(t) = &workflow.trigger else {
+    let Trigger::Rows(t) = &workflow.triggers[0].trigger else {
         panic!()
     };
     let first = openduct_flow::databases::trigger::poll(&effects, t, None)

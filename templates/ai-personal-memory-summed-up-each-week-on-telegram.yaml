@@ -1,0 +1,49 @@
+format: 2
+name: Personal memory, summed up each week on Telegram
+description: >-
+  Each Sunday evening, the notes you kept in your personal memory that week - by "Personal memory, captured and asked
+  on Telegram" or "Personal memory, captured from a web form" - are summed up and sent to you on Telegram: what they
+  were about, grouped by theme, the to-dos and promises among them that look open, and the links you meant to read.
+  A week with no notes sends nothing. The model is given the week's notes only - each one's day, source, text (its
+  first 500 characters) and its page's title - and neither the pages' text nor anything from Telegram. Needs: a
+  Telegram credential called telegram (your bot's token), an AI credential called model, and the data table notes.
+category: AI
+trigger:
+  schedule: { every: week, on: [sunday], at: "18:00", timezone: Europe/London }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: "2026-12-13T18:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change this to your own: your chat with the bot (its id is your Telegram user id; message @userinfobot).
+      chat: "{{ 731942001 }}"
+  - name: week
+    table:
+      name: notes
+      action: get
+      where: '{{ row.created_at >= DateAdd(Now(), -7, "days") }}'
+      sort: id
+      limit: 300
+  - where: "{{ CountRows(steps.week) > 0 }}"
+  - name: listed
+    set:
+      text: >-
+        {{ Concat(ForAll(steps.week As note, "- " & Text(note.created_at, "ddd d MMM") & ", from " & note.source & ": "
+        & Left(note.text, 500) & If(IsBlank(note.page_title), "", " (the page: " & note.page_title & ")")), Value, Char(10)) }}
+  - name: digest
+    ai:
+      credential: model
+      system: >-
+        You sum up one person's notes of the past week for them, in plain words and at most 250 words: first what the
+        notes were about, grouped by theme in a few short lines; then, as a list, the to-dos and promises that look
+        open; then the pages they meant to read. Use only the notes given. Write it as a message, without Markdown.
+      prompt: '{{ "My notes of this week:" & Char(10) & steps.listed.text }}'
+      max_tokens: 700
+    retry: { attempts: 2, wait: 1m }
+  - name: sent
+    telegram:
+      credential: telegram
+      chat_id: "{{ steps.settings.chat }}"
+      text: '{{ Left("Your week in notes (" & CountRows(steps.week) & ")" & Char(10) & Char(10) & steps.digest.text, 4000) }}'
+    retry: { attempts: 3, wait: 30s }

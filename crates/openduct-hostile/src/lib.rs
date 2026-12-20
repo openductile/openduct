@@ -278,6 +278,12 @@ pub fn ros2(bytes: &[u8]) {
     openduct_connect::hostile::ros2(bytes);
 }
 
+/// What a NATS server sends (the `device_connect` connector): its protocol's lines and messages, in pieces of every
+/// size.
+pub fn nats(bytes: &[u8]) {
+    openduct_connect::hostile::nats(bytes);
+}
+
 /// Replication messages from PostgreSQL (`postgres_cdc`), as length-prefixed chunks (see [`chunks`]).
 pub fn postgres(bytes: &[u8]) {
     openduct_connect::hostile::postgres_replication(chunks(bytes));

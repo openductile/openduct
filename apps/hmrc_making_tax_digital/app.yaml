@@ -1,0 +1,101 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# HMRC Making Tax Digital (VAT), sandbox only: written by hand from HMRC's Developer Hub (read 2026-12-19): the
+# VAT (MTD) API 1.0 page, https://developer.service.hmrc.gov.uk/api-documentation/docs/api/service/vat-api/1.0, and
+# its API description (.../vat-api/1.0/oas/resolved): Retrieve VAT obligations, View VAT Return, Retrieve VAT
+# liabilities, Retrieve VAT payments, errors as {code, message}; Authorisation, user-restricted endpoints (OAuth
+# 2.0: the sandbox's sign-in page at test-www.tax.service.gov.uk, its token address at test-api.service.hmrc.gov.uk,
+# a token for 4 hours, a single-use refresh token for 18 months); the Reference guide (the Accept header); and
+# the guide Send fraud prevention data 3.3 with its connection methods.
+#
+# WHY SANDBOX ONLY, AND WHY NOTHING IS SUBMITTED. HMRC: "You are required by law to submit header data for this
+# API. This includes all associated APIs and endpoints." The headers (Gov-Client-*, Gov-Vendor-*) describe the
+# device that starts each request - its addresses collected just before the request, its MAC addresses, operating
+# system, signed-in user, a device id kept on it - and, for a request a person starts in a browser, that
+# browser's screens, window, public address and port. A placeholder is forbidden. An app's definition reads its
+# inputs and its credential and nothing of the machine it runs on or of the person's browser, so it cannot give
+# true values; made-up ones would be a false statement to HMRC. So this app has no sign-in for HMRC's production
+# address, and no action that submits a return. See the README's "Not done".
+format: 2
+app: hmrc_making_tax_digital
+name: HMRC Making Tax Digital
+category: accounting
+description: "HMRC's Making Tax Digital for VAT, in HMRC's sandbox only: a test business's VAT obligations, a submitted return, liabilities and payments read. Production and submitting a return are not done: HMRC's fraud-prevention headers cannot be given truthfully from here."
+docs: https://developer.service.hmrc.gov.uk/api-documentation/docs/api/service/vat-api/1.0
+hosts: [test-api.service.hmrc.gov.uk, test-www.tax.service.gov.uk]
+base_url: "https://test-api.service.hmrc.gov.uk"
+sign_in:
+  - id: hmrc_mtd_sandbox
+    label: Sign in at HMRC's sandbox (a test user)
+    oauth2:
+      authorize: https://test-www.tax.service.gov.uk/oauth/authorize
+      token: https://test-api.service.hmrc.gov.uk/oauth/token
+      scopes: ["read:vat"]
+    headers:
+      Authorization: "Bearer {{ credential.access_token }}"
+      Accept: "application/vnd.hmrc.1.0+json"
+error: "status >= 400 && type(value) == map && has(value.message) ? value.message + (has(value.code) ? ' (' + string(value.code) + ')' : '') : null"
+default_action: list_obligations
+actions:
+  list_obligations:
+    label: List VAT obligations
+    description: "The test business's VAT periods, each with its start, end and due dates, its period key, whether it is open (O) or fulfilled (F) and when the return was received. Dates are needed unless only open ones are asked for."
+    method: GET
+    path: "/organisations/vat/{{ input.vrn }}/obligations"
+    inputs:
+      - &vrn { name: vrn, label: "The VAT registration number of the test business (nine digits)", required: true }
+      - { name: from, label: "From this date (2026-01-01); needed unless status is O" }
+      - { name: to, label: "To this date (2026-12-31); needed unless status is O" }
+      - { name: status, label: "Only: O (open) or F (fulfilled)" }
+      - &scenario { name: test_scenario, label: "The sandbox scenario to play (such as QUARTERLY_NONE_MET), from the API page's test data" }
+    query:
+      from: "{{ input.from }}"
+      to: "{{ input.to }}"
+      status: "{{ input.status }}"
+    headers: &scenario_header { Gov-Test-Scenario: "{{ input.test_scenario }}" }
+    refuse: "has(input.status) && input.status == 'O' ? null : ((has(input.from) && input.from != null && input.from != '' && has(input.to) && input.to != null && input.to != '') ? null : 'give the dates from and to, or status O for the open obligations')"
+    items: value.obligations
+    output: { periodKey: text, start: text, end: text, due: text, status: text, received: text }
+  get_return:
+    label: Get a VAT return
+    description: "A submitted VAT return by its period key, with its nine boxes: VAT due on sales and on acquisitions, total VAT due, VAT reclaimed, the net amount, and the totals of sales, purchases, goods supplied and acquisitions."
+    method: GET
+    path: "/organisations/vat/{{ input.vrn }}/returns/{{ EncodeUrl(input.period_key) }}"
+    inputs:
+      - *vrn
+      - { name: period_key, label: "The period key from the obligation, such as 18A1", required: true }
+      - *scenario
+    headers: *scenario_header
+    output: { periodKey: text, vatDueSales: number, vatDueAcquisitions: number, totalVatDue: number, vatReclaimedCurrPeriod: number, netVatDue: number, totalValueSalesExVAT: number, totalValuePurchasesExVAT: number, totalValueGoodsSuppliedExVAT: number, totalAcquisitionsExVAT: number }
+  list_liabilities:
+    label: List VAT liabilities
+    description: "What the test business owes in VAT between two dates, each with its tax period, charge type, original and outstanding amounts and due date."
+    method: GET
+    path: "/organisations/vat/{{ input.vrn }}/liabilities"
+    inputs:
+      - *vrn
+      - { name: from, label: "From this date (2017-12-01 at the earliest)", required: true }
+      - { name: to, label: "To this date (today at the latest)", required: true }
+      - *scenario
+    query:
+      from: "{{ input.from }}"
+      to: "{{ input.to }}"
+    headers: *scenario_header
+    items: value.liabilities
+    output: { taxPeriod: record, type: text, originalAmount: number, outstandingAmount: number, due: text }
+  list_payments:
+    label: List VAT payments
+    description: "The VAT payments HMRC received from the test business between two dates, each with its amount and the day it was received."
+    method: GET
+    path: "/organisations/vat/{{ input.vrn }}/payments"
+    inputs:
+      - *vrn
+      - { name: from, label: "From this date (2017-12-01 at the earliest)", required: true }
+      - { name: to, label: "To this date (today at the latest)", required: true }
+      - *scenario
+    query:
+      from: "{{ input.from }}"
+      to: "{{ input.to }}"
+    headers: *scenario_header
+    items: value.payments
+    output: { amount: number, received: text }

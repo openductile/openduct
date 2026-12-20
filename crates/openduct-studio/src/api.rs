@@ -14,6 +14,7 @@ use crate::State;
 use crate::auth::{MAX_PASSWORD, MIN_PASSWORD, SESSION, hash_password, password_ok};
 use crate::http::{Answer, Call, json, problem};
 use crate::model::{Member, Role, SCHEMA, User, Workspace, member_key, new_id, now};
+use crate::two_factor::{BY_PASSWORD, BY_SSO};
 
 /// The session cookie's name.
 pub(crate) const COOKIE: &str = "openduct_session";
@@ -41,11 +42,18 @@ pub(crate) async fn route(state: &State, call: Call) -> Answer {
 async fn routed(state: &State, call: Call) -> Answer {
     match (&call.method, call.path.as_str()) {
         (&Method::GET, "/health") => json(StatusCode::OK, &json!({ "status": "ok" })),
+        // Signing in through an identity provider.
+        _ if let Some(answer) = crate::sign_in::route(state, &call).await => answer,
         (&Method::GET, "/api/status") => status(state).await,
         (&Method::POST, "/api/setup") => setup(state, &call).await,
         (&Method::POST, "/api/sign-in") => sign_in(state, &call).await,
         (&Method::POST, "/api/sign-out") => sign_out(state, &call).await,
         (&Method::POST, "/api/password") => password(state, &call).await,
+        _ if let Some(answer) = crate::two_factor::route(state, &call).await => answer, // two-factor sign-in
+        _ if let Some(answer) = crate::roles::route(state, &call).await => answer,      // custom roles
+        _ if let Some(answer) = crate::log_streams::route(state, &call).await => answer, // log streaming
+        _ if let Some(answer) = crate::policies::route(state, &call).await => answer,   // policies
+        _ if let Some(answer) = crate::security_report::route(state, &call).await => answer, // security report
         (&Method::GET, "/api/templates") => crate::templates::list(state, &call).await,
         (&Method::GET, "/api/apps") => crate::app_catalog::list(state, &call).await,
         (&Method::GET, "/api/runs") => crate::history::all_runs(state, &call).await,
@@ -67,6 +75,7 @@ async fn routed(state: &State, call: Call) -> Answer {
         _ if let Some(answer) = crate::installation::route(state, &call).await => answer, // installation
         _ if let Some(answer) = crate::workspaces::route(state, &call).await => answer,
         _ if let Some(answer) = crate::cicd::route(state, &call).await => answer, // developer CI/CD
+        _ if let Some(answer) = crate::testing::api::route(state, &call).await => answer, // testing safely
         _ if let Some(answer) = crate::api_tokens::route(state, &call).await => answer, // developer CI/CD
         _ if let Some(answer) = crate::public_api::route(state, &call).await => answer, // public API description
         _ if let Some(answer) = crate::embed::route(state, &call).await => answer,      // embedding
@@ -77,12 +86,17 @@ async fn routed(state: &State, call: Call) -> Answer {
         _ if let Some(answer) = crate::workflows::route(state, &call).await => answer,
         _ if let Some(answer) = crate::credentials::route(state, &call).await => answer,
         _ if let Some(answer) = crate::step_text::route(state, &call).await => answer, // a step as text
+        _ if let Some(answer) = crate::intake_play::route(state, &call).await => answer, // an intake played
+        _ if let Some(answer) = crate::credential_sharing::route(state, &call).await => answer, // credential sharing
         _ if let Some(answer) = crate::variables::route(state, &call).await => answer,
+        _ if let Some(answer) = crate::sends::route(state, &call).await => answer, // e-mail sent once, suppressed
         _ if let Some(answer) = crate::oauth::route(state, &call).await => answer,
         _ if let Some(answer) = crate::files::route(state, &call).await => answer,
         _ if let Some(answer) = crate::run_files::route(state, &call).await => answer, // files
+        _ if let Some(answer) = crate::file_links::api::route(state, &call).await => answer, // file links
         _ if let Some(answer) = crate::pipelines::route(state, &call).await => answer,
         _ if let Some(answer) = crate::mcp::route(state, &call).await => answer, // MCP
+        _ if let Some(answer) = crate::devices::route(state, &call).await => answer, // devices
         _ if let Some(answer) = crate::custom_apps::route(state, &call).await => answer, // app generator
         // forms-and-resume
         _ if let Some(answer) = crate::forms::route(state, &call).await => answer,
@@ -119,6 +133,8 @@ async fn status(state: &State) -> Answer {
             "version": env!("CARGO_PKG_VERSION"),
             "keeping": crate::keeping::shown(), // Keep nothing
             "password_sign_in": state.install.passwords(),
+            // Signing in through an identity provider: each provider's id, name and kind, for the sign-in page.
+            "providers": crate::sign_in::listed(state),
         }),
     )
 }
@@ -173,6 +189,9 @@ pub(crate) async fn new_user(email: &str, name: &str, password: &str, admin: boo
         created: now(),
         updated: now(),
         deleted: None,
+        links: Vec::new(),
+        two_factor: None,
+        two_factor_pending: None,
     })
 }
 
@@ -225,6 +244,7 @@ async fn setup(state: &State, call: &Call) -> Answer {
         updated: now(),
         deleted: None,
         alerts: Vec::new(),
+        two_factor_required: false,
     };
     let member = Member {
         schema: SCHEMA,
@@ -234,6 +254,7 @@ async fn setup(state: &State, call: &Call) -> Answer {
         added: now(),
         by: user.id.clone(),
         deleted: None,
+        custom_role: None,
     };
     let kept = async {
         state.model.workspaces.put(&workspace.id, &workspace).await?;
@@ -251,7 +272,7 @@ async fn setup(state: &State, call: &Call) -> Answer {
         email,
         "studio set up: the admin's account and a first workspace made"
     );
-    with_session(state, StatusCode::CREATED, &user).await
+    with_session(state, StatusCode::CREATED, &user, BY_PASSWORD).await
 }
 
 async fn sign_in(state: &State, call: &Call) -> Answer {
@@ -290,9 +311,17 @@ async fn sign_in(state: &State, call: &Call) -> Answer {
         .await
         .unwrap_or(false);
     match user {
+        // two-factor sign-in: the password was right; a code is still to come, with this ticket.
+        Some(user) if matches && user.two_factor.is_some() => json(
+            StatusCode::ACCEPTED,
+            &json!({
+                "two_factor": true,
+                "ticket": crate::two_factor::ticket(state, &user.email, user.generation, None),
+            }),
+        ),
         Some(user) if matches => {
             state.failures.succeeded(call.peer);
-            with_session(state, StatusCode::OK, &user).await
+            with_session(state, StatusCode::OK, &user, BY_PASSWORD).await
         }
         _ => {
             state.failures.failed(call.peer);
@@ -315,7 +344,12 @@ async fn sign_out(state: &State, call: &Call) -> Answer {
     if let Err(e) = state.model.users.put(&user.email.clone(), &user).await {
         return problem(StatusCode::SERVICE_UNAVAILABLE, &e);
     }
-    let mut answer = json(StatusCode::OK, &json!({ "signed_out": true }));
+    // Signed in through an identity provider that signs people out too: where the page sends them next.
+    let elsewhere = crate::sign_in::sign_out_at(state, &user).await;
+    let mut answer = json(
+        StatusCode::OK,
+        &json!({ "signed_out": true, "sign_out_at": elsewhere }),
+    );
     set_cookie(state, &mut answer, "", 0);
     answer
 }
@@ -325,7 +359,7 @@ async fn password(state: &State, call: &Call) -> Answer {
     if !state.install.passwords() {
         return problem(StatusCode::FORBIDDEN, crate::install::NO_PASSWORDS); // unattended setup
     }
-    let (mut user, _) = match changing(state, call).await {
+    let (mut user, cookie) = match changing(state, call).await {
         Ok(signed) => signed,
         Err(answer) => return answer,
     };
@@ -353,7 +387,8 @@ async fn password(state: &State, call: &Call) -> Answer {
     if let Err(e) = state.model.users.put(&user.email.clone(), &user).await {
         return problem(StatusCode::SERVICE_UNAVAILABLE, &e);
     }
-    with_session(state, StatusCode::OK, &user).await
+    let how = how_of(state, &cookie); // as this session was signed in
+    with_session(state, StatusCode::OK, &user, &how).await
 }
 
 /// The signed-in user, and the session's cookie value; a 401 answer if there is none.
@@ -367,12 +402,22 @@ pub(crate) async fn signed_in(state: &State, call: &Call) -> Result<(User, Strin
         // embedding: a framed session, for what only reads.
         return crate::embed::signed_in(state, call).await.ok_or_else(refused);
     };
-    let (email, generation) = state.keys.check(&cookie).ok_or_else(refused)?;
+    let (email, generation, bound) = state.keys.check_bound(&cookie).ok_or_else(refused)?;
+    // Signing in through a proxy: a session made for the identity a proxy passed on is good only on a request that
+    // carries that same identity - never on one without it, or with another's (sign_in/proxy).
+    if bound.is_some() && bound != call.proxy {
+        return Err(refused());
+    }
     let user = state.model.users.get(&email).await.ok_or_else(refused)?;
     if user.generation != generation || user.deleted.is_some() {
         return Err(refused());
     }
     Ok((user, cookie))
+}
+
+/// How a session was signed in (`password`, `code`, `sso`); empty for none (the admin token).
+pub(crate) fn how_of(state: &State, cookie: &str) -> String {
+    state.keys.read(cookie).map_or_else(String::new, |s| s.how)
 }
 
 /// As [`signed_in`], for a change: the session's token must come with it.
@@ -396,7 +441,17 @@ pub(crate) async fn changing(state: &State, call: &Call) -> Result<(User, String
 pub(crate) struct Access {
     pub user: User,
     pub workspace: Workspace,
+    /// The built-in role, or the one a custom role amounts to.
     pub role: Role,
+    /// The permissions of a custom role, when the person holds one (roles.rs).
+    pub custom: Option<Vec<crate::roles::Permission>>,
+}
+
+impl Access {
+    /// Whether the person may do `p` here.
+    pub(crate) fn may(&self, p: crate::roles::Permission) -> bool {
+        crate::roles::permissions_of(self.role, self.custom.as_deref()).contains(&p)
+    }
 }
 
 /// The signed-in user in the workspace the request names, if its role there is at least `need`; a change must carry
@@ -413,7 +468,7 @@ pub(crate) async fn access(state: &State, call: &Call, need: Role) -> Result<Acc
         return framed;
     }
     let change = call.method != Method::GET && call.method != Method::HEAD;
-    let (user, _) = if change {
+    let (user, cookie) = if change {
         changing(state, call).await?
     } else {
         signed_in(state, call).await?
@@ -426,7 +481,19 @@ pub(crate) async fn access(state: &State, call: &Call, need: Role) -> Result<Acc
     let Some((workspace, role)) = found else {
         return Err(problem(StatusCode::NOT_FOUND, "no such workspace"));
     };
-    if role < need {
+    // two-factor sign-in: a workspace that requires it is open only to a session signed in with it.
+    crate::two_factor::open_to(state, &cookie, &workspace)?;
+    // custom roles: what the request takes is in the role's permissions.
+    let custom = crate::roles::custom_permissions(state, &user, &workspace.id).await;
+    let role = custom.as_deref().map_or(role, crate::roles::level);
+    if let Some(permissions) = &custom {
+        if !crate::roles::allows(permissions, &call.method, &call.path, need) {
+            return Err(problem(
+                StatusCode::FORBIDDEN,
+                "your role in the workspace does not allow this",
+            ));
+        }
+    } else if role < need {
         let what = match need {
             Role::Admin => "an admin's",
             Role::Editor => "an editor's",
@@ -441,36 +508,111 @@ pub(crate) async fn access(state: &State, call: &Call, need: Role) -> Result<Acc
         user,
         workspace,
         role,
+        custom,
     })
 }
 
 async fn session_body(state: &State, user: &User, cookie: &str) -> Value {
-    let workspaces: Vec<Value> = state
-        .model
-        .workspaces_of(user)
-        .await
-        .into_iter()
-        .map(|(w, role)| json!({ "id": w.id, "name": w.name, "role": role }))
-        .collect();
+    let mut workspaces: Vec<Value> = Vec::new();
+    for (w, role) in state.model.workspaces_of(user).await {
+        // custom roles: what the person may do there, for the page to offer only that.
+        let custom = crate::roles::custom_permissions(state, user, &w.id).await;
+        let role = custom.as_deref().map_or(role, crate::roles::level);
+        let permissions = crate::roles::permissions_of(role, custom.as_deref());
+        workspaces.push(json!({
+            "id": w.id, "name": w.name, "role": role, "two_factor_required": w.two_factor_required,
+            "permissions": permissions, "custom_role": custom.is_some(),
+        }));
+    }
     json!({
-        "account": { "id": user.id, "email": user.email, "name": user.name, "admin": user.admin },
+        "account": {
+            "id": user.id, "email": user.email, "name": user.name, "admin": user.admin,
+            // two-factor sign-in
+            "two_factor": user.two_factor.is_some(),
+            "recovery_codes_left": user.two_factor.as_ref().map(|t| t.recovery.len()),
+            "signed_in_with": how_of(state, cookie),
+            "password": !user.password.is_empty(),
+            // A directory's (LDAP) account: its user name and password there confirm a change to its sign-in.
+            "directory": user.password.is_empty() && crate::sign_in::directory_session(state, user).is_some(),
+        },
         "workspaces": workspaces,
         "csrf": state.keys.csrf(cookie),
         "keeping": crate::keeping::shown(), // Keep nothing
     })
 }
 
-async fn with_session(state: &State, status: StatusCode, user: &User) -> Answer {
-    let cookie = state.keys.session(&user.email, user.generation);
-    let mut answer = json(status, &session_body(state, user, &cookie).await);
-    set_cookie(state, &mut answer, &cookie, SESSION.as_secs());
+/// A new session for `user`, signed in `how` (`password`, `code`: two_factor.rs), as the answer.
+pub(crate) async fn with_session(state: &State, status: StatusCode, user: &User, how: &str) -> Answer {
+    with_session_and(state, status, user, (SESSION, how), Value::Null).await
+}
+
+/// A new session for `user` lasting `lasts`, signed in `how` (a directory's sign-in, a code after it), as the
+/// answer.
+pub(crate) async fn with_session_for(
+    state: &State,
+    status: StatusCode,
+    user: &User,
+    lasts: std::time::Duration,
+    how: &str,
+) -> Answer {
+    with_session_and(state, status, user, (lasts, how), Value::Null).await
+}
+
+/// A session for `user` lasting as long and signed in as `(lasts, how)` say, with `more` (an object) in the answer
+/// beside it (new recovery codes, shown once).
+pub(crate) async fn with_session_and(
+    state: &State,
+    status: StatusCode,
+    user: &User,
+    (lasts, how): (std::time::Duration, &str),
+    more: Value,
+) -> Answer {
+    let cookie = state.keys.session_for(&user.email, user.generation, lasts, how);
+    let mut body = session_body(state, user, &cookie).await;
+    if let (Some(fields), Value::Object(more)) = (body.as_object_mut(), more) {
+        fields.extend(more);
+    }
+    let mut answer = json(status, &body);
+    set_cookie(state, &mut answer, &cookie, lasts.as_secs());
     answer
 }
 
-fn set_cookie(state: &State, answer: &mut Answer, value: &str, max_age: u64) {
+/// The `Set-Cookie` of a session for `user` through an identity provider, lasting `lasts`: for an answer that sends
+/// the browser on.
+pub(crate) fn session_cookie(state: &State, user: &User, lasts: std::time::Duration) -> String {
+    let cookie = state
+        .keys
+        .session_for(&user.email, user.generation, lasts, BY_SSO);
+    cookie_text(state, &cookie, lasts.as_secs())
+}
+
+/// A session for `user` lasting `lasts`, made for the proxy's identity `bound` (sign_in/proxy): its value, and the
+/// `Set-Cookie` that gives it to the browser.
+pub(crate) fn bound_session(
+    state: &State,
+    user: &User,
+    lasts: std::time::Duration,
+    bound: &str,
+) -> (String, String) {
+    let value = state
+        .keys
+        .session_bound(&user.email, user.generation, lasts, bound, BY_SSO);
+    let text = cookie_text(state, &value, lasts.as_secs());
+    (value, text)
+}
+
+/// The `Set-Cookie` that takes the session cookie away.
+pub(crate) fn cleared_session(state: &State) -> String {
+    cookie_text(state, "", 0)
+}
+
+fn cookie_text(state: &State, value: &str, max_age: u64) -> String {
     let secure = if state.secure_cookies { "; Secure" } else { "" };
-    let cookie = format!("{COOKIE}={value}; HttpOnly; SameSite=Strict; Path=/; Max-Age={max_age}{secure}");
-    if let Ok(v) = HeaderValue::from_str(&cookie) {
+    format!("{COOKIE}={value}; HttpOnly; SameSite=Strict; Path=/; Max-Age={max_age}{secure}")
+}
+
+fn set_cookie(state: &State, answer: &mut Answer, value: &str, max_age: u64) {
+    if let Ok(v) = HeaderValue::from_str(&cookie_text(state, value, max_age)) {
         answer.headers_mut().insert(header::SET_COOKIE, v);
     }
 }

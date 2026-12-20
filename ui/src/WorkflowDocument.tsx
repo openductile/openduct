@@ -11,6 +11,7 @@ import type { Definition, Step } from "./api";
 import { KINDS, kindOf } from "./Steps";
 import { summaryOf, triggerSummary } from "./flow/look";
 import { branchesOf } from "./flow/layout";
+import { triggersOf } from "./triggers"; // several triggers
 import { Sym } from "./Sym";
 import "./workflowDocument.css";
 
@@ -115,7 +116,8 @@ export function WorkflowDocument(props: { of: DocumentOf; onClose: () => void })
       window.removeEventListener("keydown", key);
     };
   }, [d.name]);
-  const trigger = triggerSummary(d.trigger);
+  // Its trigger, or each of several by name.
+  const triggers = triggersOf(d).map((t) => ({ name: t.name, ...triggerSummary(t.trigger) }));
   const settings = settingsOf(d);
   const notes = (d.notes ?? []).filter((n) => n.text.trim());
   const made = new Date();
@@ -158,9 +160,12 @@ export function WorkflowDocument(props: { of: DocumentOf; onClose: () => void })
         </header>
         <section>
           <h2>What starts it</h2>
-          <p>
-            <b>{TRIGGER_WORDS[trigger.kind] ?? kindWords(trigger.kind)}</b>: {trigger.line}
-          </p>
+          {triggers.length > 1 && <p className="doc-fine">Any of its {triggers.length} triggers: each run starts from the one that fired, and says which in trigger.name.</p>}
+          {triggers.map((trigger, i) => (
+            <p key={i}>
+              {trigger.name && <code>{trigger.name}</code>} <b>{TRIGGER_WORDS[trigger.kind] ?? kindWords(trigger.kind)}</b>: {trigger.line}
+            </p>
+          ))}
         </section>
         <section>
           <h2>What it does</h2>

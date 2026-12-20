@@ -40,11 +40,11 @@ own message.
 
 - **A lead added or changed** (`lead_event`): each lead Lofty reports created, updated or deleted (created only, unless
   the workflow names others), with its id, what happened and when; read the lead with **Get a lead**. Turning the
-  workflow on subscribes it to Lofty's Lead Info events (`POST /v1.0/webhook`, list 2) with an `X-OpenDuct-Token`
-  header carrying a secret of the workflow's own, which each delivery is checked against; turning it off deletes the
-  subscription. By default Lofty sends the leads assigned to the key's user (and all, for a company owner or admin);
-  **every lead the user manages** asks for its ownership-based delivery. Lofty also signs deliveries in its own way
-  (Standard Webhooks); that signature is not checked here, the header is.
+  workflow on subscribes it to Lofty's Lead Info events (`POST /v1.0/webhook`, list 2) and keeps the signing secret
+  Lofty answers with, once; each delivery's signature (Standard Webhooks) is checked against it, so a changed body,
+  an old delivery or another sender is refused. Turning it off deletes the subscription. By default Lofty sends the
+  leads assigned to the key's user (and all, for a company owner or admin); **every lead the user manages** asks for
+  its ownership-based delivery.
 
 ## Not done
 

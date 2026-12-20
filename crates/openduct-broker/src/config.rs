@@ -46,7 +46,8 @@ pub struct BrokerConfig {
     /// The shortest and longest session a consumer group member may ask for.
     pub group_min_session_timeout: Duration,
     pub group_max_session_timeout: Duration,
-    /// How often retention is enforced.
+    /// How often retention is enforced (and compaction done). Zero: never - nothing is removed by age or
+    /// compacted, as in a restore's test copy, which keeps the backup as it was.
     pub retention_check_interval: Duration,
     /// How long a transaction may stay open on a partition before the partition's leader aborts it itself: longer
     /// than any transaction's timeout, so only one no coordinator will end (its producer never told one of this

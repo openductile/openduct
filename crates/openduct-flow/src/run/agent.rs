@@ -12,8 +12,10 @@ use openduct_expr::{Env, Value};
 use serde_json::Value as Json;
 
 use super::pause::Mode;
+use super::tables::agent_tool::{OpenTable, TableActionTool};
 use super::{Done, Run};
 use crate::agent::a2a::A2aTool;
+use crate::agent::kits::devices::{DeviceTool, DeviceTools};
 use crate::agent::kits::{McpServerTools, McpTool, ThinkTool};
 use crate::agent::park::{self, Approvals, Resumed};
 use crate::agent::{Agent, Pending, Tool, ToolKind, ToolSpec, Turned};
@@ -48,13 +50,22 @@ impl StepTool<'_, '_> {
         if let Some(handed) = handed {
             scope.push((HANDED.to_owned(), Value::from_json(handed)));
         }
-        // Tried again, as its `retry` says, before the model is told it failed - and then told how often.
+        // Tried again, as its `retry` says, before the model is told it failed - and then told how often. Not a call
+        // whose request changes something and may have arrived, unless a repeat of it is safe: the model is told it
+        // may have arrived. What its requests came to is the agent step's too.
         let mut wait = step.retry_wait;
         let mut attempt = 1;
+        let protected = self.run.repeat_safe(step);
         let done = loop {
-            match self.run.once(step, &scope).await {
+            let watch = crate::delivery::Watch::default();
+            let tried = crate::delivery::watched(&watch, self.run.once(step, &scope)).await;
+            let sent = watch.outcome();
+            if let Some(sent) = sent {
+                crate::delivery::note(sent);
+            }
+            match tried {
                 Ok(done) => break done,
-                Err(error) if attempt < step.attempts && super::not_again::worth_again(&error) => {
+                Err(error) if attempt < step.attempts && crate::delivery::again(&error, sent, protected) => {
                     tracing::debug!(
                         tool = step.name,
                         attempt,
@@ -65,8 +76,15 @@ impl StepTool<'_, '_> {
                     wait = wait.saturating_mul(2).min(MAX_RETRY_WAIT);
                     attempt += 1;
                 }
-                Err(error) if attempt > 1 => return Err(format!("{error} (tried {attempt} times)")),
-                Err(error) => return Err(error),
+                Err(error) => {
+                    let held_back = attempt < step.attempts && super::worth_again(&error);
+                    let error = crate::delivery::said(sent, error, held_back);
+                    return Err(if attempt > 1 {
+                        format!("{error} (tried {attempt} times)")
+                    } else {
+                        error
+                    });
+                }
             }
         };
         match done {
@@ -229,6 +247,13 @@ impl Run<'_> {
             }
             (None, _) => None,
         };
+        // A data table the model uses itself: read now, for the columns its actions' arguments are made from.
+        let mut tables = Vec::new();
+        for def in &agent.tools {
+            if let ToolKind::Table(table) = &def.does {
+                tables.push(OpenTable::open(self.effects, &def.spec, table, env).await?);
+            }
+        }
         let mut tools: Vec<Box<dyn Tool + '_>> = Vec::with_capacity(agent.tools.len());
         // browser: each browse tool's session lasts the step, and is closed when the step is over.
         let mut browsers = Vec::new();
@@ -242,6 +267,13 @@ impl Run<'_> {
                     start,
                     self.workflow,
                 ));
+            }
+        }
+        // Devices on Device Connect: two tools each, the server reached at the first call.
+        let mut device_kits = Vec::new();
+        for def in &agent.tools {
+            if let ToolKind::Devices(devices) = &def.does {
+                device_kits.push(DeviceTools::open(self.effects, devices)?);
             }
         }
         // An MCP server's tools: listed now, each server one session for the step's turns.
@@ -275,13 +307,17 @@ impl Run<'_> {
                         handoff: def.handoff,
                     }));
                 }
-                ToolKind::Browse(_) | ToolKind::McpServer(_) => {} // made above
+                ToolKind::Browse(_) | ToolKind::McpServer(_) | ToolKind::Table(_) | ToolKind::Devices(_) => {} // made above
             }
         }
         let served: Vec<McpTool<'_, '_>> = servers.iter().flat_map(McpServerTools::tools).collect();
+        let devices: Vec<DeviceTool<'_, '_>> = device_kits.iter().flat_map(DeviceTools::tools).collect();
+        let tabled: Vec<TableActionTool<'_, '_>> = tables.iter().flat_map(OpenTable::tools).collect();
         let mut tools: Vec<&dyn Tool> = tools.iter().map(AsRef::as_ref).collect();
+        tools.extend(tabled.iter().map(|t| t as &dyn Tool));
         tools.extend(browsers.iter().map(|b| b as &dyn Tool)); // browser
         tools.extend(served.iter().map(|t| t as &dyn Tool));
+        tools.extend(devices.iter().map(|t| t as &dyn Tool));
         let names: Vec<&str> = tools.iter().map(|t| t.spec().name.as_str()).collect();
         crate::agent::kits::check_names(&names)?;
         let scope_key = format!("{}/{}", self.workflow, step.name);
@@ -315,6 +351,7 @@ impl Run<'_> {
             crate::agent::converse(self.effects, agent, env, &tools, &scope_key, &hooks, approvals).await;
         drop(tools);
         drop(served);
+        drop(tabled);
         for browser in &browsers {
             browser.close().await; // browser
         }
@@ -323,31 +360,16 @@ impl Run<'_> {
         }
         let answer = match answer? {
             Turned::Answer(answer) => answer,
-            Turned::Parked(parked) => {
+            Turned::Parked(mut parked) => {
                 let (Some(wait), Some(token)) = (&agent.approve_wait, self.segment.token(&step.name)) else {
                     return Err("this step has no address to wait at".to_owned());
                 };
-                let shown = park::shown(wait, env, &parked.asked)?;
-                // send and wait in a messenger: the call asked there too, with its page's address, before the run waits.
-                let sent = match &wait.via {
-                    Some(via) => {
-                        let link = self
-                            .segment
-                            .links
-                            .get(&step.name)
-                            .map(crate::template::as_text)
-                            .unwrap_or_default();
-                        let answer = crate::messenger_wait::send(
-                            self.effects,
-                            &self.files,
-                            via,
-                            &shown.notice,
-                            &link,
-                            env,
-                        )
-                        .await?;
-                        Some(serde_json::from_str::<Json>(&answer.to_json()).unwrap_or(Json::Null))
-                    }
+                let mut shown = park::shown(wait, env, &parked.asked)?;
+                parked.held.shown = crate::messenger_wait::show::named(&wait.show);
+                // send and wait in a messenger: the call asked there too - with its page's address, or answered in
+                // the chat - before the run waits.
+                let asked = match &wait.via {
+                    Some(via) => Some(self.ask_in(&step.name, via, &mut shown, env).await?),
                     None => None,
                 };
                 return Ok(Done::Pause(Box::new(park::waiting(
@@ -355,7 +377,7 @@ impl Run<'_> {
                     token,
                     wait,
                     &shown.page,
-                    sent,
+                    asked.unzip(),
                     &parked,
                 )?)));
             }
@@ -368,5 +390,43 @@ impl Run<'_> {
             }
             _ => Ok(Done::Value(answer)),
         }
+    }
+
+    /// An agent's call asked in a messenger (`approve.via`): what it answered, and how it was asked - whose message
+    /// started the run, when it is answered in the chat the run came from.
+    async fn ask_in(
+        &self,
+        step: &str,
+        via: &crate::messenger_wait::Via,
+        shown: &mut park::Shown,
+        env: &openduct_expr::Env<'_>,
+    ) -> Result<(Json, Box<crate::messenger_wait::Asked>), String> {
+        let link = self
+            .segment
+            .links
+            .get(step)
+            .map(crate::template::as_text)
+            .unwrap_or_default();
+        // An agent's question carries no file: `via.files` is an approval step's.
+        let asking = crate::messenger_wait::Asking {
+            link: &link,
+            workflow: self.workflow,
+            step,
+            until_ms: 0,
+        };
+        let (m, answer) =
+            crate::messenger_wait::ask(self.effects, &self.files, via, &shown.notice, &asking, env).await?;
+        let run = (
+            &serde_json::from_str::<Json>(&self.event.value.to_json()).unwrap_or(Json::Null),
+            &serde_json::from_str::<Json>(&self.event.details.to_json()).unwrap_or(Json::Null),
+        );
+        let requester =
+            crate::messenger_wait::in_chat::requester(via, &m.to, run, shown.page.approval.as_mut());
+        let zone = crate::working_hours::Hours::of(&self.vars).map_or(chrono_tz::Tz::UTC, |h| h.zone());
+        let mut asked =
+            crate::messenger_wait::remind::asked(Some(via), Some(&m), "approval", zone, Vec::new());
+        asked.requester = requester;
+        let sent = serde_json::from_str::<Json>(&answer.to_json()).unwrap_or(Json::Null);
+        Ok((sent, Box::new(asked)))
     }
 }

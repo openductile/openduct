@@ -2,7 +2,7 @@
 
 Written by `tests/function_checks.rs`.
 
-**61 of 68 answered as the file says.**
+**64 of 71 answered as the file says.**
 
 - errorsAskedAbout#1: =ISERROR(ERROR("no")) -> Err("OpenDuct does not have ISERROR yet\n  ISERROR(ERROR(\"no\"))\n  ^")
 - errorsAskedAbout#2: =ISERROR(LN(0)) -> Err("OpenDuct does not have ISERROR yet\n  ISERROR(LN(0))\n  ^")

@@ -35,29 +35,39 @@ impl Run<'_> {
                 message: &self.event.details,
                 names: &names,
             };
-            match crate::masking::counted(&tally, crate::ai_steps::run(ai, self.effects, &env, &self.files))
-                .await
-            {
+            // What its requests came to: a model asked only reads, and is asked again as its `retry` says.
+            let watch = crate::delivery::Watch::default();
+            let asked = crate::ai_steps::run(ai, self.effects, &env, &self.files);
+            let tried = crate::masking::counted(&tally, crate::delivery::watched(&watch, asked)).await;
+            let sent = watch.outcome();
+            match tried {
                 Ok(did) => break Ok(did),
-                Err(error) if attempt < step.attempts && super::not_again::worth_again(&error) => {
+                Err(error) if attempt < step.attempts && crate::delivery::again(&error, sent, false) => {
                     tracing::debug!(step = step.name, attempt, error, "a step failed: trying again");
                     tokio::time::sleep(wait).await;
                     wait = wait.saturating_mul(2).min(Duration::from_secs(300));
                 }
-                Err(error) => break Err(error),
+                Err(error) => break Err((error, sent)),
             }
         };
         let did = match did {
             Ok(did) => did,
-            Err(error) => {
-                let result = Value::from_json(&json!({ "error": error }));
+            Err((error, sent)) => {
+                let failure = crate::delivery::Failure::of(sent, false);
+                let mut result = json!({ "error": error });
+                if let Some(fields) = result.as_object_mut() {
+                    fields.extend(crate::delivery::Failure::fields(failure));
+                }
                 self.record(
                     step,
                     attempt,
                     millis(started.elapsed()),
-                    result,
+                    Value::from_json(&result),
                     Some(error.clone()),
                 );
+                if let Some(last) = self.records.last_mut() {
+                    last.failure = failure;
+                }
                 self.put_masked(step, from, &tally);
                 return if step.continue_on_error {
                     Ok(Flow::Next)

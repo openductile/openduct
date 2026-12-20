@@ -3,11 +3,14 @@
 
 //! A test run's web step: nothing is fetched. A sample page of OpenDuct's own stands in for the address asked - read
 //! by the same code a real page is, at that address - so the steps after it see the shape a real run gives them: a
-//! page's fields, a crawl's pages, a sitemap's addresses, a feed's items. Each answer says it is a sample.
+//! page's fields, a table's rows, a crawl's pages, a sitemap's addresses, a feed's items. Each answer says it is a
+//! sample.
 
 use reqwest::Url;
 use serde_json::{Value as Json, json};
 
+use super::page::Part;
+use super::tables::Which;
 use super::{Action, WebStep, fetch, page_answer, sitemap_value};
 use crate::files::RunFiles;
 use crate::run::Effects;
@@ -21,7 +24,10 @@ const PAGE: &str = "<!doctype html><html lang=\"en\"><head><title>A sample page<
 <nav><a href=\"/\">Home</a> <a href=\"/about\">About</a></nav><main><h1>A sample page</h1>\
 <p>A test run fetches nothing: this page stands in for the one asked for. A preview, or a run, reads the page \
 itself.</p><h2>A section</h2><p>Its text, with <a href=\"/more\">a link</a> and a picture.</p>\
-<img src=\"/picture.png\" alt=\"A picture\"></main><footer>Its footer</footer></body></html>";
+<img src=\"/picture.png\" alt=\"A picture\"><h2>A table</h2><table><thead><tr><th>Item</th><th>Price</th>\
+<th>In stock</th></tr></thead><tbody><tr><td><a href=\"/items/cap\">Cap</a></td><td>24.00</td><td>yes</td></tr>\
+<tr><td><a href=\"/items/tote\">Tote</a></td><td>18.50</td><td>no</td></tr></tbody></table></main>\
+<footer>Its footer</footer></body></html>";
 
 const FEED: &str = "<?xml version=\"1.0\"?><rss version=\"2.0\"><channel><title>A sample feed</title>\
 <link>/</link><item><title>The newer item</title><link>/items/2</link><guid>sample-2</guid>\
@@ -63,6 +69,18 @@ pub(crate) async fn answer(
     let origin = at.origin().ascii_serialization();
     Ok(marked(match step.action {
         Action::Fetch | Action::Select => page_answer(effects, files, step, &got(at)).await?,
+        Action::Tables => {
+            // The sample's table, whichever the step looks for: the steps after it see the shape they will get.
+            let mut shown = step.clone();
+            shown.part = Part::Main;
+            if let Some(t) = shown.tables.as_mut() {
+                t.caption = None;
+                if t.which != Which::All {
+                    t.which = Which::Nth(1);
+                }
+            }
+            page_answer(effects, files, &shown, &got(at)).await?
+        }
         Action::Crawl => {
             let page = super::page::Page::parse(PAGE, false);
             let mut value = super::page_value(

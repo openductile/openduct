@@ -1,0 +1,105 @@
+format: 2
+name: Bounces and complaints kept off the list, with a weekly digest
+description: >-
+  Each delivery event of your Postmark message streams - a bounce, a spam complaint, an unsubscribe, a delivery -
+  keeps the workspace's suppression list: a hard bounce, a complaint and an unsubscribe put the address on it at once,
+  and three soft bounces in a row do, so no e-mail step of the workspace sends to it again. A bounce or a complaint
+  also marks the person's HubSpot contact (a contact property you make, email_bounced), unless the first step says
+  your CRM is none.
+  Every Monday morning a digest goes out: for each stream, last week's deliveries, bounces and complaints and their
+  rates, with a warning above the limits set in the first step. The limits start at what Amazon SES's sending review
+  FAQ asks for (bounces below 2%, complaints below 0.1%, read 2026-12-14) - Google's sender guidelines also ask to keep
+  spam complaints below 0.10% and never reach 0.30%. Nothing is sent to a model. Needs: a Postmark credential called
+  postmark (with its webhook token, and the stream's webhook made in Postmark with the header X-OpenDuct-Token), a
+  HubSpot credential called hubspot (or the CRM setting none), and a data table called email_events with the text
+  columns stream and event and the date-and-time column at.
+category: Operations
+triggers:
+  # Each delivery event of a stream, as Postmark posts it to the workflow's address.
+  - name: events
+    postmark: { when: delivery_event, credential: postmark }
+    # What a test of it runs on: a hard bounce as the trigger gives it.
+    sample:
+      event: bounced
+      to: bo@customer.example
+      message_id: 883953f4-6105-42a2-a16a-77a8eac79483
+      provider: postmark
+      stream: outbound
+      reason: HardBounce
+      at: "2026-12-14T10:00:00Z"
+      record: { RecordType: Bounce, Type: HardBounce, Email: bo@customer.example, MessageStream: outbound }
+  # The digest: every Monday morning.
+  - name: weekly
+    schedule: { every: week, on: [monday], at: "08:00", timezone: Europe/Berlin }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: your CRM (hubspot or none), who the digest goes to and from, and the limits a
+      # week's rates are warned above, in percent.
+      crm: '{{ "hubspot" }}'
+      digest_to: '{{ "ops@harbourworks.example" }}'
+      digest_from: '{{ "Harbour Works <reports@mail.harbourworks.example>" }}'
+      bounce_limit: "{{ 2 }}"
+      complaint_limit: "{{ 0.1 }}"
+  - name: what
+    switch:
+      cases:
+        - label: a delivery event
+          when: '{{ trigger.name = "events" }}'
+          steps:
+            # The suppression list kept: listed at once, or soft bounces counted.
+            - name: listed
+              suppression: { event: "{{ value }}", soft_bounces: 3 }
+            - name: counted
+              table:
+                name: email_events
+                action: insert
+                row: { stream: '{{ Coalesce(value.stream, "") }}', event: "{{ value.event }}", at: "{{ Now() }}" }
+            # A hard bounce or a complaint marks the contact in the CRM.
+            - where: '{{ And(steps.settings.crm = "hubspot", Or(value.event = "bounced", value.event = "complained")) }}'
+            - name: contact
+              hubspot: { action: find_contact, credential: hubspot, email: "{{ Lower(value.to) }}" }
+            - where: "{{ CountRows(Coalesce(steps.contact, [])) > 0 }}"
+            - name: marked
+              hubspot:
+                action: update_contact
+                credential: hubspot
+                contact_id: "{{ First(steps.contact).id }}"
+                properties: { email_bounced: "true" }
+        - label: the weekly digest
+          when: '{{ trigger.name = "weekly" }}'
+          steps:
+            - name: week
+              table: { name: email_events, action: get, where: '{{ row.at >= DateAdd(Now(), -7, "days") }}', limit: 10000 }
+            - name: streams
+              set:
+                each: >-
+                  {{ ForAll(Distinct(ForAll(Coalesce(steps.week, []) As r, r.stream)) As s,
+                  { stream: If(s = "", "(no stream)", s),
+                    delivered: CountRows(Filter(steps.week As r, And(r.stream = s, r.event = "delivered"))),
+                    bounced: CountRows(Filter(steps.week As r, And(r.stream = s, r.event = "bounced"))),
+                    complained: CountRows(Filter(steps.week As r, And(r.stream = s, r.event = "complained"))) }) }}
+            - name: rates
+              set:
+                lines: >-
+                  {{ Concat(ForAll(steps.streams.each As s,
+                  s.stream & ": " & s.delivered & " delivered, " & s.bounced & " bounced ("
+                  & Round(100 * s.bounced / Max(1, s.delivered + s.bounced), 2) & "%), " & s.complained
+                  & " complaints (" & Round(100 * s.complained / Max(1, s.delivered), 3) & "%)"
+                  & If(Or(100 * s.bounced / Max(1, s.delivered + s.bounced) > steps.settings.bounce_limit,
+                  100 * s.complained / Max(1, s.delivered) > steps.settings.complaint_limit),
+                  " - ABOVE THE LIMIT: look at where these addresses came from", "")), Value, Char(10)) }}
+            - name: digest
+              email:
+                credential: postmark
+                via: postmark
+                from: "{{ steps.settings.digest_from }}"
+                to: "{{ steps.settings.digest_to }}"
+                subject: "E-mail last week: bounces and complaints"
+                text: >-
+                  {{ If(IsBlank(steps.rates.lines), "No delivery events came last week.",
+                  "Last week, by stream:" & Char(10) & steps.rates.lines) }}
+              retry: { attempts: 3, wait: 1m }
+            # Events older than five weeks are let go of.
+            - name: tidied
+              table: { name: email_events, action: delete, where: '{{ row.at < DateAdd(Now(), -35, "days") }}' }

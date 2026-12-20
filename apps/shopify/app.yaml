@@ -7,7 +7,9 @@ category: commerce
 description: Orders and customers of a Shopify store.
 docs: https://shopify.dev/docs/api/admin-rest
 hosts: ["*.myshopify.com"]
-base_url: "https://{{ credential.shop }}.myshopify.com/admin/api/2025-01"
+# Admin API 2026-10, the newest stable version (shopify.dev/docs/api/usage/versioning, read 2026-12-16: supported to
+# 2027-10-16). A version past its support is answered as the oldest one still served (X-Shopify-API-Version).
+base_url: "https://{{ credential.shop }}.myshopify.com/admin/api/2026-10"
 sign_in:
   - id: shopify
     label: "A custom app's Admin API access token"
@@ -112,13 +114,13 @@ actions:
     output: { deletedId: text, userErrors: list }
   list_products:
     label: List products
-    description: The store's products, the most recently changed first - each with its title, its description as plain text, vendor, type, tags, status, price range, address in the online store and main picture; every page. A search narrows them, as the admin's search does (status:active, updated_at:>2026-11-01T00:00:00Z, or words).
+    description: The store's products, the most recently changed first - each with its title, its description as plain text, vendor, type, tags, status, price range, address in the online store and main picture; every page. A search narrows them, as the admin's search does (status:active, updated_at:>=2026-11-01T00:00:00Z, or words).
     method: POST
     path: /graphql.json
     page_in: body
     inputs:
       - name: search
-        label: 'Which (all when empty): status:active, updated_at:>2026-11-01T00:00:00Z, or words'
+        label: 'Which (all when empty): status:active, updated_at:>=2026-11-01T00:00:00Z, or words'
     send:
       query: "query($q: String, $after: String) { products(first: 100, after: $after, query: $q, sortKey: UPDATED_AT, reverse: true) { nodes { id title handle description vendor productType tags status updatedAt onlineStoreUrl priceRangeV2 { minVariantPrice { amount currencyCode } maxVariantPrice { amount currencyCode } } featuredMedia { preview { image { url } } } } pageInfo { hasNextPage endCursor } } }"
       variables: { q: "{{ input.search }}", after: "{{ page.extensions.after }}" }
@@ -144,13 +146,13 @@ actions:
     description: >-
       The store's variants - each size or colour a product comes in - with SKU, price, compare-at price, the quantity
       that can be sold, whether it may be sold when none is left, and whether it is for sale now, with its product's
-      title and status; every page. A search narrows them (sku:ARC-BRASS-01, updated_at:>2026-12-01T00:00:00Z).
+      title and status; every page. A search narrows them (sku:ARC-BRASS-01, updated_at:>=2026-12-01T00:00:00Z).
       Needs read_products.
     method: POST
     path: /graphql.json
     page_in: body
     inputs:
-      - { name: search, label: "Which (all when empty): sku:ARC-BRASS-01, updated_at:>2026-12-01T00:00:00Z, or words" }
+      - { name: search, label: "Which (all when empty): sku:ARC-BRASS-01, updated_at:>=2026-12-01T00:00:00Z, or words" }
     send:
       query: "query($q: String, $after: String) { productVariants(first: 100, after: $after, query: $q) { nodes { id sku title price compareAtPrice inventoryQuantity inventoryPolicy availableForSale updatedAt product { id title status } } pageInfo { hasNextPage endCursor } } }"
       variables: { q: "{{ input.search }}", after: "{{ page.extensions.after }}" }
@@ -203,7 +205,7 @@ actions:
     path: /shopify_payments/payouts.json
     inputs:
       - { name: since, label: "From this day on (2026-11-01)" }
-      - { name: status, label: "Only these: scheduled, in_transit, paid, failed or canceled" }
+      - { name: status, label: "Only these: scheduled (in transit is scheduled since 2025-04), paid, failed or canceled" }
     query: { date_min: "{{ input.since }}", status: "{{ input.status }}", limit: "250" }
     items: value.payouts
     next: links.next
@@ -241,11 +243,17 @@ actions:
       - { name: gateway, label: "That payment's gateway (from the same lookup)", required: true }
       - { name: note, label: "Why (kept on the order)" }
       - { name: notify, label: "E-mail the customer (true when empty)", kind: boolean }
+      - name: key
+        label: "A key of this refund's own, such as the request's id: Shopify makes a refund once for one key (a new one when empty)"
+        description: >-
+          Shopify asks every refund for an idempotency key (the @idempotent directive, required since API version
+          2026-04): a refund sent again with the same key is not made twice.
     send:
       query: >-
-        mutation($input: RefundInput!) { refundCreate(input: $input) { refund { id createdAt totalRefundedSet {
-        shopMoney { amount currencyCode } } } userErrors { field message } } }
+        mutation($input: RefundInput!, $key: String!) { refundCreate(input: $input) @idempotent(key: $key) { refund {
+        id createdAt totalRefundedSet { shopMoney { amount currencyCode } } } userErrors { field message } } }
       variables:
+        key: "{{ If(IsBlank(input.key), Guid(), Text(input.key)) }}"
         input:
           orderId: "{{ input.order_id }}"
           note: "{{ input.note }}"
@@ -336,10 +344,13 @@ actions:
     inputs:
       - { name: customer_id, label: "The customer's id (gid://shopify/Customer/..., or the number)", required: true }
     send:
-      query: 'query($id: ID!) { customer(id: $id) { id email firstName lastName numberOfOrders amountSpent { amount currencyCode } tags createdAt } }'
+      query: 'query($id: ID!) { customer(id: $id) { id defaultEmailAddress { emailAddress } firstName lastName numberOfOrders amountSpent { amount currencyCode } tags createdAt } }'
       variables:
         id: '{{ If(StartsWith(Text(input.customer_id), "gid://"), Text(input.customer_id), "gid://shopify/Customer/" & Text(input.customer_id)) }}'
-    result: value.data.customer
+    # Customer.email is deprecated: its address is defaultEmailAddress's (since 2025-04), given as email.
+    result: >-
+      value.data.customer == null ? null : merge(value.data.customer, {'email': value.data.customer.defaultEmailAddress
+      == null ? null : value.data.customer.defaultEmailAddress.emailAddress})
     output: { id: text, email: text, firstName: text, lastName: text, numberOfOrders: text, amountSpent: record, tags: list, createdAt: text }
   find_customers:
     label: Find customers
@@ -354,9 +365,11 @@ actions:
     send:
       query: >-
         query($q: String!, $n: Int!) { customers(first: $n, query: $q, sortKey: CREATED_AT, reverse: true) { nodes {
-        id email firstName lastName numberOfOrders tags createdAt } } }
+        id defaultEmailAddress { emailAddress } firstName lastName numberOfOrders tags createdAt } } }
       variables: { q: "{{ input.search }}", n: "{{ If(IsBlank(input.limit), 50, Min(input.limit, 250)) }}" }
-    result: value.data.customers.nodes
+    result: >-
+      value.data.customers.nodes.map(c, merge(c, {'email': c.defaultEmailAddress == null ? null :
+      c.defaultEmailAddress.emailAddress}))
     output: { id: text, email: text, firstName: text, lastName: text, numberOfOrders: text, tags: list, createdAt: text }
   delete_customer:
     label: Delete a customer

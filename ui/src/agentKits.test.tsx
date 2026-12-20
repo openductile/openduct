@@ -49,6 +49,20 @@ describe("an agent's think tool and MCP servers", () => {
     expect(agentOf(changed).tools).toEqual([lookup, "think", { mcp_server: { url: "" } }]);
   });
 
+  it("keeps the device tools, with their credential, devices and functions, and the names approve gives them", () => {
+    expect(isKit({ device_connect: { credential: "lab-nats" } })).toBe(true);
+    const devices = { device_connect: { credential: "lab-nats", limits: { rate: "2/s" } } };
+    const step = helper([lookup, devices]);
+    (step.agent as Record<string, unknown>).approve = ["call_device"];
+    const changed = card(step);
+    fireEvent.change(screen.getByPlaceholderText("move_to, home"), { target: { value: "move_to, home" } });
+    expect(agentOf(changed).tools[1]).toEqual({ device_connect: { credential: "lab-nats", limits: { rate: "2/s" }, functions: ["move_to", "home"] } });
+    expect((agentOf(changed) as { approve?: string[] }).approve).toEqual(["call_device"]);
+    fireEvent.click(screen.getByLabelText(/A place to think/));
+    expect(agentOf(changed).tools).toEqual([lookup, "think", devices]);
+    expect(screen.queryByText("+ Devices on Device Connect")).toBeNull();
+  });
+
   it("leaves a server's tools out by name, and keeps the names allow gives them", () => {
     const changed = card(helper([lookup, { mcp_server: { url: "https://tools.example.com/mcp" } }], ["order_status", "files_read"]));
     fireEvent.change(screen.getByPlaceholderText("the server's names, with commas"), { target: { value: "delete_all, wipe" } });

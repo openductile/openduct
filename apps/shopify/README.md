@@ -36,15 +36,17 @@ Two ways, both giving the store's name (`mystore` of `mystore.myshopify.com`):
 - **List product variants** (`list_variants`): each variant's SKU, price, compare-at price, sellable quantity, whether
   it may be sold when none is left, whether it is for sale now, and its product's title and status; all of them or
   those a search finds (`sku:ARC-BRASS-01`, `updated_at:>2026-12-01T00:00:00Z`); every page. From Shopify's
-  [productVariants](https://shopify.dev/docs/api/admin-graphql/2025-01/queries/productVariants) and
-  [ProductVariant](https://shopify.dev/docs/api/admin-graphql/2025-01/objects/ProductVariant) pages, read 2026-12-04;
+  [productVariants](https://shopify.dev/docs/api/admin-graphql/2026-10/queries/productVariants) and
+  [ProductVariant](https://shopify.dev/docs/api/admin-graphql/2026-10/objects/ProductVariant) pages, read 2026-12-04;
   needs read_products. Tested with a recorded exchange only (added 2026-12-04).
 - **Change a product** (`update_product`): its description, tags or search listing.
 - **Set pictures' alt text** (`set_alt_text`): read aloud by screen readers.
 - **List payouts** (`list_payouts`): Shopify Payments' payouts since a day, with what each nets; every page.
 - **Look up an order's payments** (`order_payments`): its totals, paid and refunded, and its payment transactions.
 - **Refund an order** (`refund_order`): money back against one of its payments, with a note; Shopify e-mails the
-  customer unless told not to. Items are not restocked.
+  customer unless told not to. Items are not restocked. Shopify asks each refund for a key of its own (required since
+  API version 2026-04): give `key` (a return's or a request's id) and a refund sent again with it is not made twice;
+  left empty, each request makes a new one.
 - **Add tags** (`add_tags`): to an order, a customer, a product or a draft order, keeping those it has (needs the
   write scope of that kind, such as write_orders). Tested with a recorded exchange only (added 2026-12-03).
 - **Add to an order's note** (`add_order_note`): a line after what the note holds (a line it holds already is not
@@ -78,6 +80,18 @@ Two ways, both giving the store's name (`mystore` of `mystore.myshopify.com`):
   most often its tracking status (`shipment_status`: in_transit, out_for_delivery, delivered...), with the order's id,
   carrier, tracking number and link. Set up and signed as the triggers above (written from Shopify's webhook topics
   reference, read 2026-12-04; tested with recorded deliveries only).
+
+## API version
+
+Admin API **2026-10**, the newest stable version on 2026-12-16 (Shopify's
+[versioning page](https://shopify.dev/docs/api/usage/versioning): supported until 2027-10-16). It was 2025-01 until
+2026-12-16, a version Shopify no longer serves: each request was answered as the oldest version still served. The move
+changed three things here: a refund carries an idempotency key; a customer's address is read from
+`defaultEmailAddress` (`Customer.email` is deprecated) and still given as `email`; and a search's lower time bound is
+written `>=`, as an exclusive `>` skips the whole second since 2026-10. *List orders*, *Look up an order*, *List
+payouts*, *Add a customer* and the triggers' webhooks use the REST Admin API, which Shopify calls legacy (since
+2024-10) but still serves at 2026-10; in transit payouts count as `scheduled` since 2025-04. Checked against
+Shopify's reference pages and recorded exchanges only, not a live store, on 2026-12-16.
 
 ## Tested
 

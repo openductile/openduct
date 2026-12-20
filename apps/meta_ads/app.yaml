@@ -1,0 +1,163 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Meta Ads: written by hand from Meta's Marketing API reference, https://developers.facebook.com/docs/marketing-api/reference/
+# (read 2026-12-19; Meta Platform Terms apply, so every label and description here is in our own words): the edges
+# Ad Account Campaigns, Ad Account Adsets, Ad Account Ads, Ad Campaign Group Adsets, Ad Campaign Group Ads, Ad Set
+# Ads and Ad Campaign Group Insights; the nodes Campaign, Ad Set (reading, updating, its `status` parameter) and
+# Ad; the Insights guide; Authorization (ads_read, ads_management); and of the Graph API: Overview (the host, the
+# version in the path, access_token in the query), Paginated Results and Handling Errors. The reference's examples
+# name v25.0 and v27.0; v27.0 is used.
+format: 2
+app: meta_ads
+name: Meta Ads
+category: marketing
+description: "Facebook and Instagram advertising: campaigns, ad sets and ads listed, their spend, reach, impressions and clicks read, and an ad set paused or resumed."
+docs: https://developers.facebook.com/docs/marketing-api/reference/
+hosts: [graph.facebook.com]
+base_url: "https://graph.facebook.com/v27.0"
+sign_in:
+  - id: meta_ads
+    label: An access token
+    fields:
+      - { name: access_token, label: "The access token (with ads_read; with ads_management to pause and resume)", secret: true }
+      - { name: ad_account_id, label: "The ad account's id (the number after act_ in Ads Manager)" }
+    query: { access_token: "{{ credential.access_token }}" }
+error: "type(value) == map && has(value.error) ? (has(value.error.error_user_msg) && value.error.error_user_msg != '' ? value.error.error_user_msg : value.error.message) : null"
+default_action: list_campaigns
+check: list_campaigns
+actions:
+  list_campaigns:
+    label: List campaigns
+    description: "The ad account's campaigns, each with its name, status, objective and daily or lifetime budget - those not archived or deleted, or only those of the statuses given; up to 1,000."
+    method: GET
+    path: "/act_{{ credential.ad_account_id }}/campaigns"
+    inputs:
+      - &statuses { name: effective_status, label: "Only these statuses: one or a list of ACTIVE, PAUSED, ARCHIVED, DELETED, IN_PROCESS, WITH_ISSUES...", kind: list }
+    query:
+      fields: "id,name,status,effective_status,objective,daily_budget,lifetime_budget,budget_remaining,start_time,stop_time,created_time,updated_time"
+      effective_status: '{{ If(IsBlank(input.effective_status), Blank(), to_json(input.effective_status)) }}'
+      limit: "100"
+    items: "has(value.data) ? value.data : []"
+    next: &next "has(value.paging) && has(value.paging.next) && has(value.paging.cursors) && has(value.paging.cursors.after) ? {'after': value.paging.cursors.after} : null"
+    max_pages: 10
+    output: { id: text, name: text, status: text, effective_status: text, objective: text, daily_budget: text, lifetime_budget: text, budget_remaining: text, start_time: text, stop_time: text, created_time: text, updated_time: text }
+  get_campaign_insights:
+    label: Get campaign insights
+    description: "A campaign's results over a time - spend, impressions, reach, clicks, cost per click and per thousand impressions, and its actions by type - whole, or broken down by age, gender, country or platform. The last 30 days when no time is given."
+    method: GET
+    path: "/{{ input.campaign_id }}/insights"
+    inputs:
+      - { name: campaign_id, label: "The campaign's id", required: true }
+      - &from { name: date_from, label: "From this day (such as 2026-12-01; with a last day)" }
+      - &to { name: date_to, label: "To this day" }
+      - &preset { name: date_preset, label: "Or a named time: today, yesterday, last_7d, last_30d, this_month, last_month, maximum..." }
+      - &breakdowns { name: breakdowns, label: "Broken down by: age, gender, country, publisher_platform, device_platform (several separated by commas)" }
+    query:
+      fields: "campaign_id,campaign_name,spend,impressions,reach,clicks,cpc,cpm,ctr,actions,cost_per_action_type,date_start,date_stop"
+      time_range: &range '{{ If(Or(IsBlank(input.date_from), IsBlank(input.date_to)), Blank(), to_json({since: input.date_from, until: input.date_to})) }}'
+      date_preset: "{{ input.date_preset }}"
+      breakdowns: "{{ input.breakdowns }}"
+      limit: "100"
+    items: "has(value.data) ? value.data : []"
+    next: *next
+    max_pages: 10
+    output: { campaign_id: text, campaign_name: text, spend: text, impressions: text, reach: text, clicks: text, cpc: text, cpm: text, ctr: text, actions: list, cost_per_action_type: list, date_start: text, date_stop: text }
+  list_adsets:
+    label: List ad sets
+    description: "The ad sets of the ad account, or of one campaign, each with its name, status, budget, bid and what it is optimized for; up to 1,000."
+    method: GET
+    path: '/{{ If(IsBlank(input.campaign_id), "act_" & credential.ad_account_id, input.campaign_id) }}/adsets'
+    inputs:
+      - { name: campaign_id, label: "Only this campaign's ad sets" }
+      - *statuses
+    query:
+      fields: "id,name,status,effective_status,campaign_id,daily_budget,lifetime_budget,bid_amount,billing_event,optimization_goal,start_time,end_time"
+      effective_status: '{{ If(IsBlank(input.effective_status), Blank(), to_json(input.effective_status)) }}'
+      limit: "100"
+    items: "has(value.data) ? value.data : []"
+    next: *next
+    max_pages: 10
+    output: { id: text, name: text, status: text, effective_status: text, campaign_id: text, daily_budget: text, lifetime_budget: text, bid_amount: number, billing_event: text, optimization_goal: text, start_time: text, end_time: text }
+  get_adset_insights:
+    label: Get ad set insights
+    description: "An ad set's results over a time: spend, impressions, reach, clicks, cost per click and per thousand impressions, and its actions by type. The last 30 days when no time is given."
+    method: GET
+    path: "/{{ input.adset_id }}/insights"
+    inputs:
+      - { name: adset_id, label: "The ad set's id", required: true }
+      - *from
+      - *to
+      - *preset
+      - *breakdowns
+    query:
+      fields: "adset_id,adset_name,spend,impressions,reach,clicks,cpc,cpm,ctr,actions,cost_per_action_type,date_start,date_stop"
+      time_range: *range
+      date_preset: "{{ input.date_preset }}"
+      breakdowns: "{{ input.breakdowns }}"
+      limit: "100"
+    items: "has(value.data) ? value.data : []"
+    next: *next
+    max_pages: 10
+    output: { adset_id: text, adset_name: text, spend: text, impressions: text, reach: text, clicks: text, cpc: text, cpm: text, ctr: text, actions: list, cost_per_action_type: list, date_start: text, date_stop: text }
+  pause_adset:
+    label: Pause an ad set
+    description: "An ad set paused: its active ads stop running (their effective status becomes ADSET_PAUSED) until it is resumed."
+    write: true
+    method: POST
+    path: "/{{ input.adset_id }}"
+    body: form
+    inputs:
+      - { name: adset_id, label: "The ad set's id", required: true }
+    send: { status: PAUSED }
+    result: "{'id': input.adset_id, 'status': 'PAUSED', 'success': has(value.success) ? value.success : null}"
+    output: { id: text, status: text, success: boolean }
+  resume_adset:
+    label: Resume an ad set
+    description: "A paused ad set made active again: its ads run, and spend, once more."
+    write: true
+    method: POST
+    path: "/{{ input.adset_id }}"
+    body: form
+    inputs:
+      - { name: adset_id, label: "The ad set's id", required: true }
+    send: { status: ACTIVE }
+    result: "{'id': input.adset_id, 'status': 'ACTIVE', 'success': has(value.success) ? value.success : null}"
+    output: { id: text, status: text, success: boolean }
+  list_ads:
+    label: List ads
+    description: "The ads of the ad account, of one campaign or of one ad set, each with its name, status and the campaign and ad set it is in; up to 1,000."
+    method: GET
+    path: '/{{ If(IsBlank(input.adset_id), If(IsBlank(input.campaign_id), "act_" & credential.ad_account_id, input.campaign_id), input.adset_id) }}/ads'
+    inputs:
+      - { name: campaign_id, label: "Only this campaign's ads" }
+      - { name: adset_id, label: "Only this ad set's ads" }
+      - *statuses
+    query:
+      fields: "id,name,status,effective_status,campaign_id,adset_id,creative,created_time,updated_time"
+      effective_status: '{{ If(IsBlank(input.effective_status), Blank(), to_json(input.effective_status)) }}'
+      limit: "100"
+    items: "has(value.data) ? value.data : []"
+    next: *next
+    max_pages: 10
+    output: { id: text, name: text, status: text, effective_status: text, campaign_id: text, adset_id: text, creative: record, created_time: text, updated_time: text }
+  get_ad_insights:
+    label: Get ad insights
+    description: "One ad's results over a time: spend, impressions, reach, clicks, cost per click and per thousand impressions, and its actions by type. The last 30 days when no time is given."
+    method: GET
+    path: "/{{ input.ad_id }}/insights"
+    inputs:
+      - { name: ad_id, label: "The ad's id", required: true }
+      - *from
+      - *to
+      - *preset
+      - *breakdowns
+    query:
+      fields: "ad_id,ad_name,spend,impressions,reach,clicks,cpc,cpm,ctr,actions,cost_per_action_type,date_start,date_stop"
+      time_range: *range
+      date_preset: "{{ input.date_preset }}"
+      breakdowns: "{{ input.breakdowns }}"
+      limit: "100"
+    items: "has(value.data) ? value.data : []"
+    next: *next
+    max_pages: 10
+    output: { ad_id: text, ad_name: text, spend: text, impressions: text, reach: text, clicks: text, cpc: text, cpm: text, ctr: text, actions: list, cost_per_action_type: list, date_start: text, date_stop: text }

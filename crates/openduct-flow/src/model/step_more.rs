@@ -19,6 +19,10 @@ pub(crate) struct StepMore {
     pub(crate) no_key: bool,
     /// `off: true`: switched off - kept in the workflow, checked as any step, and passed by in every run.
     pub(crate) off: bool,
+    /// `retry: {after_may_have_arrived: true}`: tried again even when its request may have arrived.
+    pub(crate) after_may_have_arrived: bool,
+    /// `on_shape_change`: what a run does when this step's answer has changed shape, where the step says.
+    pub(crate) on_shape_change: Option<crate::shape_change::Mode>,
 }
 
 /// What a step written as `source` has besides its kind and its tries.
@@ -27,6 +31,11 @@ pub(super) fn more(source: &Map<String, Json>, kind: &Kind, at: &str) -> Result<
         print: print_of(source),
         no_key: no_key(source, kind, at)?,
         off: switched_off(source, at)?,
+        after_may_have_arrived: super::retry::after_may_have_arrived(source, at)?,
+        on_shape_change: crate::shape_change::Mode::read(
+            source.get("on_shape_change"),
+            &format!("{at}.on_shape_change"),
+        )?,
     })
 }
 

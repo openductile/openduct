@@ -1,0 +1,115 @@
+format: 2
+name: A support agent in Gorgias that looks up Shopify orders and answers by itself
+description: >-
+  When a customer writes to your Gorgias helpdesk, an AI agent answers "where is my order" and "can I send it
+  back" with the live order: it finds the customer's latest order in Shopify by their email - or another by its
+  number, when they name one - and replies on the ticket with the status, the tracking link, and whether a return
+  is still possible (30 days from the order, worked out by a formula, not by the model). Anything it cannot settle
+  - a refund to make, a complaint, an order it cannot find - is not answered: an internal note goes on the ticket
+  for your team with what was asked and what the agent found, so the conversation is all in one place. The
+  customer's email address is used to find the order and is not given to the model. In Gorgias, add an HTTP
+  integration on "ticket message created" that posts {"ticket_id", "customer_email", "subject", "message"} to this
+  workflow's address with its token. Needs: a Gorgias credential called gorgias, a Shopify credential called
+  shopify, and an AI credential called model.
+category: Support
+trigger:
+  # Left empty here: each workflow made from the template is given a token of its own.
+  webhook: { token: "" }
+# What a test runs on: what the Gorgias HTTP integration sends.
+sample:
+  ticket_id: "48213907"
+  customer_email: ann@example.com
+  subject: Where is my order?
+  message: Hi, I ordered a lamp last week and have heard nothing since. Where is it? And can I still send it back if it does not fit?
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the shop's name, and how many days after ordering a return is possible.
+      shop: '{{ "Haus & Holz" }}'
+      return_days: "{{ 30 }}"
+      # The address replies are sent from: one of your email integrations in Gorgias. Gorgias sends mail from no other.
+      reply_from: '{{ "help@example.com" }}'
+  - where: '{{ And(Not(IsBlank(value.ticket_id)), Len(Trim(Coalesce(value.message, ""))) > 3) }}'
+  - name: orders
+    shopify:
+      action: find_orders
+      credential: shopify
+      search: '{{ "email:" & Lower(Trim(Coalesce(value.customer_email, "nobody@invalid.example"))) }}'
+      limit: 3
+    retry: { attempts: 3, wait: 10s }
+  # The latest order's facts: its status, its tracking link, and whether a return is still possible.
+  - name: facts
+    set:
+      found: "{{ CountRows(If(IsTable(steps.orders), steps.orders, [])) > 0 }}"
+      latest: >-
+        {{ With({ order: First(If(IsTable(steps.orders), steps.orders, [])) }, If(IsBlank(order), Blank(),
+        {number: order.name, status: order.displayFulfillmentStatus, paid: order.displayFinancialStatus,
+        tracking: coalesce(first(first(order.fulfillments).trackingInfo).url, "not shipped yet"),
+        refund_possible: diff_time(now(), parse_time(order.createdAt), "days") <= steps.settings.return_days})) }}
+  - name: agent
+    agent:
+      credential: model
+      instructions: >-
+        {{ "You answer customers of " & steps.settings.shop & " on its helpdesk, in their language, in at most five
+        short sentences. You are given the facts of the customer's latest order; when they name another order by
+        its number, look it up with the tool (name:1042) before you say anything about it. Give the status and the
+        tracking link when there is one, and say whether a return is still possible exactly as the facts say. You
+        cannot refund, cancel or change anything. Set handover to true, and write a one-line note for the team, when
+        the customer asks for a refund, a cancellation or a change, complains, or when you cannot find the order -
+        never guess." }}
+      input: >-
+        {{ "Subject: " & Coalesce(value.subject, "") & Char(10) & "Customer: " & Left(value.message, 3000) & Char(10) & Char(10) &
+        "The customer's latest order: " & If(steps.facts.found, JSON(steps.facts.latest), "none found under their email address") }}
+      tools:
+        - name: find_order
+          description: An order by its number, written as name:1042 - its status, payment and tracking.
+          shopify: { action: find_orders, credential: shopify, limit: 1 }
+      allow: [find_order]
+      output:
+        schema:
+          type: object
+          properties:
+            reply: { type: string, maxLength: 1500 }
+            handover: { type: boolean }
+            note: { type: string, maxLength: 300 }
+          required: [reply, handover]
+      max_turns: 4
+      max_tool_calls: 3
+      # What a test run plays in place of asking a model.
+      sample:
+        - says: '{"reply": "Your order #1042 has been sent - you can follow it here: https://www.dhl.com/track?id=JD014600006281230704. A return is still possible.", "handover": false}'
+    retry: { attempts: 2, wait: 15s }
+    on_error: continue
+  - name: verdict
+    set:
+      handover: '{{ Or(Not(IsBlank(steps.agent.error)), Coalesce(steps.agent.json.handover, true), IsBlank(steps.agent.json.reply)) }}'
+  - name: answer
+    if:
+      when: "{{ Not(steps.verdict.handover) }}"
+      then:
+        - name: reply
+          gorgias:
+            action: add_message
+            credential: gorgias
+            ticket_id: "{{ value.ticket_id }}"
+            body_html: '{{ Substitute(HtmlEncode(steps.agent.json.reply), Char(10), "<br>") }}'
+            channel: email
+            internal: false
+            to: "{{ value.customer_email }}"
+            from_address: "{{ steps.settings.reply_from }}"
+          # Not sent again on a failure: a second try could answer the customer twice.
+          retry: { attempts: 1 }
+      else:
+        - name: note
+          gorgias:
+            action: add_message
+            credential: gorgias
+            ticket_id: "{{ value.ticket_id }}"
+            body_html: >-
+              {{ "<b>For the team - the AI agent did not answer this one.</b><br>" &
+              HtmlEncode(Coalesce(steps.agent.json.note, "It could not settle the request.")) & "<br>Latest order: " &
+              If(steps.facts.found, HtmlEncode(steps.facts.latest.number & " - " & steps.facts.latest.status & ", " & steps.facts.latest.paid &
+              ", tracking: " & steps.facts.latest.tracking & ", return still possible: " & If(steps.facts.latest.refund_possible, "yes", "no")), "none found under the customer's email address") }}
+            internal: true
+          retry: { attempts: 3, wait: 15s }
+  - respond: { status: 200, body: { answered: "{{ Not(steps.verdict.handover) }}" } }

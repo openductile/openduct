@@ -206,6 +206,18 @@ fn an_approval_asked_in_telegram_goes_on_with_the_button_pressed() {
         runs.body["runs"][0]["steps"][1]["result"],
         json!({ "decision": "approved", "message": 7 })
     );
-    assert_eq!(seen.lock().unwrap().len(), 1, "the question is sent once");
+    // The question is sent once; once answered, its message is changed to say so (its buttons gone).
+    until(20, "the message to be changed", || {
+        seen.lock().unwrap().len() >= 2
+    });
+    let seen = seen.lock().unwrap().clone();
+    let sent: Vec<&Value> = seen.iter().filter(|b| b.get("message_id").is_none()).collect();
+    assert_eq!(sent.len(), 1, "the question is sent once: {seen:?}");
+    let changed: Vec<&Value> = seen.iter().filter(|b| b.get("message_id").is_some()).collect();
+    assert_eq!(changed.len(), 1, "{seen:?}");
+    assert!(
+        changed[0]["text"].as_str().unwrap().contains("Approved") && changed[0].get("reply_markup").is_none(),
+        "{seen:?}"
+    );
     stop(running);
 }

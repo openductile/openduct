@@ -158,6 +158,8 @@ pub fn prometheus() -> String {
         "openduct_ai_tokens_total{{kind=\"completion\"}} {}",
         AI_COMPLETION_TOKENS.load(Ordering::Relaxed)
     );
+    crate::catcherr::gauges::write(&mut out, crate::runner::now_ms());
+    crate::sending::meters::write(&mut out);
     out
 }
 

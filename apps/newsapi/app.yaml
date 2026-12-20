@@ -1,0 +1,117 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# NewsAPI: written by hand from News API's own documentation (v2, read 2026-12-19): Authentication
+# (https://newsapi.org/docs/authentication: the key in X-Api-Key), Everything
+# (https://newsapi.org/docs/endpoints/everything: GET /v2/everything, its parameters, {status, totalResults,
+# articles}), Top headlines (https://newsapi.org/docs/endpoints/top-headlines: GET /v2/top-headlines), Sources
+# (https://newsapi.org/docs/endpoints/sources: GET /v2/top-headlines/sources, {status, sources}) and Errors
+# (https://newsapi.org/docs/errors: {status: error, code, message} and the codes). Labels and descriptions are our
+# own words.
+format: 2
+app: newsapi
+name: NewsAPI
+category: data
+description: "News articles from around the world: today's top headlines by category or source, a search of articles by words, dates, language and site, and the sources there are."
+docs: https://newsapi.org/docs
+hosts: [newsapi.org]
+base_url: https://newsapi.org/v2
+sign_in:
+  - id: newsapi
+    label: "An API key"
+    fields:
+      - { name: api_key, label: "The API key (newsapi.org: Get API Key)", secret: true }
+    headers:
+      X-Api-Key: "{{ credential.api_key }}"
+# News API's refusals: {status: "error", code, message}, with 400, 401, 429 or 500.
+error: "type(value) == map && has(value.status) && value.status == 'error' && has(value.message) ? string(value.message) : null"
+check: list_sources
+default_action: top_headlines
+actions:
+  top_headlines:
+    label: Top headlines
+    description: >-
+      The live top and breaking headlines of a country or a category, or of the sources you name, or matching
+      words; each article with its source, author, title, description, address, picture and time. News API does not
+      take sources together with a country or a category. It reads every page (100 articles each) unless you say
+      how many or which page.
+    method: GET
+    path: /top-headlines
+    inputs:
+      - { name: country, label: "Country, as two letters (us); not with sources" }
+      - { name: category, label: "Category: business, entertainment, general, health, science, sports or technology; not with sources" }
+      - { name: sources, label: "Only these sources' ids, separated by commas (as List sources gives them); not with country or category" }
+      - { name: q, label: "Words or a phrase to search for" }
+      - { name: page_size, label: "How many (100 when empty; at most 100)", kind: number }
+      - { name: page, label: "Only this page", kind: number }
+    query:
+      country: "{{ input.country }}"
+      category: "{{ input.category }}"
+      sources: "{{ input.sources }}"
+      q: "{{ input.q }}"
+      pageSize: "{{ Coalesce(input.page_size, 100) }}"
+      page: "{{ input.page }}"
+    items: value.articles
+    next: >-
+      (has(input.page_size) && input.page_size != null) || (has(input.page) && input.page != null)
+      || size(value.articles) == 0
+      || (page == null ? 1 : int(page.page)) * 100 >= value.totalResults
+      ? null : {'page': (page == null ? 1 : int(page.page)) + 1}
+    max_pages: 5
+    output: { source: record, author: text, title: text, description: text, url: text, urlToImage: text, publishedAt: text, content: text }
+  search:
+    label: Search news articles
+    description: >-
+      Articles matching words (an exact phrase in quotes, +must, -not, AND, OR, NOT), between two times, in a
+      language, from sources or sites you name; the newest first unless you say. Each article with its source,
+      author, title, description, address, picture, time and the first 200 characters of its text. It reads every
+      page (100 articles each, 5 pages at most) unless you say how many or which page.
+    method: GET
+    path: /everything
+    inputs:
+      - { name: q, label: "Words or a phrase to search titles and texts for (at most 500 characters)" }
+      - { name: search_in, label: "Search only in: title, description, content (separated by commas; all when empty)" }
+      - { name: sources, label: "Only these sources' ids, separated by commas (at most 20)" }
+      - { name: domains, label: "Only these sites, separated by commas (bbc.co.uk, techcrunch.com)" }
+      - { name: exclude_domains, label: "Not these sites, separated by commas" }
+      - { name: from, label: "Published at or after (2026-12-18 or 2026-12-18T09:30:00)" }
+      - { name: to, label: "Published at or before (2026-12-19 or 2026-12-19T09:30:00)" }
+      - { name: language, label: "Language, as two letters: ar, de, en, es, fr, he, it, nl, no, pt, ru, sv, ud or zh" }
+      - { name: sort_by, label: "Order: publishedAt (when empty), relevancy or popularity" }
+      - { name: page_size, label: "How many (100 when empty; at most 100)", kind: number }
+      - { name: page, label: "Only this page", kind: number }
+    query:
+      q: "{{ input.q }}"
+      searchIn: "{{ input.search_in }}"
+      sources: "{{ input.sources }}"
+      domains: "{{ input.domains }}"
+      excludeDomains: "{{ input.exclude_domains }}"
+      from: "{{ input.from }}"
+      to: "{{ input.to }}"
+      language: "{{ input.language }}"
+      sortBy: "{{ input.sort_by }}"
+      pageSize: "{{ Coalesce(input.page_size, 100) }}"
+      page: "{{ input.page }}"
+    items: value.articles
+    next: >-
+      (has(input.page_size) && input.page_size != null) || (has(input.page) && input.page != null)
+      || size(value.articles) == 0
+      || (page == null ? 1 : int(page.page)) * 100 >= value.totalResults
+      ? null : {'page': (page == null ? 1 : int(page.page)) + 1}
+    max_pages: 5
+    output: { source: record, author: text, title: text, description: text, url: text, urlToImage: text, publishedAt: text, content: text }
+  list_sources:
+    label: List sources
+    description: "The news sources top headlines come from, each with its id (what the other actions take as sources), name, description, site, category, language and country; all of them, or those of a category, a language or a country."
+    method: GET
+    path: /top-headlines/sources
+    inputs:
+      - { name: category, label: "Category: business, entertainment, general, health, science, sports or technology" }
+      - { name: language, label: "Language, as two letters: ar, de, en, es, fr, he, it, nl, no, pt, ru, sv, ud or zh" }
+      - { name: country, label: "Country, as two letters (us, gb, de, in, ...)" }
+    query:
+      category: "{{ input.category }}"
+      language: "{{ input.language }}"
+      country: "{{ input.country }}"
+    items: value.sources
+    max_pages: 1
+    output: { id: text, name: text, description: text, url: text, category: text, language: text, country: text }

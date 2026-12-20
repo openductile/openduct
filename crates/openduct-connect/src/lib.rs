@@ -18,6 +18,9 @@ use tokio::sync::oneshot;
 
 mod bacnet;
 mod can;
+pub mod device_connect; // agents' device tools
+mod device_limits;
+pub use device_limits::DeviceLimits; // an agent's device tools take limits too
 mod elasticsearch;
 #[doc(hidden)]
 pub mod hostile;
@@ -29,6 +32,9 @@ mod modbus;
 mod mongo;
 mod mqtt;
 pub mod mysql; // sql databases: its SQL client, for workflows
+mod nats;
+#[cfg(feature = "fake-nats")]
+pub use nats::fake::FakeNats; // other crates' tests: a NATS server in the test's own process
 mod opcua;
 pub mod postgres;
 pub mod reach;
@@ -60,6 +66,7 @@ pub const SOURCES: &[&str] = &[
     "serial",
     "can",
     "ros2",
+    "device_connect",
     "kafka",
     "postgres_cdc",
     "mysql_cdc",
@@ -77,6 +84,7 @@ pub const SINKS: &[&str] = &[
     "bacnet",
     "can",
     "ros2",
+    "device_connect",
     "kafka",
     "salesforce",
     "servicenow",
@@ -173,6 +181,7 @@ pub enum Source {
     Bacnet(Box<bacnet::BacnetSource>),
     Can(Box<can::CanSource>),
     Ros2(Box<ros2::Ros2Source>),
+    DeviceConnect(Box<device_connect::DeviceConnectSource>),
 }
 
 impl Source {
@@ -217,6 +226,9 @@ impl Source {
             )?))),
             "can" => Ok(Self::Can(Box::new(can::CanSource::build(connector, limits)?))),
             "ros2" => Ok(Self::Ros2(Box::new(ros2::Ros2Source::build(connector, limits)?))),
+            "device_connect" => Ok(Self::DeviceConnect(Box::new(
+                device_connect::DeviceConnectSource::build(connector, limits)?,
+            ))),
             "http" => Ok(Self::Http(Box::new(http::HttpSource::build(connector, limits)?))),
             "webhook" => Ok(Self::Webhook(Box::new(webhook::WebhookSource::build(
                 connector, limits,
@@ -244,6 +256,7 @@ impl Source {
             Self::Bacnet(s) => s.describe(),
             Self::Can(s) => format!("can {}", s.describe()),
             Self::Ros2(s) => format!("ros2 {}", s.describe()),
+            Self::DeviceConnect(s) => format!("device_connect {}", s.describe()),
         }
     }
 
@@ -264,6 +277,7 @@ impl Source {
             Self::Serial(s) => s.start().await,
             Self::Can(s) => s.start().await,
             Self::Ros2(s) => s.start().await,
+            Self::DeviceConnect(s) => s.start().await,
         }
     }
 
@@ -287,6 +301,7 @@ impl Source {
             Self::Bacnet(s) => s.next().await,
             Self::Can(s) => s.next().await,
             Self::Ros2(s) => s.next().await,
+            Self::DeviceConnect(s) => s.next().await,
         }
     }
 
@@ -300,6 +315,7 @@ impl Source {
             Self::MongoCdc(s) => s.stop().await,
             Self::OpcUa(s) => s.stop().await,
             Self::Ros2(s) => s.stop().await,
+            Self::DeviceConnect(s) => s.stop().await,
             Self::Http(_)
             | Self::Salesforce(_)
             | Self::ServiceNow(_)
@@ -330,14 +346,83 @@ impl Source {
             | Self::Serial(_)
             | Self::Bacnet(_)
             | Self::Can(_)
-            | Self::Ros2(_) => None,
+            | Self::Ros2(_)
+            | Self::DeviceConnect(_) => None,
         }
     }
 }
 
-/// A sink connector.
+/// A sink connector, with the `limits:` it checks each message against first, when it writes to devices.
 #[derive(Debug)]
-pub enum Sink {
+pub struct Sink {
+    kind: SinkKind,
+    limits: Option<device_limits::DeviceLimits>,
+}
+
+impl Sink {
+    pub fn build(connector: &Connector, pipeline: &str, limits: Limits) -> Result<Self, String> {
+        let (connector, device_limits) = device_limits::take(connector)?;
+        Ok(Self {
+            kind: SinkKind::build(&connector, pipeline, limits)?,
+            limits: device_limits,
+        })
+    }
+
+    pub fn describe(&self) -> String {
+        let described = self.kind.describe();
+        if self.limits.is_some() {
+            format!("{described}, within limits")
+        } else {
+            described
+        }
+    }
+
+    /// Store `records`; `through` is how far the runner has read on each partition, including messages that gave
+    /// nothing to store. A message outside the sink's `limits:` is refused here, before the sink has it.
+    pub async fn send(
+        &mut self,
+        records: Vec<SinkRecord>,
+        through: BTreeMap<i32, i64>,
+    ) -> Result<SinkOutcome, String> {
+        let Some(limits) = self.limits.as_mut() else {
+            return self.kind.send(records, through).await;
+        };
+        let mut refused = Vec::new();
+        let mut within = Vec::with_capacity(records.len());
+        for record in records {
+            match limits.check(&record.value) {
+                Ok(()) => within.push(record),
+                Err(why) => refused.push((record, why)),
+            }
+        }
+        // Device sinks have written all they were given by the time send returns: with nothing left to write,
+        // everything read so far is done.
+        let mut outcome = if within.is_empty() {
+            SinkOutcome {
+                durable: through,
+                rejected: Vec::new(),
+            }
+        } else {
+            self.kind.send(within, through).await?
+        };
+        outcome.rejected.extend(refused);
+        Ok(outcome)
+    }
+
+    /// Called now and then: a sink that gathers messages writes them out when their time is up.
+    pub async fn tick(&mut self) -> Result<SinkOutcome, String> {
+        self.kind.tick().await
+    }
+
+    /// The pipeline is stopping: write out anything still gathered.
+    pub async fn close(&mut self) -> Result<SinkOutcome, String> {
+        self.kind.close().await
+    }
+}
+
+/// The connector behind a [`Sink`].
+#[derive(Debug)]
+enum SinkKind {
     Elasticsearch(Box<elasticsearch::ElasticsearchSink>),
     S3(Box<s3::S3Sink>),
     Mqtt(Box<mqtt::MqttSink>),
@@ -349,10 +434,11 @@ pub enum Sink {
     Bacnet(Box<bacnet::BacnetSink>),
     Can(Box<can::CanSink>),
     Ros2(Box<ros2::Ros2Sink>),
+    DeviceConnect(Box<device_connect::DeviceConnectSink>),
 }
 
-impl Sink {
-    pub fn build(connector: &Connector, pipeline: &str, limits: Limits) -> Result<Self, String> {
+impl SinkKind {
+    fn build(connector: &Connector, pipeline: &str, limits: Limits) -> Result<Self, String> {
         match connector.kind.as_str() {
             "elasticsearch" => Ok(Self::Elasticsearch(Box::new(
                 elasticsearch::ElasticsearchSink::build(connector, limits)?,
@@ -383,11 +469,14 @@ impl Sink {
             )?))),
             "can" => Ok(Self::Can(Box::new(can::CanSink::build(connector, limits)?))),
             "ros2" => Ok(Self::Ros2(Box::new(ros2::Ros2Sink::build(connector, limits)?))),
+            "device_connect" => Ok(Self::DeviceConnect(Box::new(
+                device_connect::DeviceConnectSink::build(connector, limits)?,
+            ))),
             _ => Err(unknown(connector, SINKS, SOURCES, "to", "from")),
         }
     }
 
-    pub fn describe(&self) -> String {
+    fn describe(&self) -> String {
         match self {
             Self::Elasticsearch(s) => format!("elasticsearch {}", s.describe()),
             Self::S3(s) => format!("s3 {}", s.describe()),
@@ -400,12 +489,11 @@ impl Sink {
             Self::Bacnet(s) => s.describe(),
             Self::Can(s) => format!("can {}", s.describe()),
             Self::Ros2(s) => format!("ros2 {}", s.describe()),
+            Self::DeviceConnect(s) => format!("device_connect {}", s.describe()),
         }
     }
 
-    /// Store `records`; `through` is how far the runner has read on each partition, including messages that gave
-    /// nothing to store.
-    pub async fn send(
+    async fn send(
         &mut self,
         records: Vec<SinkRecord>,
         through: BTreeMap<i32, i64>,
@@ -422,11 +510,11 @@ impl Sink {
             Self::Bacnet(s) => s.send(records, through).await,
             Self::Can(s) => s.send(records, through).await,
             Self::Ros2(s) => s.send(records, through).await,
+            Self::DeviceConnect(s) => s.send(records, through).await,
         }
     }
 
-    /// Called now and then: a sink that gathers messages writes them out when their time is up.
-    pub async fn tick(&mut self) -> Result<SinkOutcome, String> {
+    async fn tick(&mut self) -> Result<SinkOutcome, String> {
         match self {
             Self::Elasticsearch(_)
             | Self::Mqtt(_)
@@ -437,13 +525,13 @@ impl Sink {
             | Self::Serial(_)
             | Self::Bacnet(_)
             | Self::Can(_)
-            | Self::Ros2(_) => Ok(SinkOutcome::default()),
+            | Self::Ros2(_)
+            | Self::DeviceConnect(_) => Ok(SinkOutcome::default()),
             Self::S3(s) => s.tick().await,
         }
     }
 
-    /// The pipeline is stopping: write out anything still gathered.
-    pub async fn close(&mut self) -> Result<SinkOutcome, String> {
+    async fn close(&mut self) -> Result<SinkOutcome, String> {
         match self {
             Self::Elasticsearch(_)
             | Self::Kafka(_)
@@ -461,6 +549,10 @@ impl Sink {
                 Ok(SinkOutcome::default())
             }
             Self::Ros2(s) => {
+                s.close().await;
+                Ok(SinkOutcome::default())
+            }
+            Self::DeviceConnect(s) => {
                 s.close().await;
                 Ok(SinkOutcome::default())
             }

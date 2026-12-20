@@ -54,9 +54,11 @@ pub(crate) mod partial; // what a failed agent did before it failed
 pub mod recorded; // an agent run on recorded turns: no model asked
 mod schema;
 pub(crate) mod stores; // vector stores: memory kept in PostgreSQL, Redis or a data table
+pub mod table_tool; // a data table the model reads and writes itself
 mod turn; // a turn's request: files, streaming, fallback models
 pub(crate) mod wire;
 
+pub(crate) use memory::not_kept;
 pub use memory::{LogMemory, MAX_CONVERSATIONS, MEMORY_TOPIC};
 pub(crate) use schema::check as check_schema;
 pub use stores::{MemoryStore, TABLE_COLUMNS}; // vector stores
@@ -233,8 +235,12 @@ pub enum ToolKind {
     Think,
     /// Every tool of an MCP server (or those named), listed when the run starts ([`kits`]).
     McpServer(Box<kits::McpServerDef>),
+    /// Devices on Device Connect: a tool listing them, and one calling their functions ([`kits::devices`]).
+    Devices(Box<kits::devices::DevicesDef>),
     /// Another agent, reached over A2A ([`a2a`]).
     A2a(Box<a2a::A2aDef>),
+    /// A data table, each action the model may use a tool of its own, made from its columns when the run starts.
+    Table(Box<table_tool::TableToolDef>),
 }
 
 /// A tool as an agent's turns call it: the interface every kind of tool implements.
@@ -1100,15 +1106,6 @@ fn values_held(text: &str, checked: bool) -> Vec<Json> {
         held.push(value);
     }
     held
-}
-
-/// What a test run or a preview shows for a memory it does not keep.
-pub(crate) fn not_kept(key: &str, turns: Option<&Value>) -> Value {
-    Value::from_json(&json!({
-        "test": "not kept",
-        "key": key,
-        "turns": turns.map_or(Json::Null, as_json),
-    }))
 }
 
 fn millis(d: Duration) -> u64 {

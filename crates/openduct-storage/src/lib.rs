@@ -28,7 +28,7 @@ pub use error::{MAX_PARTITIONS, StoreError, validate_growth, validate_topic_name
 pub use file::checkpoint::{Manifest, ManifestFile, checked_path, restore_checkpoint, sync_checkpoint};
 pub use file::partition_log::PartitionLog;
 pub use file::tier::{LocalSegment, Remote, TieredSegment};
-pub use file::{FileStore, FileStoreConfig, FsyncPolicy, MAX_BATCH_BYTES};
+pub use file::{FORMAT_VERSION, FileStore, FileStoreConfig, FsyncPolicy, MAX_BATCH_BYTES, segment_batches};
 pub use memory::MemoryStore;
 pub use partition::{AbortedTransaction, ActiveProducer};
 pub use records::{Opened, RecordView, RecordsError, Retained, open, records, retain};

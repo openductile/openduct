@@ -4,20 +4,34 @@ description: >-
   Guests write to your rental's Telegram bot in their own language. A model notes the language and puts the question
   into English; an AI agent answers it from your house notes (Wi-Fi, check-out, parking, the bins), with the week's
   weather from Open-Meteo and the country's public holidays from Nager.Date when they matter (both free, no key),
-  remembers each guest's conversation, and replies in the guest's language. Write your house notes in the first step.
+  remembers each guest's conversation, and replies in the guest's language. A guest's quick messages are read together
+  as one question, and each guest is answered one message at a time. Write your house notes in the first step.
   Needs: a Telegram bot (bot) and an AI credential (model).
 category: Support
 trigger:
-  telegram: { when: message, credential: bot }
-# What a test runs on: a message as this trigger gives it.
+  # A guest's messages a few seconds apart run once, together; one run at a time for each guest.
+  telegram: { when: message, credential: bot, gather: true, one_at_a_time: true }
+# What a test runs on: a burst of two messages as this trigger gives it - the last, with both gathered.
 sample:
-  message_id: 44
+  message_id: 45
   chat: { id: 555000111, type: private }
   from: { id: 555000111, first_name: Lena }
-  date: 1795770000
-  text: Hallo! Können wir morgen später auschecken? Und sind die Geschäfte am Donnerstag offen?
+  date: 1795770004
+  text: Und sind die Geschäfte am Donnerstag offen?
+  gathered:
+    - message_id: 44
+      chat: { id: 555000111, type: private }
+      from: { id: 555000111, first_name: Lena }
+      date: 1795770000
+      text: Hallo! Können wir morgen später auschecken?
+    - message_id: 45
+      chat: { id: 555000111, type: private }
+      from: { id: 555000111, first_name: Lena }
+      date: 1795770004
+      text: Und sind die Geschäfte am Donnerstag offen?
+  gathered_text: "Hallo! Können wir morgen später auschecken?\nUnd sind die Geschäfte am Donnerstag offen?"
 steps:
-  - where: '{{ And(value.text <> Blank(), TrimEnds(value.text) <> "") }}'
+  - where: '{{ And(value.gathered_text <> Blank(), TrimEnds(value.gathered_text) <> "") }}'
   - name: house
     set:
       notes: >-
@@ -30,7 +44,7 @@ steps:
     ai:
       credential: model
       system: Say which language the guest wrote in, and put the message into English, keeping its meaning.
-      prompt: "{{ value.text }}"
+      prompt: "{{ value.gathered_text }}"
       max_tokens: 300
       schema:
         type: object
@@ -48,7 +62,7 @@ steps:
         and the host will confirm. Answer in {{ If((steps.language.json.language <> Blank()), steps.language.json.language, "the language the guest wrote in") }},
         in at most four sentences.
         House notes: {{ steps.house.notes }}
-      input: "{{ If((steps.language.json.english <> Blank()), steps.language.json.english, value.text) }}"
+      input: "{{ If((steps.language.json.english <> Blank()), steps.language.json.english, value.gathered_text) }}"
       tools:
         - name: weather
           description: "The next seven days' weather at the house: each day's high and low (C), rain chance and wind (km/h)."

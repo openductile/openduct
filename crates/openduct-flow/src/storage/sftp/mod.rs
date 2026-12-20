@@ -548,6 +548,121 @@ impl Session {
         }
     }
 
+    /// The file `local` written whole to `rel`, a part at a time: into a file beside it, then put in its place.
+    pub(crate) async fn put_file(&mut self, rel: &Rel, local: &std::path::Path) -> Result<(), String> {
+        use tokio::io::AsyncReadExt as _;
+        let mut file = tokio::fs::File::open(local)
+            .await
+            .map_err(|e| format!("{}: {e}", local.display()))?;
+        let name = rel.name().unwrap_or("file");
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let short: String = name.chars().take(100).collect();
+        let part = rel.parent().child(&format!(".{short}.{stamp:x}{PART}"));
+        let open = || {
+            Out::default()
+                .text(&path_of(&part))
+                .u32(WRITE_FLAG | CREATE | EXCLUSIVE)
+                .u32(0x4)
+                .u32(0o600)
+        };
+        let mut handle = self.handle(OPEN, open(), "write", &part).await?;
+        if let Err((NO_SUCH_FILE, _)) = handle {
+            self.make_folder(&rel.parent()).await?;
+            handle = self.handle(OPEN, open(), "write", &part).await?;
+        }
+        let handle = handle.map_err(|refused| self.refused("write", rel, refused))?;
+        let mut at = 0u64;
+        let mut buf = vec![0u8; CHUNK];
+        let written: Result<(), String> = async {
+            loop {
+                let n = file.read(&mut buf).await.map_err(|e| e.to_string())?;
+                if n == 0 {
+                    return Ok(());
+                }
+                let body = Out::default()
+                    .string(&handle)
+                    .u64(at)
+                    .string(buf.get(..n).unwrap_or_default());
+                if let Some(refused) = self.simple(WRITE, body).await? {
+                    return Err(self.refused("write", rel, refused));
+                }
+                at += n as u64;
+            }
+        }
+        .await;
+        let closed = self.simple(CLOSE, Out::default().string(&handle)).await;
+        let done = match (written, closed) {
+            (Ok(()), Ok(None)) => self.rename_to(&part, rel, true).await.and_then(|r| match r {
+                None => Ok(()),
+                Some(refused) => Err(self.refused("write", rel, refused)),
+            }),
+            (Ok(()), Ok(Some(refused))) => Err(self.refused("write", rel, refused)),
+            (Ok(()), Err(e)) | (Err(e), _) => Err(e),
+        };
+        if done.is_err() {
+            let _ = self.simple(REMOVE, Out::default().text(&path_of(&part))).await;
+        }
+        done
+    }
+
+    /// `rel` read whole into the new file `local`, a part at a time: its size.
+    pub(crate) async fn get_file(&mut self, rel: &Rel, local: &std::path::Path) -> Result<u64, String> {
+        use tokio::io::AsyncWriteExt as _;
+        let open = Out::default().text(&path_of(rel)).u32(READ_FLAG).u32(0);
+        let handle = match self.handle(OPEN, open, "read", rel).await? {
+            Ok(h) => h,
+            Err(refused) => return Err(self.refused("read", rel, refused)),
+        };
+        let mut out = match tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(local)
+            .await
+        {
+            Ok(f) => f,
+            Err(e) => {
+                self.close_handle(&handle).await;
+                return Err(format!("{}: {e}", local.display()));
+            }
+        };
+        let mut at = 0u64;
+        let read = loop {
+            let ask = Out::default()
+                .string(&handle)
+                .u64(at)
+                .u32(u32::try_from(CHUNK).unwrap_or(32_768));
+            let (answer, rest) = match self.request(READ, ask).await {
+                Ok(a) => a,
+                Err(e) => break Err(e),
+            };
+            if answer == DATA {
+                let data = match In::new(&rest).string() {
+                    Ok(d) => d,
+                    Err(e) => break Err(e),
+                };
+                if data.is_empty() {
+                    break Ok(());
+                }
+                if let Err(e) = out.write_all(data).await {
+                    break Err(e.to_string());
+                }
+                at += data.len() as u64;
+                continue;
+            }
+            break match Self::status(answer, &rest) {
+                Ok(Some((EOF, _)) | None) => Ok(()),
+                Ok(Some(refused)) => Err(self.refused("read", rel, refused)),
+                Err(e) => Err(e),
+            };
+        };
+        self.close_handle(&handle).await;
+        read?;
+        out.sync_all().await.map_err(|e| e.to_string())?;
+        Ok(at)
+    }
+
     pub(crate) async fn rename(&mut self, from: &Rel, to: &Rel, overwrite: bool) -> Result<(), String> {
         if self.stat_with(LSTAT, from).await?.is_none() {
             return Err(format!("there is nothing at {} on {}", from.text(), self.host));

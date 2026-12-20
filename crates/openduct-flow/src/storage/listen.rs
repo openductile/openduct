@@ -29,9 +29,11 @@ const MOST_BACKOFF: Duration = Duration::from_secs(60);
 /// The largest message that starts a run, in bytes as JSON: a larger one is passed by, and said.
 const LARGEST_MESSAGE: usize = 1024 * 1024;
 
-/// Listens to the channel `watch` names for workflow `id` until `stop` says so, on whichever node holds the lease.
+/// Listens to the channel `watch` names for workflow `id` - for its trigger called `name`, in a workflow with several -
+/// until `stop` says so, on whichever node holds the lease.
 pub async fn listen(
     id: String,
+    name: Option<String>,
     watch: ChannelWatch,
     shared: Arc<Shared>,
     effects: Arc<dyn Effects>,
@@ -44,7 +46,8 @@ pub async fn listen(
         if *stop.borrow() {
             break;
         }
-        match hold(&id, &watch, &shared, effects.as_ref(), &mut member, &mut stop).await {
+        let whose = (id.as_str(), name.as_deref());
+        match hold(whose, &watch, &shared, effects.as_ref(), &mut member, &mut stop).await {
             Ok(()) => backoff = Duration::from_secs(1),
             Err(e) => {
                 if said.as_deref() != Some(e.as_str()) {
@@ -71,7 +74,7 @@ pub async fn listen(
 /// Holds the group's first partition, if it is this node's, and listens while it does. Returns when the group is
 /// shared out again (to join again), when `stop` says so, or on a failure.
 async fn hold(
-    id: &str,
+    (id, name): (&str, Option<&str>),
     watch: &ChannelWatch,
     shared: &Shared,
     effects: &dyn Effects,
@@ -92,7 +95,10 @@ async fn hold(
         .await
         .map_err(|e| e.to_string())?
         .join_group(
-            &format!("{PREFIX}{id}.listen"),
+            &match name {
+                Some(name) => format!("{PREFIX}{id}.listen.{name}"),
+                None => format!("{PREFIX}{id}.listen"),
+            },
             &topics.input,
             partitions,
             SESSION_MS,
@@ -143,10 +149,10 @@ async fn hold(
                     tracing::warn!(workflow = id, channel, "a message of more than 1 MB was passed by");
                     continue;
                 }
-                let details = json!({
+                let details = crate::runner::named_json(json!({
                     "trigger": "redis", "channel": channel, "subscribed": watch.channel,
                     "at": iso(crate::runner::now_ms()),
-                });
+                }), name);
                 let mut client = shared.lend().await.map_err(|e| e.to_string())?;
                 queue(&mut client, id, &value, &details).await?;
             }

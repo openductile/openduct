@@ -26,6 +26,7 @@ use openduct_expr::Value;
 use serde_json::{Map, Value as Json, json};
 
 use super::{Answers, Stand};
+use crate::delivery::Failure;
 use crate::model::{Kind, Step, Workflow};
 use crate::run::{DryRun, Event};
 
@@ -216,7 +217,7 @@ pub async fn replay(workflow: &Workflow, kept: &Json, base: &DryRun) -> Result<R
         let stands = results
             .into_iter()
             .map(|(result, error)| match error {
-                Some(error) => Stand::Fails(error),
+                Some(error) => Stand::Fails(error, Failure::from_json(&result).map(|f| f.delivery)),
                 None => Stand::Gives(Value::from_json(&result)),
             })
             .collect();
@@ -403,9 +404,17 @@ pub fn case_of(workflow: &Workflow, kept: &Json, name: &str) -> Result<Json, Str
     let mut recorded = Map::new();
     let mut fails = Map::new();
     for (step, results) in outside_results(workflow, kept) {
-        // A step that failed for good in the kept run fails in the case, in the same words.
-        if let Some(error) = results.last().and_then(|(_, error)| error.clone()) {
-            fails.insert(step.clone(), json!(error));
+        // A step that failed for good in the kept run fails in the case, in the same words - and, when its request
+        // was not sent, was answered, or may have arrived, as that.
+        if let Some((result, Some(error))) = results.last() {
+            let failed = match Failure::from_json(result) {
+                Some(f) => match f.delivery.status() {
+                    Some(status) => json!({ "error": error, "kind": f.delivery.word(), "status": status }),
+                    None => json!({ "error": error, "kind": f.delivery.word() }),
+                },
+                None => json!(error),
+            };
+            fails.insert(step.clone(), failed);
             continue;
         }
         recorded.insert(

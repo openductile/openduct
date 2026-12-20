@@ -419,6 +419,7 @@ async fn checked(state: &State, call: &Call, value: &str, pass: &Pass, need: Rol
             user,
             workspace,
             role: pass.role,
+            custom: None, // a frame's role is its own
         }),
         _ => Err(problem(
             StatusCode::UNAUTHORIZED,

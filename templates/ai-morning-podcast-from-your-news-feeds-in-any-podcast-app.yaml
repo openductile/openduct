@@ -1,0 +1,159 @@
+format: 2
+name: A private morning podcast from your news feeds, in any podcast app
+description: >-
+  Every weekday morning the new posts from the sites, blogs and newsletters you follow (anything with an RSS or Atom
+  feed) are gathered from the last day, a model writes a spoken briefing of about five minutes on them - the stories
+  that matter to you first, in plain speech - and ElevenLabs reads it aloud. The episode is saved in your own
+  S3-compatible bucket (AWS S3, Cloudflare R2, MinIO and the like) with a podcast feed beside it: add the feed's address
+  to Apple Podcasts, Pocket Casts or any podcast app once, and each morning's episode is there for the drive or the
+  walk, with the stories and their links in its notes. A morning with nothing new makes no episode. Only the items'
+  titles and their own short summaries go to the model. Needs: an AI credential called model, an ElevenLabs credential
+  called elevenlabs, and an S3 credential called bucket on a bucket whose files anyone may read (a public bucket or a
+  public domain in front of it), its public address in the first step. With a Telegram chat's id in the first step and
+  a Telegram credential called telegram, each episode also arrives in that chat as audio to play, the stories' links
+  under it.
+category: AI
+trigger:
+  schedule: { every: weekday, at: "06:00", timezone: Europe/London }
+sample:
+  scheduled_at: "2026-12-15T06:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the sources (a site's or blog's feed address - a page that offers a feed works
+      # too), what you care about, the show's name, the bucket's public address and the ElevenLabs voice.
+      sources: >-
+        {{ [{name: "Trade news", url: "https://news.trade.example/feed.xml"},
+            {name: "An industry blog", url: "https://blog.example.com/rss"}] }}
+      interests: '{{ "running a small design studio: clients, pricing, hiring and the tools of the trade" }}'
+      show: '{{ "My morning briefing" }}'
+      public: '{{ "https://podcast.example.com" }}'
+      voice_id: '{{ "21m00Tcm4TlvDq8ikWAM" }}'
+      minutes: '{{ 5 }}'
+      # To get each episode in Telegram too, put the chat's id here (and add a Telegram bot's credential).
+      telegram_chat: '{{ "" }}'
+  - name: each_source
+    for_each:
+      items: '{{ steps.settings.sources }}'
+      steps:
+        - name: read
+          web: { action: feed, url: "{{ item.url }}", max_items: 20 }
+          on_error: continue
+          retry: { attempts: 2, wait: 30s }
+        - name: from_source
+          set:
+            name: '{{ item.name }}'
+            items: >-
+              {{ ForAll(Filter(Coalesce(steps.read.items, []) As i, And(Not(IsBlank(i.link)), Not(IsBlank(i.date)))) As j,
+              {title: Coalesce(j.title, "(no title)"), link: j.link, date: j.date, source: item.name,
+               summary: Left(regex_replace(Coalesce(j.summary, ""), "\s+", " "), 300)}) }}
+  # The last day's items (on Mondays, since Friday's), the newest first.
+  - name: gathered
+    set:
+      items: >-
+        {{ FirstN(Sort(Filter(Flatten(ForAll(steps.each_source As s, s.from_source.items)) As k,
+        diff_time(Now(), k.date, "hours") <= If(weekday(Now(), "Europe/London") = 2, 74, 26)), parse_time(date), "desc"), 20) }}
+  - where: '{{ CountRows(steps.gathered.items) > 0 }}'
+  - name: day
+    set:
+      date: '{{ format_time(Now(), "%Y-%m-%d", "Europe/London") }}'
+      spoken: '{{ format_time(Now(), "%A %d %B", "Europe/London") }}'
+  - name: script
+    ai:
+      credential: model
+      system: >-
+        You write a short morning podcast for one listener, to be read aloud by a single voice. Start with the day and
+        one line on what is coming. Take the stories that matter most to the listener's interests first; leave out
+        the ones that do not matter. For each: what happened and why it may matter, in two to four plain spoken
+        sentences, naming the source. No lists, headings, links, symbols or abbreviations a voice would stumble on;
+        write numbers as they are said. Use only what the items say. End with one short closing line.
+      prompt: >-
+        {{ "Show: " & steps.settings.show & ". Day: " & steps.day.spoken & ". Length: about " & steps.settings.minutes &
+           " minutes (" & steps.settings.minutes * 140 & " words)." & Char(10) & "The listener is interested in: " &
+           steps.settings.interests & Char(10) & Char(10) & "The items:" & Char(10) &
+           Concat(steps.gathered.items, "- " & title & " (" & source & "): " & summary, Char(10)) }}
+      schema:
+        type: object
+        properties:
+          title: { type: string, maxLength: 90, description: "the episode's title: the day's main story in a few words" }
+          script: { type: string, maxLength: 9000 }
+        required: [title, script]
+      max_tokens: 3000
+    retry: { attempts: 2, wait: 30s }
+  - name: words
+    set:
+      title: '{{ If(steps.script.json.title <> Blank(), steps.script.json.title, steps.settings.show & " - " & steps.day.spoken) }}'
+      script: '{{ If(steps.script.json.script <> Blank(), steps.script.json.script, steps.script.text) }}'
+  - name: voice
+    elevenlabs:
+      action: text_to_speech
+      credential: elevenlabs
+      voice_id: "{{ steps.settings.voice_id }}"
+      text: "{{ Left(steps.words.script, 9500) }}"
+      model_id: eleven_multilingual_v2
+      output_format: mp3_44100_128
+    retry: { attempts: 3, wait: 30s }
+  - name: episode
+    storage:
+      action: write
+      credential: bucket
+      path: 'episodes/{{ steps.day.date }}.mp3'
+      file: "{{ steps.voice }}"
+      overwrite: true
+    retry: { attempts: 3, wait: 30s }
+  # The episode's notes: a title line, then every story it was made from, with its link.
+  - name: notes
+    storage:
+      action: write
+      credential: bucket
+      path: 'episodes/{{ steps.day.date }}.txt'
+      file: >-
+        {{ steps.words.title & Char(10) & Char(10) &
+           Concat(steps.gathered.items, "- " & title & " (" & source & ")" & Char(10) & "  " & link, Char(10)) }}
+      overwrite: true
+    retry: { attempts: 3, wait: 30s }
+  # The feed is made again from the episodes in the bucket, the newest 30: nothing is kept anywhere else.
+  - name: episodes
+    storage: { action: list, credential: bucket, path: episodes, pattern: "*.mp3" }
+    retry: { attempts: 3, wait: 30s }
+  - name: feed
+    storage:
+      action: write
+      credential: bucket
+      path: feed.xml
+      overwrite: true
+      file: >-
+        {{ "<?xml version=""1.0"" encoding=""UTF-8""?>" & Char(10) &
+           "<rss version=""2.0"" xmlns:itunes=""http://www.itunes.com/dtds/podcast-1.0.dtd""><channel>" &
+           "<title>" & htmlencode(steps.settings.show) & "</title><link>" & steps.settings.public & "</link>" &
+           "<description>" & htmlencode("A private morning briefing on " & steps.settings.interests) & "</description>" &
+           "<language>en</language><itunes:block>Yes</itunes:block>" &
+           Concat(FirstN(Sort(steps.episodes.files, name, "desc"), 30),
+             "<item><title>" & htmlencode(steps.settings.show & " - " & format_time(parse_time(Left(name, 10) & "T06:00:00Z"), "%A %d %B %Y")) & "</title>" &
+             "<enclosure url=""" & steps.settings.public & "/episodes/" & name & """ length=""" & size & """ type=""audio/mpeg""/>" &
+             "<guid isPermaLink=""false"">" & htmlencode(steps.settings.show & "-" & Left(name, 10)) & "</guid>" &
+             "<pubDate>" & format_time(parse_time(Left(name, 10) & "T06:00:00Z"), "%a, %d %b %Y %H:%M:%S +0000") & "</pubDate>" &
+             "<description>" & htmlencode("The stories and their links: " & steps.settings.public & "/episodes/" & Left(name, 10) & ".txt") & "</description></item>", "") &
+           "</channel></rss>" }}
+    retry: { attempts: 3, wait: 30s }
+  # With a Telegram chat set, the episode also goes there as audio to play in the chat, the stories' links under it
+  # (a caption holds 1,024 characters).
+  - name: to_telegram
+    if:
+      when: '{{ Not(IsBlank(steps.settings.telegram_chat)) }}'
+      then:
+        - name: in_chat
+          telegram:
+            action: send_audio
+            credential: telegram
+            chat_id: "{{ steps.settings.telegram_chat }}"
+            audio: "{{ steps.voice }}"
+            title: "{{ steps.words.title }}"
+            performer: "{{ steps.settings.show }}"
+            caption: '{{ Left(Concat(steps.gathered.items, title & Char(10) & link, Char(10) & Char(10)), 1024) }}'
+          retry: { attempts: 3, wait: 30s }
+  - name: done
+    set:
+      feed: '{{ steps.settings.public & "/feed.xml" }}'
+      episode: '{{ steps.settings.public & "/episodes/" & steps.day.date & ".mp3" }}'
+      stories: '{{ CountRows(steps.gathered.items) }}'

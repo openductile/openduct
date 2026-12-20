@@ -1,0 +1,158 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# OpenCode: written by hand from OpenCode's documentation, read 2026-12-19: the API reference
+# (https://opencode.ai/docs/build/api, with its OpenAPI 3.1 description at https://opencode.ai/docs/openapi.json) for
+# every path, parameter and answer, and Web (https://opencode.ai/docs/web) for the server - opencode serve, port 4096
+# in its examples - and its sign-in: Basic, the user name always opencode, the password the server's own. The
+# reference calls the API experimental. Labels and descriptions are our own words.
+format: 2
+app: opencode
+name: OpenCode
+category: developer
+description: "The OpenCode coding agent on a server of your own: a session started in a project's folder, a task sent to it, and its replies read once it is done."
+docs: https://opencode.ai/docs/build/api
+base_url_field: address
+sign_in:
+  - id: opencode
+    label: "Your OpenCode server's address and password"
+    fields:
+      - { name: address, label: "Your OpenCode server's address, such as http://127.0.0.1:4096" }
+      - { name: password, label: "The server password (the one opencode serve prints, or its OPENCODE_PASSWORD)", secret: true }
+    basic: { username: opencode, password: "{{ credential.password }}" }
+check: get_info
+# A refusal is {_tag, message}: InvalidRequestError, UnauthorizedError, SessionNotFoundError, ConflictError ...
+error: "status < 400 ? null : (type(value) == map && has(value.message) ? string(value.message) : null)"
+actions:
+  get_info:
+    label: Get the server's details
+    description: "The server's version, its process, the addresses it answers at and its folders. It reads nothing of a session, so it is what Check asks."
+    method: GET
+    path: /api/info
+    output: { version: text, pid: number, hostname: text, urls: list, paths: record }
+  create_session:
+    label: Start a session
+    description: >-
+      A new session in a folder on the server - the project the agent works in; the server's own working folder when
+      none is given. It gives the session with its id, which the other actions take. No task is sent yet.
+    write: true
+    method: POST
+    path: /api/session
+    inputs:
+      - { name: title, label: "A title for the session" }
+      - { name: directory, label: "The folder on the server to work in, as a full path (empty: the server's working folder)" }
+      - { name: agent, label: "The agent to use, by its name (empty: the default)" }
+      - { name: provider_id, label: "The model's provider, such as anthropic (with the model's id; empty: the default model)" }
+      - { name: model_id, label: "The model's id at that provider (with the provider)" }
+      - { name: id, label: "An id of your own for the session, beginning with ses: asked again with it, the same session is given back" }
+    send:
+      id: "{{ input.id }}"
+      title: "{{ input.title }}"
+      agent: "{{ input.agent }}"
+      model: { id: "{{ input.model_id }}", providerID: "{{ input.provider_id }}" }
+      location: { directory: "{{ input.directory }}" }
+    result: value.data
+    output: &session { id: text, projectID: text, title: text, agent: text, model: record, cost: number, tokens: record, outcome: text, time: record, location: record }
+  send_message:
+    label: Send a task
+    description: >-
+      Sends the session a message - the task, or a follow-up - and starts the agent on it. It answers as soon as the
+      message is taken, not when the agent is done: wait for the session, then list its messages for the reply. The
+      agent's work spends the model's tokens.
+    write: true
+    method: POST
+    path: "/api/session/{{ input.session_id }}/prompt"
+    inputs:
+      - { name: session_id, label: "The session's id", required: true }
+      - { name: text, label: "The task, in words", required: true }
+      - { name: delivery, label: "While the agent is at work: steer (before its next step, the default) or queue (after it finishes)" }
+      - { name: id, label: "An id of your own for the message, beginning with msg_: sent again with it, the first message is given back" }
+    send:
+      id: "{{ input.id }}"
+      text: "{{ input.text }}"
+      delivery: "{{ input.delivery }}"
+    result: value.data
+    output: { id: text, sessionID: text, type: text, payload: record, delivery: text, time: record }
+  wait_for_session:
+    label: Wait until a session is done
+    description: >-
+      Waits, up to five minutes, until the session's agent stops running; it answers at once when the agent is idle.
+      OpenCode marks this request experimental: it may change.
+    method: POST
+    path: "/api/experimental/session/{{ input.session_id }}/wait"
+    body: none
+    timeout: 300
+    inputs:
+      - { name: session_id, label: "The session's id", required: true }
+    result: "{'session_id': input.session_id, 'idle': status == 204}"
+    output: { session_id: text, idle: boolean }
+  get_session:
+    label: Look up a session
+    description: "A session by its id: its title, folder, agent and model, what it has cost and the tokens used, and how its last run ended (succeeded, failed or interrupted)."
+    method: GET
+    path: "/api/session/{{ input.session_id }}"
+    inputs:
+      - { name: session_id, label: "The session's id", required: true }
+    result: value.data
+    output: *session
+  list_sessions:
+    label: List sessions
+    description: "The server's sessions, newest first unless asked otherwise, optionally only those of one folder or whose title holds some words."
+    method: GET
+    path: /api/session
+    inputs:
+      - { name: search, label: "Only sessions whose title holds this text" }
+      - { name: directory, label: "Only sessions of this folder (its full path)" }
+      - { name: order, label: "desc (newest first) or asc (oldest first)" }
+      - { name: limit, label: "At most this many (50 when empty)", kind: number }
+    query:
+      search: "{{ input.search }}"
+      directory: "{{ input.directory }}"
+      order: "{{ input.order }}"
+      limit: "{{ input.limit }}"
+    items: value.data
+    next: >-
+      (has(input.limit) && input.limit != null && size(value.data) >= input.limit)
+      || !has(value.cursor) || value.cursor == null || !has(value.cursor.next) || value.cursor.next == null
+      ? null : {'cursor': value.cursor.next}
+    output: *session
+  list_active_sessions:
+    label: List the sessions at work
+    description: "The sessions whose agent is running right now on this server. A session that is not listed is idle."
+    method: GET
+    path: /api/session/active
+    items: "keys(value.data).map(k, {'id': k, 'type': value.data[k].type})"
+    output: { id: text, type: text }
+  list_messages:
+    label: List a session's messages
+    description: >-
+      What was said in a session: the tasks sent (user), the agent's replies (assistant, their words under content),
+      and how each run ended (idle, with its outcome). Ask for one type - assistant - and desc with a limit of 1 for
+      the newest reply.
+    method: GET
+    path: "/api/session/{{ input.session_id }}/message"
+    inputs:
+      - { name: session_id, label: "The session's id", required: true }
+      - { name: type, label: "Only messages of this type: user, assistant, idle, shell, system ..." }
+      - { name: order, label: "desc (newest first) or asc (oldest first)" }
+      - { name: limit, label: "At most this many", kind: number }
+    # A cursor is never sent with an order: the cursor carries it.
+    query:
+      type: "{{ input.type }}"
+      order: "{{ If(IsBlank(page), input.order, Blank()) }}"
+      limit: "{{ input.limit }}"
+    items: value.data
+    next: >-
+      (has(input.limit) && input.limit != null && size(value.data) >= input.limit)
+      || !has(value.cursor) || value.cursor == null || !has(value.cursor.next) || value.cursor.next == null
+      ? null : {'cursor': value.cursor.next}
+    output: { id: text, type: text, text: text, content: list, agent: text, model: record, finish: text, outcome: text, error: record, cost: number, tokens: record, time: record }
+  interrupt_session:
+    label: Stop a session's agent
+    description: "Stops the session's agent if it is running on this server; interrupted is false when nothing was running."
+    write: true
+    method: POST
+    path: "/api/session/{{ input.session_id }}/interrupt"
+    body: none
+    inputs:
+      - { name: session_id, label: "The session's id", required: true }
+    output: { interrupted: boolean }

@@ -129,7 +129,8 @@ async fn one(state: &State, call: &Call, name: &str) -> Answer {
     }
 }
 
-/// Columns as a request gives them: `[{name, type, from?}]` - `from` the column a renamed one was.
+/// Columns as a request gives them: `[{name, type, dimensions?, from?}]` - `dimensions` a vector's length, `from`
+/// the column a renamed one was.
 fn columns_given(body: &Json) -> Result<Vec<(Column, Option<String>)>, String> {
     let items = body
         .get("columns")
@@ -139,12 +140,15 @@ fn columns_given(body: &Json) -> Result<Vec<(Column, Option<String>)>, String> {
     for (i, item) in items.iter().enumerate().take(MAX_COLUMNS + 1) {
         let name = item.get("name").and_then(Json::as_str).unwrap_or_default().trim();
         let kind = item.get("type").and_then(Json::as_str).unwrap_or("text");
-        let kind = ColumnType::parse(kind).ok_or_else(|| {
-            format!(
-                "column {}: the type text, number, boolean, datetime or json, not {kind:?}",
-                i + 1
-            )
-        })?;
+        let dimensions =
+            match item.get("dimensions") {
+                None | Some(Json::Null) => None,
+                Some(d) => Some(d.as_u64().ok_or_else(|| {
+                    format!("column {}: dimensions: a vector's length, a whole number", i + 1)
+                })?),
+            };
+        let kind =
+            ColumnType::with_dimensions(kind, dimensions).map_err(|e| format!("column {}: {e}", i + 1))?;
         let from = item.get("from").and_then(Json::as_str).map(str::to_owned);
         out.push((
             Column {
@@ -167,6 +171,7 @@ fn defs_of(columns: &[Column]) -> Vec<ColumnDef> {
         .map(|c| ColumnDef {
             name: c.name.clone(),
             kind: c.kind.name().to_owned(),
+            dimensions: c.kind.dimensions(),
         })
         .collect()
 }
@@ -321,6 +326,8 @@ async fn alter(state: &State, call: &Call, name: &str) -> Answer {
                 def.name = n.to_owned();
             }
             let mut put = Vec::new();
+            // A vector column that says no length: the length of the first vector it holds, and the row holding it.
+            let mut lengths: std::collections::HashMap<&str, (usize, u64)> = std::collections::HashMap::new();
             for row in data.rows.values() {
                 let mut values = Record::new();
                 for (column, from) in &columns {
@@ -338,6 +345,18 @@ async fn alter(state: &State, call: &Call, name: &str) -> Answer {
                             row.id, column.name
                         )
                     })?;
+                    if let (ColumnType::Vector(None), Value::List(items)) = (column.kind, &value) {
+                        let (length, first) = *lengths.entry(&column.name).or_insert((items.len(), row.id));
+                        if items.len() != length {
+                            return Err(format!(
+                                "row {}: {}: a vector of {} numbers, but row {first} holds one of {length}: a \
+                                 column's vectors are all as long",
+                                row.id,
+                                column.name,
+                                items.len()
+                            ));
+                        }
+                    }
                     values.insert(column.name.clone(), value);
                 }
                 if Value::record(values.clone()).to_json() != Value::Record(Arc::clone(&row.values)).to_json()
@@ -690,6 +709,8 @@ async fn states(state: &State, call: &Call) -> Answer {
     let workflows = state.model.workflows.all().await;
     let out: Vec<Json> = kept
         .into_iter()
+        // What is kept of a workflow's answers' shapes is beside its state, not of it: /api/workflows/<id>/shape.
+        .filter(|(workflow, ..)| !openduct_flow::shape_change::is_kept_shape(workflow))
         .map(|(workflow, values, updated)| {
             let value = Value::record(values.as_ref().clone());
             let name = workflows

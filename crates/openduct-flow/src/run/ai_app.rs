@@ -1,7 +1,8 @@
 // Copyright 2026 Ductile AI, Inc
 // SPDX-License-Identifier: Apache-2.0
 
-//! An `ai` or `embed` step in a run (and the model steps that are not a conversation, [`crate::ai_make`]) (see [`crate::ai`]): its fields worked out, the run's files it names given to the
+//! An `ai` or `embed` step in a run (and the model steps that are not a conversation, [`crate::ai_make`]; a video's,
+//! [`super::video`]) (see [`crate::ai`]): its fields worked out, the run's files it names given to the
 //! model ([`crate::ai_media`]), its request sent - streamed when a chat shows it as it is written - and asked again
 //! without a setting the model refused. When the model fails for its own reasons, the step's fallback models are
 //! asked in turn ([`crate::ai_fallback`]).
@@ -36,6 +37,10 @@ impl Run<'_> {
                 name.clone(),
                 tree(value, env).map_err(|e| format!("{name}: {e}"))?,
             );
+        }
+        // make_video: asked for, then waited on - between its checks, a workflow's own run waits on the log.
+        if app.app == "make_video" {
+            return self.make_video(step, &credential, &fields).await;
         }
         // transcribe, make_image and speak: not a conversation, each its own request
         if crate::ai_make::KINDS.contains(&app.app) {

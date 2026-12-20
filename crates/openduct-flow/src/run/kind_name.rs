@@ -14,6 +14,7 @@ pub(super) fn kind_name(kind: &Kind) -> &'static str {
         Kind::If { .. } => "if",
         Kind::ForEach { .. } => "for_each",
         Kind::Parallel(_) => "parallel",
+        Kind::Repeat(r) if r.rounds.is_some() => "rounds",
         Kind::Repeat(_) => "repeat",
         Kind::Http(_) => "http",
         Kind::Lookup { .. } => "lookup",

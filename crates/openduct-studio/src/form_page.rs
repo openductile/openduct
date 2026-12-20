@@ -113,6 +113,10 @@ pub(crate) struct Filled<'a> {
 /// A form's page.
 pub(crate) fn form_page(form: &Form, filled: &Filled<'_>) -> String {
     let mut body = format!("<h1>{}</h1>", escape(&form.title));
+    // What an approval is about (a version, a file's sha256): shown small, kept with the answer.
+    if let Some(approval) = form.approval.as_ref().filter(|a| !a.about.is_empty()) {
+        let _ = write!(body, "<p class=\"help\">About: {}</p>", escape(&approval.about));
+    }
     body.push_str(&paragraphs(&form.description, "lead"));
     let general: Vec<&str> = filled
         .problems
@@ -147,15 +151,35 @@ pub(crate) fn form_page(form: &Form, filled: &Filled<'_>) -> String {
         body.push_str(&field_html(field, filled));
     }
     if let Some(approval) = &form.approval
-        && approval.comment
+        && approval.asks_comment()
     {
         let comment = value_of(filled, "_comment").unwrap_or_default();
+        // A choice that needs one says so; the others take it or not.
+        let needed: Vec<String> = approval
+            .choices
+            .iter()
+            .filter(|c| c.comment == openduct_flow::forms::Comment::Must)
+            .map(|c| c.name.clone())
+            .collect();
+        let said = if needed.is_empty() {
+            "(optional)".to_owned()
+        } else {
+            format!("(needed for {})", needed.join(", "))
+        };
         let _ = write!(
             body,
-            "<div class=\"field\"><label for=\"f-_comment\">Comment <span class=\"help\">(optional)</span></label>\
+            "<div class=\"field\"><label for=\"f-_comment\">Comment <span class=\"help\">{}</span></label>\
              <textarea id=\"f-_comment\" name=\"_comment\" maxlength=\"5000\">{}</textarea></div>",
+            escape(&said),
             escape(comment)
         );
+        if let Some(problem) = filled.problems.iter().find(|(f, _)| f == "_comment") {
+            let _ = write!(
+                body,
+                "<p class=\"help\" role=\"alert\">{}</p>",
+                escape(&problem.1)
+            );
+        }
     }
     if filled.password {
         let _ = write!(
@@ -173,29 +197,36 @@ pub(crate) fn form_page(form: &Form, filled: &Filled<'_>) -> String {
         );
     }
     body.push_str("<div class=\"actions\">");
+    let class = |style: &str| match style {
+        "primary" => "approve",
+        "danger" => "reject",
+        _ => "",
+    };
     match &form.approval {
-        // send and wait in a messenger: a button pressed there opens the page with its choice, sent with one press.
-        Some(approval) if matches!(filled.choice, Some("approve" | "reject")) => {
-            let (value, label) = if filled.choice == Some("approve") {
-                ("approve", &approval.approve)
-            } else {
-                ("reject", &approval.reject)
-            };
-            let _ = write!(
-                body,
-                "<button type=\"submit\" name=\"_decision\" value=\"{value}\" class=\"{value}\">{}</button>\
-                 <a href=\"?\" class=\"help\">Choose again</a>",
-                escape(label)
-            );
-        }
         Some(approval) => {
-            let _ = write!(
-                body,
-                "<button type=\"submit\" name=\"_decision\" value=\"approve\" class=\"approve\">{}</button>\
-                 <button type=\"submit\" name=\"_decision\" value=\"reject\" class=\"reject\">{}</button>",
-                escape(&approval.approve),
-                escape(&approval.reject)
-            );
+            let offered = approval.offered();
+            // send and wait in a messenger: a button pressed there opens the page with its choice, sent with one press.
+            let chosen: Vec<_> = offered
+                .iter()
+                .filter(|o| filled.choice == Some(o.value.as_str()))
+                .collect();
+            let shown = if chosen.is_empty() {
+                offered.iter().collect()
+            } else {
+                chosen.clone()
+            };
+            for o in shown {
+                let _ = write!(
+                    body,
+                    "<button type=\"submit\" name=\"_decision\" value=\"{}\" class=\"{}\">{}</button>",
+                    escape(&o.value),
+                    class(o.style),
+                    escape(&o.label)
+                );
+            }
+            if !chosen.is_empty() {
+                body.push_str("<a href=\"?\" class=\"help\">Choose again</a>");
+            }
         }
         None => {
             let _ = write!(body, "<button type=\"submit\">{}</button>", escape(&form.button));
@@ -442,12 +473,7 @@ mod tests {
     #[test]
     fn a_choice_made_in_a_messenger_shows_its_button_alone() {
         let mut approval = form();
-        approval.approval = Some(openduct_flow::forms::Approval {
-            approve: "Yes".to_owned(),
-            reject: "No".to_owned(),
-            comment: true,
-            approvers: Vec::new(),
-        });
+        approval.approval = Some(openduct_flow::forms::Approval::plain("Yes", "No", true));
         let shown = |choice| {
             form_page(
                 &approval,
@@ -464,6 +490,60 @@ mod tests {
         let both = shown(None);
         assert!(both.contains("value=\"reject\"") && both.contains("value=\"approve\""));
         assert_eq!(shown(Some("maybe")), both, "only approve or reject is a choice");
+    }
+
+    #[test]
+    fn an_approval_s_own_choices_are_its_buttons_and_what_it_is_about_is_shown_small() {
+        use openduct_flow::forms::{Approval, Choice, Comment};
+        let mut asked = form();
+        let mut approval = Approval::plain("Approve", "Reject", false);
+        approval.choices = vec![
+            Choice {
+                name: "Post it".to_owned(),
+                comment: Comment::No,
+            },
+            Choice {
+                name: "Change".to_owned(),
+                comment: Comment::Must,
+            },
+            Choice {
+                name: "Drop".to_owned(),
+                comment: Comment::No,
+            },
+        ];
+        approval.about = "version 3, a1b2c3".to_owned();
+        asked.approval = Some(approval);
+        let shown = |choice| {
+            form_page(
+                &asked,
+                &Filled {
+                    token: "t",
+                    choice,
+                    ..Filled::default()
+                },
+            )
+        };
+        let all = shown(None);
+        assert!(
+            all.contains("<p class=\"help\">About: version 3, a1b2c3</p>"),
+            "{all}"
+        );
+        assert!(
+            all.contains("value=\"1\" class=\"approve\">Post it</button>")
+                && all.contains("value=\"2\" class=\"\">Change</button>")
+                && all.contains("value=\"3\" class=\"reject\">Drop</button>"),
+            "{all}"
+        );
+        assert!(
+            all.contains("(needed for Change)") && !all.contains("value=\"approve\""),
+            "{all}"
+        );
+        let change = shown(Some("2"));
+        assert!(
+            change.contains("value=\"2\"")
+                && !change.contains("value=\"1\"")
+                && change.contains("Choose again")
+        );
     }
 
     #[test]

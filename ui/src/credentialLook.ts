@@ -51,6 +51,43 @@ export const KIND_LOOK: Record<string, KindLook> = {
   mongodb: { name: "MongoDB", icon: "mongodb", family: "data", blurb: "Documents for mongodb steps, Atlas Vector Search, agents' memory" },
   ldap: { name: "LDAP directory", icon: "ldap", family: "data", blurb: "OpenLDAP, Active Directory or another directory, for ldap steps" },
   imap: { name: "Mailbox (IMAP)", icon: "mailbox", family: "message", blurb: "Any mailbox: Gmail, Outlook, your host's" }, // messaging
+  nats: { name: "NATS (Device Connect)", icon: "topic", family: "call", blurb: "Devices on Device Connect, for an agent's device tools" }, // devices
+  // outside stores of secrets: another credential's field reads secret://<this one's name>/<path>#<key>
+  aws_secrets_manager: { name: "AWS Secrets Manager", icon: "storage", family: "data", blurb: "A store of secrets other credentials read from" },
+  hashicorp_vault: { name: "HashiCorp Vault", icon: "storage", family: "data", blurb: "A store of secrets (KV version 2)" },
+  azure_key_vault: { name: "Azure Key Vault", icon: "storage", family: "data", blurb: "A store of secrets, read as an app" },
+  google_secret_manager: { name: "Google Secret Manager", icon: "storage", family: "data", blurb: "A store of secrets, read as a service account" },
+  onepassword_connect: { name: "1Password Connect", icon: "storage", family: "data", blurb: "Items of 1Password vaults, through a Connect server" },
+  infisical: { name: "Infisical", icon: "storage", family: "data", blurb: "A store of secrets, read as a machine identity" },
+};
+
+/** outside stores of secrets: what a secret field may hold instead of its value. */
+export const STORE_HINT = "or secret://<store>/<path>#<key> to read it from a store of secrets when it is used";
+
+// outside stores of secrets: the fields of the stores' own credentials.
+const STORE_FIELDS: Record<string, FieldLook> = {
+  access_key_id: { label: "Access key id" },
+  secret_access_key: { label: "Secret access key" },
+  address: { label: "Address", placeholder: "https://vault.example.com:8200", wide: true },
+  role_id: { label: "AppRole role id", hint: "instead of a token" },
+  secret_id: { label: "AppRole secret id" },
+  mount: { label: "KV mount", placeholder: "secret" },
+  namespace: { label: "Namespace", hint: "Vault Enterprise or HCP" },
+  vault: { label: "Key vault's name", placeholder: "shop-vault" },
+  tenant_id: { label: "Tenant id" },
+  service_account_key: { label: "Service account key file", placeholder: '{"type": "service_account", ...}', multiline: true, wide: true, hint: "the JSON Google gives" },
+  project: { label: "Project", hint: "if not the service account's own" },
+  project_id: { label: "Project id" },
+  environment: { label: "Environment", placeholder: "prod" },
+};
+
+// devices: a NATS server's fields (username, password and ca are shared).
+const NATS_FIELDS: Record<string, FieldLook> = {
+  url: { label: "Server", placeholder: "nats://registry.lab:4222 (tls:// for TLS)", wide: true },
+  tenant: { label: "Tenant", placeholder: "default" },
+  creds: { label: "Credentials file", placeholder: "The whole .creds file", multiline: true, wide: true, hint: "a user's JWT and NKey seed, as Device Connect's secure setup makes" },
+  nkey_seed: { label: "NKey seed", placeholder: "SU...", hint: "instead of a .creds file, where the server takes an NKey alone" },
+  token: { label: "Token", hint: "where the server takes a token" },
 };
 
 // vector stores: the fields of the vector databases' credentials.
@@ -193,12 +230,18 @@ export const KEPT_FIELDS: Record<string, string[]> = { oauth2: ["access_token", 
 /** How field `name` of a `kind` credential is shown. */
 export function fieldLook(kind: string, name: string): FieldLook {
   if (HTTP_FIELDS[kind]?.[name]) return HTTP_FIELDS[kind]![name]!;
+  if (KIND_LOOK[kind]?.blurb.includes("secrets") || kind === "onepassword_connect") {
+    if (kind === "infisical" && name === "address") return { label: "Address", placeholder: "https://app.infisical.com", hint: "a server of your own", wide: true };
+    if (kind === "aws_secrets_manager" && name === "endpoint") return { label: "Address", placeholder: "https://vpce-....secretsmanager.us-east-1.vpce.amazonaws.com", hint: "a VPC endpoint's", wide: true };
+    if (STORE_FIELDS[name]) return STORE_FIELDS[name]!;
+  }
   if ((kind === "mysql" || kind === "sqlserver") && DATABASE_FIELDS[name]) return DATABASE_FIELDS[name]!; // sql databases
   if (kind === "jwt" && JWT_FIELDS[name]) return JWT_FIELDS[name]!; // data steps
   // storage places: an Azure account's own address, for a store other than Azure's.
   if (kind === "azure_blob" && name === "endpoint") return { label: "Address", placeholder: "http://127.0.0.1:10000/devstoreaccount1", wide: true, hint: "Azurite, or a store other than Azure's" };
   if (kind === "azure_blob" && name === "prefix") return { label: "Prefix", placeholder: "exports/", hint: "every name is inside it" };
   if (VECTOR_FIELDS[kind]?.[name]) return VECTOR_FIELDS[kind]![name]!; // vector stores
+  if (kind === "nats" && NATS_FIELDS[name]) return NATS_FIELDS[name]!; // devices
   if (name === "url") {
     if (kind === "redis") return { label: "Server", placeholder: "redis://host:6379/0 (rediss:// for TLS)", wide: true }; // storage
     return kind === "postgres"

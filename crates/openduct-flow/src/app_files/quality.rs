@@ -114,6 +114,8 @@ pub struct Report {
     pub score: u32,
     /// What would raise the score, in plain words.
     pub missing: Vec<String>,
+    /// The send guard: actions with an input that looks like it names a person, none marked as one.
+    pub unmarked_recipients: Vec<String>,
 }
 
 /// The actions a set of recordings (`(file, text)`) records, and whether one records a refusal.
@@ -210,6 +212,14 @@ pub fn report(app: &AppDef, recordings: &[(String, String)], readme: bool) -> Re
     if !labelled {
         missing.push("a sign-in without a label".to_owned());
     }
+    let unmarked_recipients = crate::send_guard::recipients::unmarked(app);
+    if !unmarked_recipients.is_empty() {
+        let names: Vec<&str> = unmarked_recipients.iter().map(String::as_str).collect();
+        missing.push(format!(
+            "no recipient marked on {} (recipient: phone, email, chat or attendees, for the send guard)",
+            listed(&names)
+        ));
+    }
     Report {
         actions: total,
         described: total - undescribed.len(),
@@ -226,6 +236,7 @@ pub fn report(app: &AppDef, recordings: &[(String, String)], readme: bool) -> Re
         readme,
         score,
         missing,
+        unmarked_recipients,
     }
 }
 
@@ -280,7 +291,7 @@ impl Report {
             "score": self.score, "bar": BAR, "meets": self.meets(BAR), "actions": self.actions,
             "described": self.described, "with_output": self.with_output, "recorded": self.recorded,
             "refusal": self.refusal, "sign_ins": sign_ins, "hosts": self.hosts, "docs": self.docs,
-            "readme": self.readme, "missing": self.missing,
+            "readme": self.readme, "missing": self.missing, "unmarked_recipients": self.unmarked_recipients,
         })
     }
 }

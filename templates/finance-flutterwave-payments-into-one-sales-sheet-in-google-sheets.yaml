@@ -1,0 +1,78 @@
+format: 2
+name: Put every Flutterwave payment into one sales sheet in Google Sheets
+description: >-
+  For shops and service businesses in Nigeria, Ghana, Kenya and beyond that take card, bank transfer, mobile money
+  and USSD payments through Flutterwave. Each successful payment is written as one row of your sales sheet the
+  moment Flutterwave reports it: the date and time on your clock, your own reference for the sale, the customer's
+  name and email, the amount and currency, how they paid, and Flutterwave's fee - always in the same shape, so the
+  sheet adds up and sorts whatever the payment method was. Amounts arrive as text from some channels and as
+  numbers from others; here they are always numbers. Failed and pending charges, and events that are not charges,
+  write nothing, and a payment Flutterwave reports twice is written once. The same row shape takes a second
+  payment provider's sales later: only the mapping step changes. Nothing is sent to a model. Needs: a Google
+  Sheets sign-in called sheets, a credential called flutterwave_webhook of the kind header (name verif-hash, value
+  the secret hash you set in Flutterwave), and this workflow's address entered in Flutterwave (Settings →
+  Webhooks) with that secret hash.
+category: Finance
+trigger:
+  webhook:
+    # Flutterwave sends your secret hash in the verif-hash header: a call without it is refused.
+    credential: flutterwave_webhook
+    # A charge reported again - Flutterwave retries three times - is written once.
+    idempotency: { key: '{{ value.event & "-" & value.data.id }}', keep: 7d }
+# What a test runs on: a successful charge as Flutterwave posts it.
+sample:
+  event: charge.completed
+  data:
+    id: 285959875
+    tx_ref: SALE-2026-1187
+    flw_ref: ADAEZE/FLW270177170
+    device_fingerprint: 62wd23423rq324323qew1
+    amount: 18500
+    currency: NGN
+    charged_amount: 18500
+    app_fee: 259
+    merchant_fee: 0
+    processor_response: Approved by Financial Institution
+    auth_model: PIN
+    ip: 203.0.113.24
+    narration: CARD Transaction
+    status: successful
+    payment_type: card
+    created_at: "2026-12-18T19:17:04.000Z"
+    account_id: 17321
+    customer:
+      id: 215604089
+      name: Adaeze Okonkwo
+      phone_number: null
+      email: adaeze.okonkwo@example.com
+      created_at: "2026-12-18T19:16:20.000Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the sales sheet (its spreadsheet id, in its address, and the sheet's name), what
+      # this provider is called in the sheet, and your time zone.
+      spreadsheet_id: '{{ "1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcdef" }}'
+      sheet: '{{ "Sales" }}'
+      source: '{{ "Flutterwave" }}'
+      timezone: '{{ "Africa/Lagos" }}'
+  # One shape for every sale, whatever sent it: a provider that counts in kobo or cents is divided here.
+  - name: sale
+    set:
+      row: >-
+        {{ {source: steps.settings.source, ref: coalesce(data.tx_ref, data.reference),
+        amount: to_number(if(steps.settings.source = "Paystack", data.amount / 100, data.amount)),
+        currency: upper(coalesce(data.currency, "")),
+        paid: Or(data.status = "successful", data.status = "success")} }}
+  - where: '{{ And(Or(value.event = "charge.completed", value.event = "charge.success"), steps.sale.row.paid, steps.sale.row.amount > 0) }}'
+  - name: written
+    google_sheets:
+      action: add_rows
+      credential: sheets
+      spreadsheet_id: "{{ steps.settings.spreadsheet_id }}"
+      sheet: "{{ steps.settings.sheet }}"
+      # Paid at, source, your reference, the provider's id, customer, email, amount, currency, paid by, fee.
+      rows: >-
+        {{ [[format_time(parse_time(coalesce(data.created_at, format_time(now()))), "%Y-%m-%d %H:%M", steps.settings.timezone),
+        steps.sale.row.source, steps.sale.row.ref, Text(data.id), coalesce(data.customer.name, ""), lower(coalesce(data.customer.email, "")),
+        steps.sale.row.amount, steps.sale.row.currency, coalesce(data.payment_type, ""), to_number(coalesce(data.app_fee, 0))]] }}
+    retry: { attempts: 3, wait: 30s }

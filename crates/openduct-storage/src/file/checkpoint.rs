@@ -274,6 +274,43 @@ mod tests {
     }
 
     #[test]
+    fn a_checkpoint_s_segments_read_back_batch_by_batch_up_to_their_length_then() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FileStore::open(dir.path().join("live"), FileStoreConfig::default()).unwrap();
+        store
+            .create_topic(
+                "t",
+                TopicConfig {
+                    partitions: 1,
+                    retention_ms: None,
+                },
+            )
+            .unwrap();
+        store.append("t", 0, batch(3, -1, -1, -1, 10)).unwrap();
+        store.append("t", 0, batch(2, -1, -1, -1, 20)).unwrap();
+        let snap = dir.path().join("snap");
+        let manifest = store.checkpoint(&snap).unwrap();
+        // Written after the checkpoint: past its length, so not read.
+        store.append("t", 0, batch(1, -1, -1, -1, 30)).unwrap();
+        let segment = manifest.files.iter().find(|f| f.path.ends_with(".log")).unwrap();
+        let read = |len: u64| {
+            let mut file = std::fs::File::open(snap.join(&segment.path)).unwrap();
+            let mut out = Vec::new();
+            crate::segment_batches(&mut file, len, |b| {
+                out.push(b);
+                Ok(())
+            })
+            .map(|()| out)
+        };
+        let batches = read(segment.len).unwrap();
+        assert_eq!(batches.len(), 2);
+        let stored = store.read("t", 0, 0, usize::MAX).unwrap().batches;
+        assert_eq!(stored.get(..2), Some(&batches[..]), "as the store holds them");
+        // A length that ends inside a frame: the frame does not read.
+        assert!(read(segment.len - 1).unwrap_err().contains("does not read"));
+    }
+
+    #[test]
     fn manifest_paths_stay_inside_their_directory() {
         for good in [
             "meta.json",

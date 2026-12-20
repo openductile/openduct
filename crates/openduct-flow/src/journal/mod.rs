@@ -29,6 +29,14 @@
 //! it read ended, naming the records of that journal it set aside (a step whose settings changed since, and every one
 //! after it). A journal read back with a gap, two attempts writing over each other (a node thought lost still
 //! running), or records from before its start already taken away, is not used: the run starts from its first step.
+//!
+//! **Which runs.** Every run a workflow's runner starts: of the records its trigger gives - a scheduled time too, whose
+//! record's place is committed before it runs, found again by the batch it writes as it begins - and of the answers
+//! a run that waits goes on with (a journal of their own, `<id>.answers.steps`: their records' places are not the
+//! trigger's). A run's steps and the workflows its steps run write to the one journal.
+//!
+//! **A stop.** A runner that stops hands its runs over at the start of their next step, rather than cut a step off
+//! ([`handover`]).
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -37,10 +45,12 @@ use std::time::Duration;
 use serde_json::Value as Json;
 
 mod floors;
+mod handover;
 mod read;
 mod write;
 
 pub(crate) use floors::Floors;
+pub(crate) use handover::{Going, Handover, Next};
 pub(crate) use read::{Found, scan};
 pub(crate) use write::Progress;
 

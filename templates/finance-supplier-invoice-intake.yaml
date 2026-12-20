@@ -3,9 +3,11 @@ name: Take in supplier invoices, checked, with a reply to each
 description: >-
   Suppliers, or your e-invoicing portal, send each invoice to this workflow's address as JSON - its number, the
   supplier, their e-mail, the amount, the currency, the day it was issued, the day it is due, and the PDF in Base64.
-  Each one is checked with your own rules (in Python), and a duplicate is refused; a good one is kept in the invoices
-  data table, its PDF saved in the invoices folder, and the supplier thanked from your Gmail, while a wrong one is
-  answered with what to correct. Make the table once, under Tables: invoices (number, supplier, email, currency, issued,
+  Each one is checked with your own rules (in Python), and a duplicate is refused - the same number from the same
+  supplier, known by its tax ID when the invoice gives one (supplier_tax_id), else by its name without Ltd, GmbH, Inc.
+  and the like, so two suppliers' invoices with one number are both kept. A good one is kept in the invoices data
+  table, its PDF saved in the invoices folder, and the supplier thanked from your Gmail, while a wrong one is answered
+  with what to correct. Make the table once, under Tables: invoices (key, number, supplier, email, currency, issued,
   due as text; amount as a number); the folder is one your admin allows (--files-root invoices=...). Needs: gmail.
 category: Finance
 trigger:
@@ -15,6 +17,7 @@ trigger:
 sample:
   number: INV-2026-0417
   supplier: Harbor Paper Co.
+  supplier_tax_id: "US 12-3456789"
   email: accounts@harbor-paper.example
   amount: 1240.50
   currency: USD
@@ -25,7 +28,31 @@ sample:
 steps:
   - name: check
     python: |
+      import re
       from datetime import date
+
+      # Legal forms left out of a supplier's name, so "Harbor Paper Co." and "Harbor Paper Company" are one supplier.
+      LEGAL_FORMS = (
+          "pvt ltd", "private limited", "pty ltd", "co ltd", "ltd", "limited", "llc", "llp", "lp", "inc",
+          "incorporated", "corp", "corporation", "co", "company", "plc", "gmbh", "ag", "kg", "ug", "sa", "sas",
+          "sarl", "srl", "spa", "bv", "nv", "ab", "as", "oy", "kk",
+      )
+
+      def supplier_key(name, tax_id):
+          # The tax ID when the invoice gives one: letters and digits only, in capitals.
+          tax_id = re.sub(r"[^0-9A-Za-z]", "", str(tax_id or "")).upper()
+          if tax_id:
+              return "tax:" + tax_id
+          # Else the name in lowercase, without dots, commas and legal forms at its end.
+          name = re.sub(r"[.,]", "", str(name or "").lower())
+          name = " ".join(name.split())
+          cut = True
+          while cut:
+              cut = False
+              for form in LEGAL_FORMS:
+                  if name.endswith(" " + form):
+                      name, cut = name[: -len(form) - 1].strip(), True
+          return "name:" + name
 
       problems = []
       for field in ("number", "supplier", "email", "amount", "currency", "issued", "due"):
@@ -53,23 +80,26 @@ steps:
       email = str(value.get("email") or "").strip().lower()
       if email and "@" not in email:
           problems.append("the e-mail address is not valid")
+      number = str(value.get("number") or "").strip()
       result = {
           "ok": not problems,
           "problems": problems,
-          "number": str(value.get("number") or "").strip(),
+          "number": number,
+          # A duplicate is the same number from the same supplier: the number without spaces, its leading zeros kept.
+          "key": supplier_key(value.get("supplier"), value.get("supplier_tax_id")) + "|" + "".join(number.split()),
           "email": email,
           "amount": amount,
           "currency": currency,
       }
   - name: earlier
-    table: { name: invoices, action: get, where: { number: "{{ steps.check.number }}" }, limit: 1 }
+    table: { name: invoices, action: get, where: { key: "{{ steps.check.key }}" }, limit: 1 }
   - name: answer
     switch:
       cases:
         - label: already had
           when: '{{ Len(steps.earlier) > 0 }}'
           steps:
-            - respond: { status: 409, body: { error: "invoice {{ steps.check.number }} was sent before" } }
+            - respond: { status: 409, body: { error: "invoice {{ steps.check.number }} from {{ value.supplier }} was sent before" } }
         - label: to correct
           when: '{{ Not(steps.check.ok) }}'
           steps:
@@ -90,6 +120,7 @@ steps:
             name: invoices
             action: insert
             row:
+              key: "{{ steps.check.key }}"
               number: "{{ steps.check.number }}"
               supplier: "{{ value.supplier }}"
               email: "{{ steps.check.email }}"

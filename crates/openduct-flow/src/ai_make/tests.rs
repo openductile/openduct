@@ -16,9 +16,32 @@ fn credential(fields: &[(&str, &str)]) -> Credential {
 #[test]
 fn each_service_is_asked_its_own_way_or_refused_before_anything_is_sent() {
     let openai = credential(&[("provider", "openai")]);
-    for kind in KINDS {
+    for kind in ["transcribe", "make_image", "speak"] {
         assert_eq!(way(kind, &openai), Ok(Way::Standard), "{kind}");
     }
+    // Videos: Gemini's and xAI's own APIs, and no other - OpenAI's Videos API was shut down.
+    let e = way("make_video", &openai).unwrap_err();
+    assert_eq!(
+        e,
+        "OpenAI does not make videos through an API this step uses: use a credential of a service that does \
+         (Google Gemini (Gemini Omni Flash) or xAI (Grok Imagine))"
+    );
+    for refused in [
+        ("provider", "groq"),
+        ("provider", "mistral"),
+        ("provider", "azure"),
+    ] {
+        assert!(way("make_video", &credential(&[refused])).is_err(), "{refused:?}");
+    }
+    assert!(
+        way(
+            "make_video",
+            &credential(&[("base_url", "http://localhost:8000/v1")])
+        )
+        .is_err()
+    );
+    assert!(way("make_video", &credential(&[("provider", "gemini")])).is_ok());
+    assert!(way("make_video", &credential(&[("base_url", "https://api.x.ai/v1")])).is_ok());
     let mistral = credential(&[("base_url", "https://api.mistral.ai/v1")]);
     assert_eq!(way("transcribe", &mistral), Ok(Way::Mistral));
     assert_eq!(way("speak", &mistral), Ok(Way::Mistral));
@@ -60,6 +83,23 @@ fn choices_written_out_are_checked_as_the_workflow_is_read() {
     assert!(check("make_image", "count", &json!(0), at).is_err());
     assert!(check("speak", "format", &json!("ogg"), at).is_err());
     assert!(check("speak", "format", &json!("wav"), at).is_ok());
+    for (name, value, ok) in [
+        ("duration", json!(8), true),
+        ("duration", json!("8s"), true),
+        ("duration", json!(16), false),
+        ("duration", json!(0), false),
+        ("audio", json!(false), true),
+        ("audio", json!("no"), false),
+        ("timeout", json!("20m"), true),
+        ("timeout", json!("2h"), false),
+        ("timeout", json!("soon"), false),
+    ] {
+        assert_eq!(
+            check("make_video", name, &value, at).is_ok(),
+            ok,
+            "{name}: {value}"
+        );
+    }
     // A formula is worked out in the run, and checked then.
     assert!(check("make_image", "count", &json!("{{ value.n }}"), at).is_ok());
     assert!(check("ai", "count", &json!(99), at).is_ok());
@@ -113,4 +153,56 @@ fn base64_larger_than_a_file_may_be_is_refused_unread() {
     );
     assert_eq!(decoded("AQID", "x").unwrap(), vec![1, 2, 3]);
     assert!(decoded("*not*", "x").is_err());
+}
+
+#[tokio::test]
+async fn a_test_run_gives_a_stand_in_picture_for_each_asked_for() {
+    use crate::files::RunFiles;
+    use crate::run::DryRun;
+    let fields = |pairs: &[(&str, serde_json::Value)]| -> Fields {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), openduct_expr::Value::from_json(v)))
+            .collect()
+    };
+    let openai = credential(&[
+        ("base_url", "https://api.openai.com/v1"),
+        ("api_key", "sk-made-up"),
+    ]);
+    let effects = DryRun::default();
+    let files = RunFiles::default();
+    let two = picture::run(
+        &effects,
+        &files,
+        &openai,
+        &fields(&[
+            ("model", json!("gpt-image-1")),
+            ("prompt", json!("A lighthouse at dawn")),
+            ("count", json!(2)),
+            ("name", json!("cover")),
+        ]),
+    )
+    .await
+    .unwrap();
+    // The request is still shown, and nothing was sent.
+    assert!(two.get("test").is_some(), "{two}");
+    let made = two["files"].as_array().unwrap();
+    assert_eq!(made.len(), 2);
+    assert_eq!(two["file"], made[0]);
+    for (i, file) in made.iter().enumerate() {
+        assert_eq!(file["name"], json!(format!("cover-{}.png", i + 1)));
+        assert_eq!(file["type"], json!("image/png"));
+    }
+    // One picture is named without a number, as a real run names it; the bytes are a picture.
+    let one = picture::run(
+        &effects,
+        &RunFiles::default(),
+        &openai,
+        &fields(&[("model", json!("gpt-image-1")), ("prompt", json!("A boat"))]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(one["file"]["name"], json!("picture.png"));
+    assert_eq!(one["files"].as_array().unwrap().len(), 1);
+    assert_eq!(picture::kind_of(&picture::STAND_IN), Some("image/png"));
 }

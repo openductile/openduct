@@ -125,6 +125,37 @@ describe("retrieval steps", () => {
     expect(summaryOf("vector_store", { vector_store: { action: "add", store: "qdrant", collection: "kb" } })).toBe("add to kb");
   });
 
+  it("vector store on Supabase: a table, its search function, and no Euclidean distance", () => {
+    const seen = show("vector_store", { action: "search", store: "qdrant", credential: "", collection: "documents", query: "q" });
+    fireEvent.change(select("Kept in"), { target: { value: "supabase" } });
+    expect(seen.body).toMatchObject({ store: "supabase", table: "documents" });
+    expect("collection" in seen.body).toBe(false);
+    const nearness = within(select("Nearness")).getAllByRole("option").map((o) => o.getAttribute("value"));
+    expect(nearness).toEqual(["cosine", "inner_product"]);
+    const fn = screen.getByPlaceholderText("match_documents") as HTMLInputElement;
+    fireEvent.change(fn, { target: { value: "find_pieces" } });
+    expect(seen.body.function).toBe("find_pieces");
+    fireEvent.change(select("Kept in"), { target: { value: "postgres" } });
+    expect("function" in seen.body).toBe(false);
+  });
+
+  it("a search a model helps: other wordings, passages cut, and on a search its own model, gone when neither is asked", () => {
+    const seen = show("vector_store", { action: "search", store: "qdrant", credential: "vectors", collection: "kb", embed_with: "model", query: "q" });
+    fireEvent.change(screen.getByLabelText(/Other wordings/), { target: { value: "3" } });
+    expect(seen.body.queries).toBe(3);
+    fireEvent.click(screen.getByLabelText(/Cut each passage/));
+    expect(seen.body.compress).toBe(true);
+    fireEvent.change(screen.getByPlaceholderText("the model that rewords and cuts"), { target: { value: "small-model" } });
+    expect(seen.body.model).toBe("small-model");
+    fireEvent.change(screen.getByLabelText(/Other wordings/), { target: { value: "" } });
+    fireEvent.click(screen.getByLabelText(/Cut each passage/));
+    expect("queries" in seen.body || "compress" in seen.body || "model" in seen.body).toBe(false);
+    // A search by a vector has no question to reword.
+    cleanup();
+    show("vector_store", { action: "search", store: "qdrant", credential: "vectors", collection: "kb", vector: "value.v" });
+    expect(screen.queryByLabelText(/Other wordings/)).toBeNull();
+  });
+
   it("an agent's memory: kept by OpenDuct, or in PostgreSQL, Redis, MongoDB or a data table, each with what it needs", () => {
     const seen: { memory: Fields } = { memory: { key: "{{ value.chat }}", window: 10 } };
     function Harness() {

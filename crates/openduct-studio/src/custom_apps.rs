@@ -68,8 +68,16 @@ fn key(workspace: &str, id: &str) -> String {
     format!("{workspace}/{id}")
 }
 
-/// A workflow of `workspace`, read with its custom apps in reach (and no other workspace's).
+/// A workflow of `workspace`, read with its custom apps in reach (and no other workspace's), to be run: refused
+/// when a policy refuses one of its steps.
 pub(crate) fn workflow(workspace: &str, definition: &Value, id: Option<&str>) -> Result<Workflow, String> {
+    let workflow = read(workspace, definition, id)?;
+    crate::policies::allows(workspace, &workflow)?; // policies
+    Ok(workflow)
+}
+
+/// A workflow of `workspace` as it is written, whatever the policies say: to show it, or to take it away from an app.
+pub(crate) fn read(workspace: &str, definition: &Value, id: Option<&str>) -> Result<Workflow, String> {
     custom::within(workspace, || Workflow::from_json(definition, id))
 }
 

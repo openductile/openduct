@@ -128,6 +128,7 @@ impl<'a> Run<'a> {
             event: self.event,
             effects: self.effects,
             workflow: self.workflow,
+            name: self.name,
             steps: self.steps.clone(),
             records: Vec::new(),
             taken: Arc::clone(&self.taken),
@@ -148,6 +149,8 @@ impl<'a> Run<'a> {
             child_kept: std::sync::Mutex::default(),
             child_paused: std::sync::Mutex::default(),
             halt: Some(Arc::clone(halt)),
+            watch: self.watch,
+            shape: Arc::clone(&self.shape),
         }
     }
 

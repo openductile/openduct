@@ -5,7 +5,8 @@
 
 import { Sym } from "./Sym";
 import { useEffect, useState, type FormEvent } from "react";
-import { api, type Member, type Role } from "./api";
+import { api, type CustomRole, type Member, type Role, type RoleChoice } from "./api";
+import { RolesEditor } from "./Roles"; // custom roles
 import { PasswordInput } from "./PasswordInput";
 import { usePages } from "./Pager";
 
@@ -17,8 +18,12 @@ const ROLES: { role: Role; label: string }[] = [
 
 export function Members(props: { workspace: string; me: string }) {
   const [members, setMembers] = useState<Member[] | null>(null);
+  const [roles, setRoles] = useState<CustomRole[]>([]);
   const [trouble, setTrouble] = useState("");
-  const load = () => api.members(props.workspace).then(setMembers).catch((e: Error) => setTrouble(e.message));
+  const load = () => {
+    api.members(props.workspace).then(setMembers).catch((e: Error) => setTrouble(e.message));
+    api.roles().then(setRoles).catch(() => setRoles([]));
+  };
   useEffect(() => {
     load();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -50,13 +55,10 @@ export function Members(props: { workspace: string; me: string }) {
                 <td>{m.name}</td>
                 <td>{m.email}</td>
                 <td>
-                  <select value={m.role} onChange={(e) => act(api.setRole(props.workspace, m.user, e.target.value as Role))} aria-label={`${m.name}'s role`}>
-                    {ROLES.map((r) => (
-                      <option key={r.role} value={r.role}>
-                        {r.label}
-                      </option>
-                    ))}
+                  <select value={m.custom_role ? `custom:${m.custom_role}` : m.role} onChange={(e) => act(api.setRole(props.workspace, m.user, e.target.value as RoleChoice))} aria-label={`${m.name}'s role`}>
+                    <RoleOptions roles={roles} />
                   </select>
+                  {m.by_groups && <span className="hint"> from the identity provider's groups</span>}
                 </td>
                 <td className="actions">
                   {m.user !== props.me && (
@@ -71,16 +73,35 @@ export function Members(props: { workspace: string; me: string }) {
           </tbody>
         </table>
       )}
-      <AddMember onAdd={(m) => act(api.addMember(props.workspace, m))} />
+      <AddMember roles={roles} onAdd={(m) => act(api.addMember(props.workspace, m))} />
+      <RolesEditor roles={roles} onChanged={load} />
     </main>
   );
 }
 
-function AddMember(props: { onAdd: (m: { email: string; name: string; password: string; role: Role }) => Promise<void> }) {
+/** The roles to choose from: the three built in, then the workspace's own. */
+function RoleOptions(props: { roles: CustomRole[] }) {
+  return (
+    <>
+      {ROLES.map((r) => (
+        <option key={r.role} value={r.role}>
+          {r.label}
+        </option>
+      ))}
+      {props.roles.map((r) => (
+        <option key={r.id} value={`custom:${r.id}`}>
+          {r.name}
+        </option>
+      ))}
+    </>
+  );
+}
+
+function AddMember(props: { roles: CustomRole[]; onAdd: (m: { email: string; name: string; password: string; role: RoleChoice }) => Promise<void> }) {
   const [email, setEmail] = useState("");
   const [name, setName] = useState("");
   const [password, setPassword] = useState("");
-  const [role, setRole] = useState<Role>("editor");
+  const [role, setRole] = useState<RoleChoice>("editor");
   const submit = async (event: FormEvent) => {
     event.preventDefault();
     await props.onAdd({ email, name, password, role });
@@ -98,12 +119,8 @@ function AddMember(props: { onAdd: (m: { email: string; name: string; password: 
         <input type="email" aria-label="E-mail address" placeholder="E-mail address" value={email} onChange={(e) => setEmail(e.target.value)} required />
         <input aria-label="Name" placeholder="Name (if new)" value={name} onChange={(e) => setName(e.target.value)} />
         <PasswordInput aria-label="First password" what="first password" placeholder="First password (if new)" autoComplete="new-password" value={password} onChange={(e) => setPassword(e.target.value)} />
-        <select aria-label="Role" value={role} onChange={(e) => setRole(e.target.value as Role)}>
-          {ROLES.map((r) => (
-            <option key={r.role} value={r.role}>
-              {r.label}
-            </option>
-          ))}
+        <select aria-label="Role" value={role} onChange={(e) => setRole(e.target.value as RoleChoice)}>
+          <RoleOptions roles={props.roles} />
         </select>
         <button>
           <Sym name="person" />

@@ -28,9 +28,11 @@ const IDLE_FOR: Duration = Duration::from_secs(25 * 60);
 const NUDGE_GAP: Duration = Duration::from_secs(5);
 const MOST_BACKOFF: Duration = Duration::from_secs(300);
 
-/// Listens to the folder `watch` names for workflow `id` until `stop` says so, on whichever node holds the lease.
+/// Listens to the folder `watch` names for workflow `id` - for its trigger called `name`, in a workflow with several -
+/// until `stop` says so, on whichever node holds the lease.
 pub async fn idle(
     id: String,
+    name: Option<String>,
     watch: MailWatch,
     shared: Arc<Shared>,
     effects: Arc<dyn Effects>,
@@ -43,7 +45,8 @@ pub async fn idle(
         if *stop.borrow() {
             break;
         }
-        match hold(&id, &watch, &shared, effects.as_ref(), &mut member, &mut stop).await {
+        let whose = (id.as_str(), name.as_deref());
+        match hold(whose, &watch, &shared, effects.as_ref(), &mut member, &mut stop).await {
             Ok(()) => backoff = Duration::from_secs(2),
             Err(e) => {
                 if said.as_deref() != Some(e.as_str()) {
@@ -85,7 +88,7 @@ async fn keep_beating(shared: Arc<Shared>, joined: Membership, lost: tokio::sync
 }
 
 async fn hold(
-    id: &str,
+    (id, name): (&str, Option<&str>),
     watch: &MailWatch,
     shared: &Arc<Shared>,
     effects: &dyn Effects,
@@ -106,7 +109,10 @@ async fn hold(
         .await
         .map_err(|e| e.to_string())?
         .join_group(
-            &format!("{PREFIX}{id}.idle"),
+            &match name {
+                Some(name) => format!("{PREFIX}{id}.idle.{name}"),
+                None => format!("{PREFIX}{id}.idle"),
+            },
             &topics.input,
             partitions,
             SESSION_MS,
@@ -168,7 +174,7 @@ async fn hold(
                     }
                     last_nudge = Some(tokio::time::Instant::now());
                     let mut client = shared.lend().await.map_err(|e| e.to_string())?;
-                    crate::runner::queue_scheduled(&mut client, id, crate::runner::now_ms()).await?;
+                    crate::runner::queue_scheduled(&mut client, id, name, crate::runner::now_ms(), None).await?;
                 }
                 _ = &mut lost => return Ok(()),
                 _ = stop.changed() => return Ok(()),

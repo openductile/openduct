@@ -1,0 +1,76 @@
+format: 2
+name: Personal memory, captured and asked on Telegram
+description: >-
+  A personal memory you keep by writing to your own Telegram bot. Send it anything worth remembering - a thought, a
+  to-do, a name, a link to read later - and it is kept; start a message with ? (or /ask) and it answers from your
+  notes, saying which ones it used, or plainly that they do not hold the answer. Notes are found by what they mean,
+  not only by the words they share with the question. A note sent twice is kept once. Only the people you list are heard. Each note is kept by "Personal memory, captured - keep a note"
+  and each question answered by "Personal memory, asked - answer from your notes" - add those two templates as well,
+  keeping their names; their descriptions say exactly what reaches a model: a note's text and its page's text go to
+  the embedding model, and a question with the notes nearest it to the model that answers. Telegram's ids and names
+  reach no model. Needs: a Telegram credential called telegram (your bot's token), an AI credential called model with
+  an embedding model, and the data table notes.
+category: AI
+trigger:
+  telegram: { when: message, credential: telegram }
+# What a test runs on: a message as this trigger gives it.
+sample:
+  message_id: 512
+  from: { id: 731942001, is_bot: false, first_name: Ana, username: anaberg }
+  chat: { id: 731942001, type: private, first_name: Ana }
+  date: 1796307120
+  text: "Ask Lena about the lakeside venue for the March offsite https://example.com/venues/lakeside"
+steps:
+  - name: settings
+    set:
+      # Change this to your own: the Telegram user ids allowed (message @userinfobot to learn yours).
+      people: "{{ [731942001] }}"
+  - where: "{{ And(Not(IsBlank(value.text)), CountRows(Filter(steps.settings.people, Value = value.from.id)) > 0) }}"
+  - name: said
+    set:
+      start: '{{ StartsWith(Lower(TrimEnds(value.text)), "/start") }}'
+      asks: '{{ Or(StartsWith(TrimEnds(value.text), "?"), StartsWith(Lower(TrimEnds(value.text)), "/ask")) }}'
+      question: >-
+        {{ Trim(If(StartsWith(TrimEnds(value.text), "?"), Mid(TrimEnds(value.text), 2), Mid(TrimEnds(value.text), 5))) }}
+  - name: what
+    if:
+      when: "{{ steps.said.start }}"
+      then:
+        - name: hello
+          telegram:
+            credential: telegram
+            chat_id: "{{ value.chat.id }}"
+            text: >-
+              Send me anything worth remembering - a thought, a to-do, a link - and I keep it. Start a message with ?
+              to ask your notes, as: ? where is the offsite
+          retry: { attempts: 3, wait: 30s }
+      else:
+        - name: kind
+          if:
+            when: "{{ steps.said.asks }}"
+            then:
+              - name: answered
+                run_workflow:
+                  workflow: Personal memory, asked - answer from your notes
+                  input: "{{ { question: steps.said.question } }}"
+              - name: answer
+                telegram:
+                  credential: telegram
+                  chat_id: "{{ value.chat.id }}"
+                  # A Telegram message holds at most 4,096 characters.
+                  text: '{{ If(Len(steps.said.question) = 0, "Ask after the ?, as: ? where is the offsite", Left(steps.answered.result.text, 4000)) }}'
+                retry: { attempts: 3, wait: 30s }
+            else:
+              - name: kept
+                run_workflow:
+                  workflow: Personal memory, captured - keep a note
+                  input: '{{ { text: value.text, source: "telegram" } }}'
+              - name: thanks
+                telegram:
+                  credential: telegram
+                  chat_id: "{{ value.chat.id }}"
+                  text: >-
+                    {{ If(steps.kept.result.kept, "Kept" & If(Len(steps.kept.result.page_title) > 0, ", with the page " &
+                    steps.kept.result.page_title, "") & ".", If(steps.kept.result.already, "That is in your notes already.",
+                    "There was nothing to keep.")) }}
+                retry: { attempts: 3, wait: 30s }

@@ -6,6 +6,586 @@ All notable changes to OpenDuct are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- **The formula guide covers the newer functions.** Matching what people type (`unaccent`, `similarity`,
+  `edit_distance`), numbers and dates as a document writes them (`value` with a style, `number_style`,
+  `amounts_in`, `date_order`, `DateValue` with an order), and `links_in` and `spreadsheet_safe`: each with examples
+  that are run as a test ([formulas](docs/formula-guide.md#matching-what-people-type)).
+- **MCP: the workflows themselves, for an assistant.** A token for a workspace's MCP server may be given a scope
+  over the workflows beside their tools (*Workflows* when it is made): *see and try* lists the workflows it
+  reaches, reads one, tries it in a test run that sends nothing and reads its runs; *see, try and run* also runs
+  one that is on. Six tools named `openduct_...`. None changes a workflow or touches a credential; a workflow that
+  hides its runs' values is not tried and its runs come without them; a token made for chosen tools reaches those
+  workflows only ([MCP](docs/studio/mcp.md#the-workflows-themselves-for-an-assistant)).
+- **Retrieval: the question reworded, and passages cut to what answers.** A search of documents can have a model
+  reword the question and search each wording, and cut each passage found to the sentences that answer - a
+  sentence that is not in the passage is dropped. A test run shows the rewording and sends nothing
+  ([documents](docs/studio/documents.md)). Tried against stand-ins of the model and the store.
+- **Studio: a security report of what is weaker than it could be.** *Settings, Security report* gives a
+  workspace's admins its findings, the worst first, each with what to do: webhooks that ask nothing of their
+  caller, keys written into steps, steps sending over plain HTTP, command, SSH and code steps, credentials without
+  TLS, credentials nothing names, shared credentials, admins with a password alone, API tokens lasting more than a
+  year. The installation's admin also gets every workspace's and the installation's own settings: the studio over
+  plain HTTP, cookies not marked Secure, the machine's network reachable, commands, SSH trust on first use, admins
+  without a second factor, an identity provider that makes an account for anyone, and no log streaming. A finding
+  names things, never values. `GET /api/security-report` ([the security report](docs/studio/security-report.md)).
+- **Studio: policies on the steps, apps and credential kinds workspaces use.** The installation's admin sets a
+  policy for every workspace and, if wanted, one for a workspace (*Settings, Policies*); both apply. Each holds
+  three rules - kinds of steps, apps, kinds of credentials - each all, only these, or all but these; a misspelt
+  name is refused, not ignored. A workflow is checked wherever it is read to be run: saving, testing, previewing,
+  turning on, its trigger on any node, webhooks, chats, forms, MCP calls, a workflow run by another, and CI/CD
+  pushes, promotions and Git deploys all refuse a step a policy refuses, and a workflow already on stops and says
+  why. A credential of a refused kind cannot be made, named in a saved workflow, or read by a run, a preview or a
+  pipeline. Changes are audited ([policies](docs/studio/policies.md)).
+- **Studio: log streaming of audit entries and runs.** The installation's admin sends audit entries, every finished
+  run or failed runs only to up to 10 places (*Settings, Log streaming*): a webhook (the event's JSON, signed with
+  HMAC-SHA256 when a secret is set), a syslog server (RFC 5424 over TLS or plain TCP) or a Sentry project. Each
+  place has its own queue on each node: in order, each event tried 5 times, at most 1,000 waiting, what is dropped
+  counted. Secrets are sealed and never shown; changes are audited; a run's event carries the workflow, how it
+  ended, the step and the error, never records or outputs ([log streaming](docs/studio/log-streaming.md)). Tried
+  against stand-ins of each, not a live syslog server or Sentry.
+- **Studio: credential values kept in outside stores of secrets.** A credential's field may read
+  `secret://<store>/<path>#<key>`, the store another credential of the workspace: AWS Secrets Manager, HashiCorp
+  Vault (KV version 2, by token or AppRole), Azure Key Vault, Google Secret Manager, 1Password Connect or Infisical.
+  It is read when a run uses the credential, as that run may use the store, kept in memory a minute and nowhere
+  else - never in a run's record, the audit log or the log; a test run reads no store, and a credential's check
+  says whether the store answers. Store addresses go through the workflows' network guard and follow no redirect.
+  Pipelines refuse a credential read from a store, for now ([credentials](docs/studio/credentials.md)). Tried
+  against a stand-in of each store, not live accounts.
+- **Studio: personal credentials and credential sharing.** A credential is the workspace's or a person's own
+  (*Personal* when it is added). A personal one is used only by workflows its owner, or someone they share it with,
+  saved, and by their previews; only its owner changes, renames, checks or shares it. Any credential can be shared
+  with other workspaces where the sharer may change credentials, and is found there under its name - never over a
+  name the workspace has. Runs check it at every read, acting as the person who saved the running version; what
+  acts as no one (pipelines, Git deploys, alerts, a webhook's check) uses no personal credential. A mark as a
+  production account follows a credential into the workspaces it is shared with, and one that is shared keeps its
+  name until the shares end. At most 50 people and 20 workspaces a credential; the audit log names each share
+  ([credentials](docs/studio/credentials.md)).
+- **Vector stores on Supabase.** `store: supabase` keeps and searches pieces in a Supabase table through the
+  project's REST API and a search function (`match_documents` unless another is named), on the Supabase app's own
+  credential: the same add, search and delete as the other stores, by cosine or inner product
+  ([vector databases](docs/studio/documents.md#vector-databases)). Tried against a stand-in of the API, not a live
+  project.
+- **Pipelines: Preview on the topic's newest messages.** The Pipelines page's box of pasted messages and its Test
+  are gone: **Preview** runs the pipeline, as it is being edited, on the newest five messages of the topic it reads -
+  real messages, read only - and shows each as it came in with what it would write, that its `where` leaves it out,
+  or why it would go to `on_error`; a topic with none says so, and nothing is written. `POST /api/pipelines/preview`
+  with `{"source"}`; `POST /api/pipelines/test` stays for scripts ([pipelines](docs/pipelines.md#in-the-studio)).
+- **WooCommerce: products, prices and stock of your own shop.** `list_products` (by text, SKU, status, kind,
+  category, on sale, in or out of stock, changed since), `get_product`, `update_product`, `set_price` (the everyday
+  price, the sale price, or the sale ended) and `set_stock` (a number, or in stock, out of stock, on backorder),
+  each for a product or one of its variations ([its README](apps/woocommerce/README.md)). Tested against recorded
+  exchanges.
+- **Calendar bookings: never twice, invitations only when asked.** Google Calendar's `add_event` takes a `key` of
+  your own for the booking - the event's id is made from it, so a second try adds no second event and sends no
+  second invitation, and `get_event` finds the event by the same key - a `timezone` written on the event, and
+  `meet` for a Google Meet link; nobody is e-mailed unless `tell_guests` is on. Microsoft 365's `add_event` takes
+  `attendees`, `description`, `location`, a `key` (the transaction id) and `online_meeting` for a Teams link; its
+  description says that Microsoft always e-mails the people listed
+  ([Booking safely](apps/google_calendar/README.md#booking-safely)). Tested against recorded exchanges.
+- **Discord: a trigger for messages posted in a channel.** `message_posted` starts a run for each new message in a
+  channel, once, asked every minute: every message, only those that start with a word such as `!img` (the run gets
+  what follows it), or only those that mention the bot, which works without the Message Content intent. The run
+  gets who wrote it and the files attached; bots' messages start nothing unless asked. Its README says what the bot
+  must be allowed, and why a channel it cannot read looks like a quiet one
+  ([its README](apps/discord/README.md)). Tested against recorded exchanges, not in a live server.
+- **Bluesky: links that can be clicked, and link cards.** Each web address in a post's text is now marked as a
+  link (Bluesky shows an address as plain text unless the post says where it is, counted in UTF-8 bytes);
+  `card_url`, `card_title`, `card_description` and `card_image` put a link card under the text, its picture
+  uploaded first with the new `upload_image` action. A new formula, `links_in(text)`, gives the addresses a text
+  holds with where each is, in characters and in bytes. The daily LinkedIn and
+  Bluesky template posts the story as a card. Tested against recorded exchanges, not on a live account.
+- **Google Maps: places by trade and area.** `search_places` (what Google Maps finds for "plumbers in Leeds", up to
+  60), `nearby_places` (around a point, up to 20) and `place` (one place by its id) on Google's Places API (New),
+  with your own API key. `fields` says what to ask for about each place, which sets what Google charges; each
+  action's description says what Google's terms let you keep ([its README](apps/google_maps/README.md)). Tested
+  against recorded exchanges, not against Google.
+- **A Hugging Face app.** `hugging_face` reads the Hub: models, datasets and Spaces for a topic (the trending, the
+  most liked or downloaded, the newest), one of them in full with what its card says, and the day's papers; a
+  workflow can start at each new model or paper. Public data needs no account; a user access token is optional,
+  for private and gated repositories and a higher rate ([its README](apps/hugging_face/README.md)). Tested against
+  recorded exchanges, not against the live Hub.
+- **Numbers and dates read the way a document writes them.** `value(text, style)` reads `1.250,00` as 1250 in
+  `"1.234,56"` and refuses what does not fit the style; `number_style(text)` and `date_order(text)` find the style
+  and the order of numeric dates from the page itself and say when it does not settle them; `amounts_in(text,
+  style)` gives every number the page writes, so an amount a model made a thousand times smaller is not among them;
+  `datevalue(text, "day_first")` reads a date in a given order. In `extract`, a
+  number or date field with `as_written: true` is copied by the model as printed and read by the step, which keeps
+  `raw` beside the value and lists under `unread` what it could not read for sure
+  ([AI steps](docs/ai-steps.md#numbers-and-dates-as-written)).
+- **Checking e-mail addresses.** An `email_check` step sorts one address or a list into good, risky and bad, with
+  reasons: the address's form, whether its domain takes mail (MX records in DNS, each domain looked up once,
+  within a time), role addresses (`info@`), disposable providers (a bundled CC0 list) and, as a flag of its own,
+  free mailboxes. It never probes a mailbox, sends only the domain to DNS and nothing to a model
+  ([data steps](docs/studio/data-steps.md#checking-e-mail-addresses)). Not yet: a domain's SPF and DMARC, a plain
+  DNS lookup step, a form in the studio.
+- **Checking an invoice a model or OCR read.** An `invoice_check` step takes the record that was read and checks
+  it by named rules, with no model: each line's quantity times rate, the lines against the subtotal, each tax line
+  against its own rate and base, the total, all to the cent; zeros; credit notes and negative lines sent to a
+  person with their signs as they are; a currency sign that could be several currencies; the buyer taken for the
+  supplier; dates; and every amount looked for among the numbers the document itself writes, which catches an
+  amount read a thousand times too small where every sum still balances. It gives a duplicate key of supplier and
+  number together, and the file's hash ([e-invoices](docs/studio/e-invoices.md#checking-an-invoice-read-by-a-model)).
+  Not yet a form in the studio.
+- **Where each extracted value came from.** With `sources: true`, `extract` (and Ask AI with a `schema`) asks the
+  model for the exact words each value was read from and checks them itself: that the quote is in the text, and
+  that the value is in the quote, numbers and dates read the way the document writes them. A value the text does
+  not support - an invented row, a blank amount filled in, an amount a thousand times too small - is named under
+  `unsupported` and sends the result to review, fails the step or is only reported (`unsupported: review | fail |
+  keep`); fields marked `derived` are listed as calculated. A PDF's own text is read for the check
+  ([AI steps](docs/ai-steps.md#where-each-value-came-from)). Not yet a form in the studio.
+- **SQL steps write a list of rows in one step.** `write_rows` on the `postgres`, `mysql` and `sqlserver` steps
+  takes a list of records and a table, and adds them - or, by a `key`, adds new rows and updates those already
+  there - in statements cut to what the database takes, in one transaction when asked. The answer is counts:
+  `inserted`, `updated`, `unchanged` ([SQL databases](docs/studio/sql-databases.md#writing-many-rows)). Tested
+  against PostgreSQL and MySQL; SQL Server's statements are checked as text only. Not yet a form in the studio.
+- **Finding the row people meant.** A `match` step takes what someone typed and finds the rows of a list it most
+  likely means - a product, a customer, a place - with no model: typos, missing accents and other names (a
+  `synonyms` list) are allowed for, a code or barcode typed wins outright, and a row whose numbers disagree with the
+  numbers typed is never a match (*dipirona 500* is not the 1 g one). It says when the best match is clear enough to
+  act on, and when nothing matched ([data steps](docs/studio/data-steps.md#finding-the-row-people-meant)). Three
+  formula functions do the same for single values: `unaccent`, `similarity` (as PostgreSQL's `pg_trgm` scores) and
+  `edit_distance`. Not yet a form in the studio: the step is written as text there.
+- **Telegram: audio and voice messages.** *Send audio* shows a file in the chat's music player with its title and
+  performer; *Send a voice message* shows it as a voice message to play. Each takes a run's file, an address or a
+  Telegram file_id, and gives the message's id and the file's file_id. The morning podcast template sends each
+  episode to a Telegram chat too, when one is set. Tested against recorded exchanges, not a live chat.
+- **A test run's `make_image` gives a stand-in picture.** One for each picture asked for - a transparent dot, a real
+  PNG named as a real run names it - so the steps after it (an upload, an attachment) are tried too, as after
+  `speak`. The featured image template's test run now goes on to set the picture on the post
+  ([AI steps](docs/ai-steps.md)).
+- **Custom roles in the studio.** A workspace makes its own roles from a fixed set of permissions - build and change
+  workflows, turn them on and off, run them by hand, credentials, data, members, the audit log, settings - beside
+  Admin, Editor and Viewer, and gives them in Members or through an identity provider's groups (`custom_role` in a
+  sign-in rule). A workflow that is on runs what is saved, so changing, restoring or deleting one takes the
+  permission to turn it on. Someone managing members through a custom role gives only what they hold
+  ([roles](docs/studio/roles.md)).
+- **Two-factor sign-in in the studio.** After the studio's own password or an LDAP directory's, a code from an
+  authenticator app, or one of ten recovery codes shown once; a workspace's admins can ask it of everyone who opens
+  the workspace. A code's time step is taken once, wrong codes lock the person for 15 minutes, longer each time up to
+  a day, and the key is kept sealed. A person signed in through OpenID Connect, Entra ID, SAML or a sign-in proxy is
+  asked for a second factor there; a directory checks a password alone, so its people turn the studio's code on,
+  confirming with the directory's user name and password. Sessions now say how they were signed in; one made before
+  counts as the password alone
+  ([two-factor sign-in](docs/studio/two-factor-sign-in.md)).
+- **Google Sheets rows by column name.** *Add a row by column names* takes a record of column names and values and
+  puts it in the order of the sheet's header row - a column moved in the sheet no longer puts values under the wrong
+  heading - leaving blank what it does not name and refusing a name the sheet does not have, with the sheet's
+  columns; an empty sheet gets a header row of the record's names. *Update the row with this key, or add it* finds
+  the first row whose key column holds the record's value and changes only the columns it names, else adds the row.
+  **Every write to a sheet now keeps text that would run as a formula as plain text** - text starting with `=`,
+  `@`, or `+` or `-` when it is not an amount gets a `'` in front, which the sheet hides - so a value a stranger
+  typed into a form as `=IMPORTXML(...)` is no longer a formula the sheet runs. Numbers, amounts and dates are still
+  read as typed. **A change for workflows that write a formula on purpose** (such as `=SUM(...)`): give that step
+  `formulas: true`. The new formula function `spreadsheet_safe` does the same for any value, such as one written to
+  a CSV file. The engine's `header_row:` gives any app with positional rows the
+  same ([apps](docs/apps.md)). Tested against recorded exchanges, not a live spreadsheet.
+- **Devices on Device Connect, for agents and workflows.** Lab instruments, robots and sensors on Device Connect
+  (the open framework Anthropic's Model Hardware Standard is built from), reached over NATS with OpenDuct's own
+  client (TLS, a `.creds` file, an NKey, a token or a password; no new dependency), through a `nats` credential. A
+  `device_connect` source and sink for pipelines; a `device_connect` step that calls one function of one device; a
+  `device_connect` trigger, a run for each event of the devices and events it names, every node listening in one
+  NATS queue group so each event runs once; and an agent's device tools (`list_devices`, `call_device`). A function
+  the device's driver marks as only reading may be called from a formula; any other only when the step names it as
+  written, or the agent's `functions` names it. A preview calls only what reads, a test run nothing (a step's
+  `sample` stands in), and a call that may have reached the device is never sent again. A workflow made from an
+  agent's run turns its device calls into steps, with an approval first where the agent had to ask. The builder
+  lists the registry's devices, their functions and events to choose from (`POST /api/devices/discover`). Templates
+  for labs: a morning check of the lab's instruments, and an overnight run that alerts when a reading drifts
+  ([Device Connect](docs/connectors/device_connect.md)).
+- **Limits on what reaches a device.** `limits:` on every connector that writes to a device - MQTT, serial, BACnet,
+  CAN, ROS 2 and Device Connect - and on the device step and tools: bounds on each field (`min`, `max`, `one_of`)
+  and how many writes in a while. A value outside them is not sent, and the run says why
+  ([limits](docs/connectors.md#limits-on-what-reaches-a-device)).
+- **Claris FileMaker and Stackby apps.** FileMaker's Data API lists, finds, reads, creates, changes, duplicates and
+  deletes records, runs a script and reads layouts and scripts; it signs in with a user name and password that open a
+  session, closed after the run. Stackby lists, adds and deletes rows, lists columns and creates tables, stacks and
+  workspaces, with a trigger for a new row; it signs in with a key in a header. Both are tested against recorded
+  exchanges, not a live account.
+- **A shared workflow's contract, held for every caller.** `contract:` beside the trigger says what a workflow takes
+  (`input`: each field's type, `required`, `choices`, and for text a `format` - `datetime`, `date`, `timezone`,
+  `email`, `url`, `uuid`; `strict`, true unless it says, refuses fields it does not name) and what it answers
+  (`answer`, or `outcomes` each with its own fields, the answer naming one in `outcome`). The input is checked before
+  anything runs, whichever way it is called: a `run_workflow` step fails naming the workflow, every problem and the
+  caller; a webhook and a run started through the API answer `422` with the problems; a form shows them beside its
+  fields; an MCP call is told what to correct. A run that ends well without its answer - a required field missing or
+  blank - fails with `answer missing slot_start` and goes to CatchErr, never a quiet success. Its answers say which
+  workflow, version and run gave them (a webhook's headers `openduct-workflow`, `openduct-version`, `openduct-run`; a
+  tool's `_meta`; a `run_workflow` step's `workflow`, `version` and `answer`). A `run_workflow` step's `key` (with
+  `for: 24h`, at most 7d) gives a call made again with the same input the first answer without running it again, and
+  refuses the same key with another input. The editor's *Uses* view lists under *Used by* the workflows that run it
+  and what a change to the contract would break, before it is saved (`GET`/`POST /api/workflows/<id>/callers`);
+  `openduct workflow check <file> --workflows-dir <dir>` fails on a caller that would break, naming it and its step,
+  and `openduct workflow test` shows a sample the contract refuses. A workflow without a contract is as it was
+  ([shared workflows](docs/studio/shared-workflows.md)).
+- **A conversation that fills in fields.** The `intake` step (*Fill in fields by conversation*) collects a record -
+  which flat, what kind of problem, how urgent - over the messages a person sends, one run each: a model reads only
+  what each message gives for the fields, held to each field's type and choices, and the step's own rules ask the
+  first field still empty (with buttons for its choices), count tries and hand the conversation to a person past
+  them, show a summary to confirm, and take corrections. Taps, yes and restart words are read with no model. The
+  model is never sent who wrote, the record or an earlier message. Each sender's record is kept in a data table (or
+  PostgreSQL, Redis, MongoDB, as an agent's memory), with its history, and starts afresh after `expires`. It sends
+  nothing: its `reply` and `buttons` go out through the channel's step. The step's window plays a conversation
+  through its settings, and kept cases play one with recorded model answers (`conversation`)
+  ([a conversation that fills in fields](docs/studio/intake.md)).
+- **A test workspace that cannot reach real customers.** A workspace marked development or test reaches only the
+  people on its test list (phone numbers with their country code, e-mail addresses or domains, chats). Before an app's
+  action sends, the guard in the engine reads whom it names. Apps mark those inputs (`recipient:` phone, email, chat
+  or attendees) on Twilio, WhatsApp, Gmail, Telegram, Slack, Google Calendar and the rest of the messaging catalogue.
+  A send to anyone not on the list is held whole, never half sent: the step's result is `{held: true, would_send,
+  recipients_blocked}`, the credential's secrets masked, and the run carries on. This covers a workflow's own steps,
+  the workflows it runs, agents' tools, approvals' messages and the `email` step. Test sends are marked `[TEST]` (on
+  by default). A calendar event's attendees not on the list are taken off it, and no invitation goes. An HTTP step to
+  a messaging service's host is held unless an admin lets that host through, and `workflow check` warns about it; so
+  is an action that names no one the guard can check (its recipients left empty). A credential marked as a production
+  account, or recognised as one (a live Stripe or Mollie key, a sign-in whose app has a sandbox apart), is refused
+  there, and `push` and `promote` warn about it. Test customers are known in every workspace: a run whose event names
+  one gets `value.test_identity: true`, and a daily check finds any met in production. Try the guard runs a workflow
+  with recipients not on the list and expects every send held. `openduct app check` asks for the marking on messaging
+  apps ([testing safely](docs/studio/testing-safely.md)).
+- **E-mail sent once, and never to an address that bounced.** The `email` step sends through a provider as well as
+  a mail server - `via: postmark`, `resend`, `ses`, `sendgrid`, `mailgun`, `brevo` or `mailjet`, on the customer's
+  own credential - with the same fields everywhere, each provider's limits stated. `once: 'verify:{{ value.user_id
+  }}'` (on the `email` step and on an app's action marked `sends: email`) keeps a send ledger per workspace: a send
+  already made answers what was recorded with `already_sent: true` and sends nothing; a send whose answer never came
+  is tried again with the same key where the provider keeps keys (Resend), and otherwise is not tried again - it goes
+  to a person as "may have been sent; check the provider's log", whose *Run this one again* sends it anyway. A
+  workspace suppression list keeps hard bounces, complaints, unsubscribes and addresses added by hand (and soft
+  bounces after 3 in a row): every send leaves them out and says so in `suppressed`, or fails with `on_suppressed:
+  fail`. A `suppression` step keeps the list from delivery events, which Postmark (`delivery_event`), Resend and
+  SendGrid (`email_event`, signed) and a new Amazon SES app (`email_event`, with sending, bulk sending and its
+  account suppression list) give in one shape. Postmark's `batch_email` and SendGrid's `send_batch` send to many.
+  The ledger and the list keep digests of addresses where the installation keeps no values. The studio's *E-mail*
+  settings show the list and check a sending domain's SPF, DKIM and DMARC in plain words
+  ([e-mail](docs/studio/email-and-messengers.md#sending-e-mail-once-and-never-to-an-address-that-bounced)).
+- **Approvals that show the thing approved, and rounds of changes in one run.** `via.files` sends the run's files
+  with an approval's question, each messenger in its own way: Telegram, the photo, video or document with the
+  question as its caption and the buttons under it; Discord, attached to the question; Slack, in its thread;
+  WhatsApp, each file before the question; e-mail, attached. A file larger than the messenger takes (its limits in
+  the code, with their sources) - and every file in Teams, Google Chat or through a webhook - goes by a file link
+  until the question expires, or is named as too large when links are off. `about` (a version, a file's sha256) is
+  shown small with the question and kept with the answer, so a later step checks it acts on what was approved.
+  `choices` gives an approval its own answers - the first approves, each saying whether it takes a comment
+  (`required`: the page asks for it) - `decision` the name chosen. A **rounds** step - *Rounds of changes* - goes
+  "make, ask, change, ask again" in one run: its steps end with an approval, `rounds.last.comment` gives the next
+  round the change asked, and it ends once an answer asks for no change, or at `max` (5 unless it says). Each round's
+  approval is a wait of its own on the log, so a restart changes nothing and an earlier round's button is told it
+  has had its answer. Docs: [forms](docs/studio/forms.md#showing-what-is-approved).
+- **An agent's "shall I?" asked in the same chat, answered with one press.** `answer: in_chat` on an approval's
+  `via` - an agent's `approve.via` or an approval step's - makes its buttons call back in Telegram, Slack, Discord
+  and WhatsApp: the press is the answer, with no page in between. Each button carries a press sealed with the
+  studio's own key; the studio takes it from the bot's deliveries (signed as the messenger signs them) before the
+  bot's trigger sees it, and every other press goes to the trigger as before. The first answer is the one - a
+  second press is told it was answered already - and the message is changed to say who approved. `approvers` may
+  name people by their messenger id (`telegram:12345`) or `requester`, the person whose message started the run -
+  the default when it is asked in that very chat. `change: true` adds a Change button: rejected, with a comment the
+  model reads as "ask what to change". `show` puts named fields in the message - an agent's call's arguments, the
+  values it runs with once approved, or an approval step's `value` - each with a label and a format, "(not given)"
+  when missing; the call's record says which were shown. E-mail, Teams and Google Chat keep the page
+  ([forms](docs/studio/forms.md#asking-in-the-same-chat), [AI agents](docs/studio/ai-agents.md)).
+- **Approvals that remind before they expire, take an edited draft, and say what they came to.** `remind: [{ after:
+  4h }]` on an approval or a form step asks again where the question went - a reply in its Slack thread, a reply to
+  its Telegram message, a reply in its Teams, Discord or Google Chat thread, an e-mail in the same conversation - with
+  its buttons, sooner for what is urgent (`after` may be a formula), and with `to` somewhere else too: escalation. A
+  reminder is timed as the timeout is, sent once by one node, a restart in between changing nothing, and dropped once
+  the question is answered; one past `timeout` is refused when the workflow is checked. `hours: business` counts
+  reminders and timeout in the workspace's working hours (the variables `working_hours` and `holidays`). An
+  approval's `fields` with a `default` let the person change the draft before approving, and `edited` names the
+  fields changed. Once decided or expired, the question's message - and its reminders' - is changed to say so, its
+  buttons taken away (Slack's `chat.update`, Telegram's `editMessageText`, the Teams and Google Chat cards, the
+  Discord message; a short follow-up on WhatsApp and by e-mail; `via.update: false` leaves it). A late press on an
+  old button gets a page that says what it came to - to the people it names, signed in - takes nothing, and is
+  written in the audit log ([forms](docs/studio/forms.md#forms-and-runs-that-wait)).
+- **Failed records tried again later, then handed to a person, with alerts by age.** `catcherr: { run_again: {
+  times: 3, first: 5m, most: 2h } }` has CatchErr try a failed record again by itself - from the step it failed at,
+  with the first run's keys, each wait twice the one before - on one node of a cluster, a restart losing nothing.
+  Errors no wait mends (a refused key, a 4xx the service would answer again, a write that may have arrived, a failure
+  in the workflow itself) go to a person at once, as do records whose tries are spent; the workflow `on_failure`
+  names is told `trigger.state` (`held` or `review`). The studio shows where each record stands and takes one at a
+  time - *Run this one again*, *Mark resolved* with a note - also in the API. `alert: { oldest_over: 30m }` alerts by
+  the oldest record's age rather than the count, and the metrics give `openduct_catcherr_held` and
+  `openduct_catcherr_oldest_seconds` ([runs](docs/studio/runs.md#trying-failed-records-again-later)).
+- **A sender's quick messages gathered into one run, one run at a time per sender.** A webhook's or an app's
+  trigger may say who sent each event (`key`; WhatsApp, Telegram, Slack and Twilio know their sender already): one
+  sender's runs go one after another, in order. `gather: { wait: 4s, most: 30s, max_events: 20 }` waits for a
+  sender's next message and starts one run for the burst, given the last message with all of them in
+  `value.gathered` and their words in `value.gathered_text`; the window lives on the broker, so a restart or another
+  node reads the messages again and gathers them the same way, and none runs twice. `one_at_a_time: true` keeps a
+  sender's run that waits for a person holding the sender: what they send meanwhile is set aside with the runs that
+  wait and runs after it, in order ([triggers](docs/studio/triggers.md#messages-that-come-in-bursts)).
+- **What changed since last time, field by field.** A `compare` step given `against: last_time` instead of a second
+  list keeps the list between runs and tells each run what is new, what changed - each field with its value before
+  and after, and in words - what is missing, what is gone (after `gone_after` runs) and which items could not be read,
+  whose copy kept stays as it was. The first run keeps the list quietly, so nothing is told as new. Kept with the
+  workflow's state or in a data table, with each item's last versions; a run repeated after a crash is told the same.
+  `rules` compare a field as a set, a number within an amount or a share, an address without its trackers and cache
+  busters, a colour within a distance, or JSON path by path - with two lists too
+  ([data steps](docs/studio/data-steps.md#what-changed-since-last-time)).
+- **An `only_new` step can forget a key after a while.** `forget_after: 30d` lets an item pass again once no run has
+  seen its key for 30 days: a job ad or a listing put up again, a customer who comes back. Seen means offered, not
+  only passed, so a listing that stays up is not passed again every 30 days while it stays. Each key's time is kept
+  beside its fingerprint, to the minute, in 5 characters; `remember` still caps how many, the key seen longest ago
+  going first. A history kept before counts as seen by the first run with the setting - nothing is passed again at
+  once - and `keep: higher` and `later` refuse it ([data steps](docs/studio/data-steps.md#only-new)).
+- **OCR.space: the text of pictures and scanned PDFs, with no AI step.** A new app sends a run's picture or PDF - a
+  receipt photo, a scanned invoice, a letter - or the address of one to OCR.space, and gives back each page's text,
+  where each word is when asked, whether every page was read, and the service's own words when it could not read
+  the file. A free, PRO or PRO PDF key; a file larger than the plan takes is refused before it is sent
+  ([OCR.space](apps/ocr_space/README.md)).
+- **An app's action refuses what would only be refused.** `refuse:` - an expression over the step's inputs, by
+  sign-in if need be - fails the step in its own words before anything is sent, such as a file larger than the
+  service takes; a recording of it has no exchanges. A recording now reads a multipart form's body as its parts
+  are sent, without the fields left empty ([apps](docs/apps.md#the-definition)).
+- **Schedules, give or take.** Any schedule - every so often, set times or cron - takes a `spread` (**Give or take**
+  in the trigger's window): each run starts at a moment planned up to that long after its time, never before it, so
+  posts do not go out at machine-exact times and workflows on one schedule do not all call a service in the same
+  second (`schedule: { every: 4h, spread: 15m }`). The moment is worked out from the workflow's id and the time, not
+  drawn at run time: every node of a cluster plans the same one, a restart keeps it, runs stay in order, and **Next
+  runs** and `openduct workflow check` show the planned times beside the times due. At most half the time between
+  two runs, and at most 12h. `value.scheduled_at` is still the time due; `value.planned_at` (and `trigger.planned`)
+  is the time planned, in the run's record too. A schedule without a spread runs as before
+  ([triggers](docs/studio/triggers.md#give-or-take)).
+- **A page's tables as rows.** The web step's `tables` action reads an HTML table straight into records, its header
+  row's cells as the columns' names: the first table, the n-th, the one under a caption or a heading, those a
+  selector picks (`within`), or all of them. Cells that span columns or rows land under each column they cover, a
+  table inside another stays a table of its own, a title or a section's row across the table is not a column, and
+  values are the text a person sees; `links: true` adds each column's links at their full addresses, and `csv: true`
+  keeps each table as a CSV file of the run's. No browser and nothing new to install; a test run reads a sample
+  table ([web pages](docs/studio/web-pages.md)).
+- **A data table as an agent's tool.** `table: {name, actions}` among an agent's tools lets the model find, count,
+  add, change and delete rows of a data table itself - reading only unless writes are listed, deleting only when
+  `delete` is. Its arguments are made from the table's typed columns, so the model cannot make a column up; `where`
+  says the rows it reaches, worked out from the run's values and held beside every condition the model gives, so an
+  order-questions agent reads only the asking customer's orders, and a write outside them is refused, writing nothing.
+  `columns` hides the others, `max_rows` holds each call to a few rows, `approve` asks a person before each write, and
+  a preview reads without writing. The studio offers it as **A data table** ([AI
+  agents](docs/studio/ai-agents.md#a-data-table-as-a-tool)).
+- **A webhook treats repeats as one.** A caller that sends a call again - after a timeout, or a shop or payment
+  service retrying an event - no longer starts a second run: the webhook's `idempotency:` gives each call a key (a
+  header such as `Idempotency-Key`, or the sender's own event id in the body), and a call whose key came before, within
+  `keep` (24h unless it says, at most 7 days), gets the first call's answer with `x-openduct-repeat-of`. While the
+  first still runs, a repeat is answered `409` with `Retry-After`; the same key with another body `422`; a call with
+  no key `400`, or it runs (`required: false`); a failed run's repeat gets its `500` again, or runs it again from its
+  failed step (`failed: run_again`). Two calls with one key at once start one run, on one node or across a cluster.
+  Only hashes of the key and the call, the run's id and the answer are kept. In the trigger's window, **Treat repeats
+  as one** offers the Idempotency-Key header, Stripe, Shopify and Standard Webhooks, and counts the repeats; a run
+  shows its key ([triggers](docs/studio/triggers.md#repeats-taken-as-one)).
+- **A handover sheet for each workflow.** `openduct workflow sheet <file>` prints one page in plain words for
+  whoever takes a workflow over - a client, an owner, the next person on the team: what it is for and its goal, what
+  starts it, each step that reaches outside with its service, its credential and the fields it names (those that
+  look personal marked), every `if`, `switch` case and `where` with its condition in words, how often a step is
+  tried and what happens after the last try, what undoes a step, how long an approval waits, where failed runs go,
+  the kept cases and the branches none of them takes, and what it relies on. It is made from the workflow's file by
+  rules alone - no model writes it, the same file always gives the same sheet, and a condition of a shape it does
+  not read is shown as written - and `--out` writes Markdown or a PDF. In the studio,
+  `GET /api/workflows/<id>/sheet` adds the version, the runs counted against the goal and the workspace's admins
+  ([handover sheet](docs/studio/handover-sheet.md)). Not yet: a button in the editor, apps' API versions with
+  support dates.
+- **A field the workflow reads that went missing or changed kind is caught.** A service that renames a field fails
+  nothing: the old name reads as null, and wrong numbers are written for months. A workflow now watches the fields
+  its own text reads from each step's answer; after 5 runs that had a field, the first run that finds it gone, null
+  or of another kind says so in a sentence - the step, the field, since when it was there, which steps read it -
+  and stops before any later step when a step after it writes (`on_shape_change: stop`, `note` or `off`, on the
+  workflow or a step). The run's record has `shape_change` and `changed`; `openduct workflow shape` and
+  `/api/workflows/<id>/shape` show what is kept - names written in the workflow and their kinds, never a value -
+  and accept a new shape. A field only asked about (`has()`), one missing in some run from the start, and a
+  workflow's first runs say nothing ([runs](docs/studio/runs.md#when-an-answer-changes-shape)). Formulas and
+  expressions can say which field paths they read (`paths()`). Not yet: the studio's page for it, `expect:`.
+- **Pricing rules in a table, and quotes that are honoured later.** A `price` step prices a cart by a business's
+  own rules, kept in a data table people edit rather than in `if` steps: take 3 pay 2, a percentage or an amount
+  off, a fixed price, quantity breaks, a discount or surcharge for a way of paying, a delivery fee by postcode range
+  or prefix (free over an amount), a minimum order. The order is fixed - lines, cart, payment, delivery - the rule
+  best for the customer applies among those that do not stack, money is exact decimals rounded per line, and the
+  result carries a breakdown in plain lines with each rule's name. With `quote:`, every price is kept as a row
+  under a `quote_id` and given back as it was until it expires, whatever prices and promotions did meanwhile; the
+  row holds a hash of the conversation's key, never a phone number or a name
+  ([pricing](docs/studio/pricing.md)). Not yet: a rules editor in the studio.
+### Changed
+
+- **Square on Square-Version 2026-11-18** (was 2025-01-23): no request or answer the actions use changed. A payment
+  link may now be paid by bank transfer for eligible US sellers, pending for days (the README says so). *List
+  payments* says it lists the main location's when no location is given, as Square does. Recorded tests moved.
+- **Shopify on Admin API 2026-10.** It asked for 2025-01, which Shopify no longer serves (each request was answered
+  as the oldest version still served). A refund now carries the idempotency key Shopify requires since 2026-04 (`key`,
+  or a new one each time); a customer's address is read from `defaultEmailAddress`, still given as `email`; search
+  examples use `>=` for a time. Recorded tests moved to 2026-10; not yet run against a live store.
+- **A write is never repeated blindly.** Each request a step sends ends *not sent*, *answered* (with its status) or
+  *may have arrived*: sent whole, then no answer in time, a connection reset or closed, an answer cut off, a 500, a
+  502, a 504 or an unknown 5xx. A 503 is answered: the server did not handle it (RFC 9110, 15.6.4). A `POST`, a
+  `PATCH` or an app's write that may have arrived is no longer tried again under `retry`, and its error says *the
+  request was sent and may have arrived, so it was not sent again*. A request never sent, a 429, a 503, a read and a
+  `PUT` or `DELETE` are tried again as before. An app whose service honours the key OpenDuct sends says so, with the
+  header and the page of its documentation (`idempotency_key:`), and its writes are tried again: Stripe, Mollie,
+  Chargebee, PayPal's orders, PrintNode, Resend, Loops, Zendesk's new tickets and Xero's `POST`s. A step says a
+  repeat does no harm with `retry: {after_may_have_arrived: true}` (*Try again even if it may have arrived* in the
+  studio). A failed step's result, its history and the workflow `on_failure` names carry `error_kind` (`not_sent`,
+  `answered`, `may_have_arrived`, `failed`), `error_status` and `may_send_twice`; the run's page shows the kind;
+  CatchErr marks such records (`openduct-error-kind`, `openduct-may-send-twice`) and asks before running them again,
+  and the API takes `"confirm_may_send_twice": true`. A case's `fails` takes the kind; Keep nothing keeps it as
+  *may have arrived*. See [upgrading](docs/upgrades.md#a-write-that-may-have-arrived-is-not-tried-again-unreleased)
+  for what to check ([runs](docs/studio/runs.md#a-write-is-never-repeated-blindly)).
+- **Search by meaning in data tables.** A column can now be a **vector**: an embedding, its length set on the
+  column or by the first vector written. A vector of another length, an empty list, or one holding what is not a
+  number is refused when it is written, saying why; vectors are kept, exported and imported as other values are. A
+  table step's `get` takes `nearest: {column, to, limit, min_score}`: the rows its `where` keeps, nearest `to` first
+  by cosine similarity, each with its `score`. The search is exact - every row compared - and took about 15 ms over a
+  full workspace's vectors (2,600 of 1,536 numbers) on an Apple M2 Pro. A table step's rows come without their
+  vectors unless a get says `vectors: true`. The embed step takes `dimensions` for shorter vectors, where the model's
+  service takes it. In the studio: the column type and its length in the table editor, *Nearest by meaning* in the
+  table step's window, and each row's score in its results
+  ([data tables](docs/studio/data-tables.md#search-by-meaning), [embed text](docs/ai-steps.md#embed-text)).
+- **Personal memory templates.** Notes kept from Telegram and a web form - a link's page read and kept with the note,
+  a repeat kept once - and asked on Telegram or in a chat, answered from the nearest notes only, citing them, or
+  saying plainly that they do not hold the answer; and the week's notes summed up each Sunday. Each template's
+  description says what reaches a model.
+- **Workflows as files, with an AI coding assistant.** `openduct init [folder]` writes a folder to work in: an
+  example workflow, the JSON Schema of a workflow file, and an `AGENTS.md` that tells an assistant how a file is
+  written (formulas only between `{{` and `}}`), where the schema and the reference come from, and the loop: check,
+  test on the sample and the kept cases, push as a draft. `openduct schema workflow` writes the schema (draft-07)
+  from what the workflow reader takes and the apps' definitions - for an editor, named on a file's first line as
+  `# yaml-language-server: $schema=...` - and every bundled template is checked against it. `openduct reference
+  [steps|triggers|apps|<kind>|<app>]` and `openduct app show <app>` print, as text or `--json`, the file's settings,
+  how formulas are written, the triggers and kinds of step with real examples from the templates, and an app's
+  actions, inputs, outputs, credentials and triggers ([workflows as files](docs/coding-assistants.md)).
+- **Pushes as drafts.** `openduct workflow push --draft` (`"draft": true` on `POST /api/cicd/push`) saves new
+  workflows switched off and new versions of switched-off ones, and refuses a live workflow - its new version would
+  run at once - and a file that says `on: true`; it takes neither `--activate` nor `--prune` ([CI/CD](docs/cicd.md)).
+- **A building MCP server.** `openduct mcp`, on standard input and output, gives an AI coding assistant the apps,
+  the reference and the schema, checks and tests a file, and pushes workflows to the studio as drafts only - never
+  turning one on or deleting one - with the studio's API tokens ([building MCP server](docs/building-mcp.md)).
+- **The Date and time step documented**: its settings and what it gives ([data steps](docs/studio/data-steps.md#date-and-time)).
+- **Share a file by link.** A `share_file` step gives a run's file an address of its own for a while -
+  `{url, expires_at}` - for a service that takes a file only as a URL (a picture or a video to publish, an image for a
+  model service). OpenDuct serves it itself when its admin turns links on (`--file-links` and `--studio-url`; off by
+  default): `expires` (1h; at most 7d), `downloads`, `name` and `type`; fetched whole or by range, sandboxed, a page
+  or a drawing only ever saved, and any node of a cluster answers it. Its file is kept until the link ends and is
+  then taken away; the run's record keeps the link without its token. `--file-links-address` serves links on a
+  listener of their own, apart from the studio's origin; `--file-links-disk-mib` bounds what they hold. Revoke one
+  under its step in the run's record, or with `DELETE /api/links/{id}`; `GET /api/links` lists them. With
+  `via: <storage credential>` the address is an S3, Azure or Google Cloud store's own, presigned
+  ([files](docs/studio/files.md#sharing-a-file-by-link), [security](docs/security.md#file-links)).
+- **Change a picture.** A `picture` step makes one picture suit each place it goes: resized, cropped or padded to a
+  shape (4:5 to 1.91:1, a square with the photo blurred behind), turned, given a logo, converted to JPEG, PNG, WebP
+  (lossless) or GIF, and compressed under a number of bytes - its JPEG quality lowered, then its size, and the step
+  stopped, saying what it came to, when it cannot. Presets for Instagram, Bluesky, X, Facebook and LinkedIn hold the
+  limits each platform's own documentation states, its page named. A photo is turned upright by its EXIF data, and
+  its metadata - where it was taken among it - is left out unless `keep_metadata: true`; with no change to its
+  pixels it is not written again. With no actions, the step gives a picture's width, height, format, transparency
+  and whether it says where it was taken. JPEG, PNG, WebP and GIF are read; HEIC, AVIF, TIFF, BMP and SVG are refused
+  by name. A picture's size is checked before it is decoded, its work has a minute, and the step's pixels in memory
+  are bounded ([pictures](docs/studio/pictures.md)).
+- **Make a video**: a `make_video` step on an `ai` credential of Google Gemini (Gemini Omni Flash, through the
+  Gemini API's Interactions API) or xAI (Grok Imagine) - a video from a description, a picture to start from and one
+  to end on, its shape, resolution, seconds and sound, as a file of the run. The job is checked every 5 seconds; a
+  workflow's own run waits on the log between checks, its worker free, and keeps the job's id across a restart; at
+  its timeout the job is cancelled where the service can. Other services are refused before anything is sent, saying
+  which can. Preview and test runs show the request and give a stand-in file ([AI steps](docs/ai-steps.md#make-a-video)).
+- **Replicate** app: any model run by its name and input, a prediction read, waited on and cancelled, its files
+  downloaded into the run; models listed, found and their input schemas read; a trigger for a finished prediction,
+  its Standard Webhooks signature checked ([Replicate](apps/replicate/README.md)).
+- **fal** app: any model put in fal's queue by its endpoint id and input, its status, its result read or waited on,
+  cancelled, its files downloaded into the run; models found with their API descriptions ([fal](apps/fal/README.md)).
+- **One workspace folder for everything an installation keeps.** `--workspace` (`OPENDUCT_WORKSPACE`), by default
+  `/opt/openduct/workspace` on Linux, macOS and in the container image, and `C:\OpenDuct\workspace` on Windows - or `OpenDuct/workspace` in the home folder of a person without
+  rights to that place. It holds the log, the keys, OpenDuct's own log, the backups, and the workflows, pipelines and
+  lookup files as plain files. The first line OpenDuct prints says where it is; so do the new `openduct status` and
+  the studio's **Settings > Installation**, with each folder's size ([workspace](docs/workspace.md)).
+- **Workflows, pipelines and lookup files as plain files.** Written again after every change, wherever it is made;
+  a file changed by hand is taken in as a new version once it checks, and one that does not check is left as it is,
+  with the reason in `openduct status`. When a file and the studio both changed, the studio's version stays and the
+  person's text is kept beside it (`.mine-<time>`). The log stays the one source of truth.
+- **`openduct backup` and `openduct restore`.** A whole installation, running or not, caught at one moment in one
+  `tar.gz` with every file's SHA-256 and read back and checked; to a folder, a file, `s3://` or `sftp://`, with the
+  newest `--keep` kept, and on a schedule with `--backup-every`. The key that opens the credentials is never in a
+  backup: restore needs a copy of it, checked against the backup's fingerprint. A restore checks the whole backup
+  before it writes anything, and refuses a place that is not empty unless `--replace`, which moves it aside
+  ([backup and restore](docs/backup.md)).
+- **Proving a backup restores.** `openduct backup --drill <file|latest>` puts a backup back in a scratch folder,
+  starts it as a test copy, checks what `BACKUP.json` counted when it was made (workflows, versions, runs,
+  credentials, schedules, data tables), that every credential opens with the key and the newest change is there, and
+  keeps a dated report (JSON and text, with the backup's SHA-256 and the key's fingerprint) beside the backups; on a
+  schedule with `--drill-every`, shown by `openduct status` and the studio. `openduct restore --test-copy` puts one
+  back as a copy that starts paused - no trigger fires, no step reaches outside - however it is started, until
+  `openduct go-live`. A backup made by a later release is refused ([proving a backup
+  restores](docs/backup.md#proving-a-backup-restores)).
+- **Running OpenDuct at home**: webhooks, forms and chats reached from the internet through Cloudflare Tunnel, ngrok
+  or Tailscale Funnel, with the studio kept private ([tunnels](docs/tunnels.md)).
+
+### Changed
+
+- **The container image keeps its work in `/opt/openduct/workspace`**, a volume, and no longer sets
+  `OPENDUCT_DATA_DIR`. A volume an earlier image used at `/data` is used where it is while it is mounted there, so
+  nothing moves; the Compose files and the local OpenTofu module mount both. A machine of the OpenTofu VM modules
+  keeps `/var/lib/openduct` if it held an installation already. `--data-dir` alone works exactly as before.
+- **Read an e-invoice.** A new step, `read_einvoice`, reads an e-invoice - XRechnung, Peppol BIS Billing 3.0,
+  Factur-X and ZUGFeRD; UBL 2.1 invoices and credit notes and UN/CEFACT Cross Industry Invoices, as XML or inside a
+  PDF - into one shape after EN 16931: number, dates, references, seller and buyer, payment, lines with their units'
+  plain names, allowances and charges, VAT and every total, each field mapped to its business term. It names the
+  specification and profile, makes the documents the invoice carries files of the run, and checks the mandatory
+  fields, the totals, the VAT categories and the code lists, each problem named by its rule (`BR-CO-15`) - not a
+  full Schematron validation, as [e-invoices](docs/studio/e-invoices.md) says. A PDF with no e-invoice says so, to be
+  read another way. No DTD, entity or network fetch is ever read; size, depth and element counts are limited.
+- **Signing in with an identity provider.** People sign in to the studio with their organisation's account: through
+  OpenID Connect (Okta, Google, Auth0, Keycloak and others: the code flow with PKCE, the ID token checked in full
+  against the provider's rotating keys), Entra ID (one tenant unless several are listed; a groups overage said
+  plainly), SAML 2.0 (signed responses or assertions required, signature wrapping and replays refused, the studio's
+  metadata served) or an LDAP directory (Active Directory and OpenLDAP: the password checked by the directory, nested
+  groups, TLS or StartTLS unless `insecure_plain_ldap`). An account is made at a first sign-in, or only for people
+  invited; the provider's groups give the installation's admin and workspaces' roles, and take them back when they no
+  longer do. `openduct start --sign-in-file`; each secret a file of its own. Passwords and the admin token keep
+  working beside them ([signing in with an identity provider](docs/studio/sign-in.md)).
+- **Signing in through a proxy.** A proxy in front of the studio that signs people in itself passes on who they are:
+  a signed token checked on every request against the proxy's published keys, its issuer, audience and expiry
+  (presets for Cloudflare Access, Google IAP and Pomerium, or any header, issuer and keys), or plain headers (presets
+  for Authelia's `Remote-User`, oauth2-proxy and Tailscale) believed only from the proxy's own addresses,
+  `trusted_proxies`, without which they do not start. The same accounts, role rules and audit as the other providers;
+  a session is bound to the identity it was made for - another identity or new groups sign the person in again, none
+  ends it - and signing out goes on to the proxy's own sign-out. Setups for nginx, Caddy and Traefik
+  ([through a proxy](docs/studio/sign-in.md#through-a-proxy)).
+- **Several triggers on one workflow.** `triggers:` in place of `trigger:` names each way a workflow starts - an
+  email, a chat app's message and a web form, say, handled by the same steps. Each run starts from the one that
+  fired and says which in `trigger.name` (beside `trigger.trigger`, its kind), so a Switch gives each one's fields one
+  shape; the history, CatchErr and a run's trace (`openduct.run.trigger`) say it too, and Run again keeps it. Every
+  kind works in the list: each webhook and form at its own address (`/hooks/<hook>/<name>`, `/forms/<hook>/<name>`)
+  with its own token, sign-in and addresses; each schedule's times and each poll's place kept by its name, once
+  across a cluster; a topic or another workflow's failures read by a reader of its own (runs `<name>.<partition>-<offset>`);
+  one chat and one Run button. `runs_at_once` counts every run of the workflow on a node. Combinations that would
+  start two runs for one thing, or cannot be - two *By hand*, two chats, two triggers on the same topic, a topic
+  whose runs would wait without `may_wait` - are refused when the workflow is saved, naming the trigger and what to
+  do. In the editor the triggers stand side by side above the steps, *Add another trigger* adds one, a step's Input
+  offers each trigger's sample fields, and *Start from* picks the one Preview and Run try; `openduct workflow test
+  --trigger <name>`, and `"trigger"` in the test and preview API, try one. A workflow file without `triggers:` is
+  read as before, and keeps its `format`; a release before this one refuses a workflow with it
+  ([triggers](docs/studio/triggers.md#several-triggers-on-one-workflow)).
+- **Template: requests from email, Slack and a web form, kept in one list.** Three triggers, each mapped to one shape
+  with a request id and the time it came in, kept in a data table and handed on to a topic.
+
+### Fixed
+
+- **A test run takes text where a recording would be downloaded.** A step that downloads a recording gives its
+  sample's text in a test run; `transcribe` now takes that as the recording, shows what it would send and lets the
+  steps after it be tried. A real run's recording is a file, as before.
+- **A workflow that runs another no longer takes the studio down when tried.** Test, Preview, Run here, a chat's
+  try and the kept cases run it inside the request, and in a debug build the deep run overflowed the request's stack
+  and ended the whole process; each now runs on a task of its own, as queued runs do. `openduct workflow test
+  --cases` and the other commands run on a thread with the workers' stack, not the main thread's 8 MiB.
+- **Every run cut short goes on after a restart, and a stop no longer cuts a step off.** A scheduled time cut short
+  was claimed and never run again; now it goes on from its journal. A run going on from the answer it waited for kept
+  no journal, so a crash repeated its steps after the answer; now it keeps one. A stop (SIGTERM, Ctrl-C) cut off the
+  runs still going after 10 seconds, repeating their steps at the next start; now the step going ends and each run
+  stops before its next step, to go on there. A caller waiting for a webhook's answer is answered `202` with the run's
+  id when the program stops, rather than cut off. A run whose agent used a workflow as a tool went on from the agent
+  again, asking the model again; now the agent's step is taken from the journal. A step kept in a journal as failed is
+  run again rather than taken as ended. Run again of a scheduled run that failed is no longer dropped as a time
+  already run ([a run cut short](docs/studio/runs.md#a-run-cut-short-and-run-again)).
+
+- **A broker stopped without warning starts again when the end of a log is zeros.** A crash can leave the end of a
+  partition's newest segment as a run of zeros - the file grew, the data never reached the device - most of all with
+  `--fsync never`. The store took that for damage ("a frame length of 0") and refused to open. It is now cut off
+  like any other unfinished last write, with a warning naming the file and the bytes dropped. Damage with data after
+  it, or in a closed segment, is refused as before ([storage](docs/storage.md#recovery)).
+
 ## [0.3.0] - 2026-12-10
 
 ### Added

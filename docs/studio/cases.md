@@ -32,7 +32,12 @@ expect:
   that answer, so one workflow can be tried on a good month, a poor month and an empty one. An AI step that sorts
   (`classify`, `sentiment`) given an answer runs the steps of the category the answer names.
 - **`fails`** makes a step fail, in the words given (`fails: { invoices: timed out after 30s }`), at once - no
-  tries, no waiting. What the workflow does about a failed step is then what the case proves.
+  tries, no waiting. What the workflow does about a failed step is then what the case proves. To say what its
+  request came to as well, give a record: `fails: { post: { error: no answer in time, kind: may_have_arrived } }`.
+  `kind` is `not_sent`, `answered` (with its `status`: `{ error: busy, kind: answered, status: 503 }`) or
+  `may_have_arrived`, and the step's result has it as `error_kind`, `error_status` and `may_send_twice`, as in a real
+  run ([a write is never repeated blindly](runs.md#a-write-is-never-repeated-blindly)). In words only, its kind is
+  `failed`.
 - **`expect`** says what the run must come to. Left out, or `expect: finishes`, the run must end well.
   `ends: done`, `skipped` or `failed`; `goal: met`, `missed` or `not_measured` ([a goal with a number](goals.md));
   `steps:` the fields named steps' results must have - only the fields written are compared, at any depth.
@@ -55,6 +60,10 @@ expect:
   agent's loop, tools and limits run for real with no model asked
   ([trying an agent without a model](ai-agents.md#trying-an-agent-without-a-model)). `answers` and `fails` may
   name one of the agent's tools, to give that tool its result or make it fail.
+- **`conversation`**, in place of `input`, plays several messages, each a run in turn (at most 50): an `intake`
+  step's record is held from one to the next, and its `turns` - each `says:` what the model read in a message, as
+  JSON - are used one for each message whose words are read. A run that fails before the last is said; `expect` and
+  `checks` are of the last run ([a conversation that fills in fields](intake.md#trying-it)).
 
 A case can also live in the workflow itself, under `cases:` - a list, each with a `name` - where it is versioned
 with the workflow and travels with a push or a promotion. A workflow carries at most 50 cases, 256 KiB in all;
@@ -208,7 +217,8 @@ case** on the run's page (`POST /api/workflows/<id>/cases` with `{"run": "<id>",
 workflow's file.
 
 - The case holds the run's **input**, its outside steps' results in order (`recorded:`), a step that failed
-  (`fails:`), and - as what is expected - how the run ended and whether it met its goal.
+  (`fails:`, with what its request came to when the run said it), and - as what is expected - how the run ended and
+  whether it met its goal.
 - **Every value is masked as a request to a model is**: e-mail addresses, phone numbers, card numbers, keys and
   the other values with a recognisable shape are replaced by placeholders before the case is written. Masking
   finds what has such a shape, not everything that is personal: read a case before you share it.

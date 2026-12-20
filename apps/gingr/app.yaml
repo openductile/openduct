@@ -1,0 +1,161 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Gingr: written by hand from Gingr's API description (OpenAPI 3.0.0, "Gingr API" 1.9.5, at
+# https://docs.gingr.io/documentation/swagger.json) and the request collection published beside it
+# (https://docs.gingr.io/documentation/postman_collection.json, for how the filter and page parameters are written),
+# read 2026-12-19: an API key in X-Api-Key, the account's subdomain in a `subdomain` header, and
+# "Accept: application/vnd.api+json" on every call (JSON:API 1.0); Bookings - List and Create, Pets - List and
+# Details, Parents - List; lists answered {data: [{type, id, attributes}], meta, links: {next}}, with
+# page[size] of 10, 25, 50 or 100 and page[number] (meta: currentPage and lastPage; current_page and last_page for
+# parents); refusals as {errors: [{status, title, detail, source}]}.
+# Neither names the API's server address (the collection's is a placeholder), so the credential gives it.
+# Labels and descriptions are our own words.
+format: 2
+app: gingr
+name: Gingr
+category: industry
+description: "Gingr for pet boarding, daycare and grooming: bookings listed and made, pets found and looked up, and pet parents found."
+docs: https://docs.gingr.io/documentation
+base_url_field: address
+sign_in:
+  - id: gingr
+    label: An API key, your subdomain and the API's address
+    fields:
+      - { name: address, label: "The Gingr API's address, as Gingr gave it to you, without /v1 (such as https://api.example.com)" }
+      - { name: subdomain, label: "Your Gingr subdomain: mykennel for mykennel.gingrapp.com" }
+      - { name: api_key, label: "An API key (Gingr, Settings, Integrations, API Keys)", secret: true }
+    headers:
+      X-Api-Key: "{{ credential.api_key }}"
+      subdomain: "{{ credential.subdomain }}"
+      Accept: application/vnd.api+json
+# Gingr refuses with a JSON:API errors list, each with a title and, mostly, a detail.
+error: >-
+  status < 400 || type(value) != map ? null
+  : (has(value.errors) && type(value.errors) == list && size(value.errors) > 0
+  ? value.errors.map(e, has(e.detail) ? string(e.detail) : (has(e.title) ? string(e.title) : '')).join('; ')
+  : (has(value.message) ? string(value.message) : null))
+actions:
+  list_bookings:
+    label: List bookings
+    description: >-
+      The bookings that start in a span of days, every page - one parent's, some pets', at some locations, or of one
+      status in a span of days, if you say - each with its pet, parent, status, type, location and dates under attributes.
+    method: GET
+    path: /v1/bookings
+    inputs:
+      - { name: start_date, label: "Starting from this day on, such as 2026-12-01", required: true }
+      - { name: end_date, label: "Starting up to this day (after the first), such as 2026-12-31", required: true }
+      - { name: parent_id, label: "Only this parent's bookings (their id)", kind: number }
+      - { name: pet_ids, label: "Only these pets' bookings (their ids)", kind: list }
+      - { name: location_ids, label: "Only bookings at these locations (their ids)", kind: list }
+      - { name: status, label: "Only bookings of this status, with its two days below", description: "completed, cancelled, checked_in, confirmed, pending_acceptance, wait_listed or unconfirmed. Gingr asks for the status's own span of days with it." }
+      - { name: status_from, label: "The status's span: from this day" }
+      - { name: status_to, label: "The status's span: to this day" }
+    query:
+      "filter[bookingStart][from]": "{{ input.start_date }}"
+      "filter[bookingStart][to]": "{{ input.end_date }}"
+      "filter[parentId]": "{{ input.parent_id }}"
+      "filter[petIds][]": "{{ input.pet_ids }}"
+      "filter[locationIds][]": "{{ input.location_ids }}"
+      "filter[status][type]": "{{ input.status }}"
+      "filter[status][from]": "{{ input.status_from }}"
+      "filter[status][to]": "{{ input.status_to }}"
+      "page[size]": "100"
+    items: "has(value.data) ? value.data : []"
+    next: "has(value.meta) && has(value.meta.currentPage) && has(value.meta.lastPage) && value.meta.currentPage < value.meta.lastPage ? {'page[number]': string(value.meta.currentPage + 1)} : null"
+    max_pages: 20
+    output: &resource { id: number, type: text, attributes: record }
+  create_booking:
+    label: Make a booking
+    description: >-
+      A booking for one or more pets of one parent, of a booking type at a location, with its dates, times and
+      notes. Gingr checks capacity, immunizations and agreements first. It gives a booking for each pet.
+    write: true
+    method: POST
+    path: /v1/bookings
+    headers: { Content-Type: application/vnd.api+json }
+    inputs:
+      - { name: location_id, label: "The location's id", required: true, kind: number }
+      - { name: booking_type_id, label: "The booking type's id", required: true, kind: number }
+      - { name: parent_id, label: "The parent's id", required: true, kind: number }
+      - { name: pet_ids, label: "The pets' ids (all of that parent)", required: true, kind: list }
+      - { name: start_date, label: "Start day, such as 2026-12-22" }
+      - { name: start_time, label: "Start time, such as 02:00 PM" }
+      - { name: end_date, label: "End day (after the start), such as 2026-12-24" }
+      - { name: end_time, label: "End time, such as 05:00 PM" }
+      - { name: notes, label: "Notes, up to 3,000 characters" }
+      - { name: add_to_waitlist, label: "Put it on the wait list", kind: boolean }
+    send:
+      data:
+        type: bookings
+        attributes:
+          locationId: "{{ input.location_id }}"
+          bookingTypeId: "{{ input.booking_type_id }}"
+          parentId: "{{ input.parent_id }}"
+          petIds: "{{ input.pet_ids }}"
+          startDate: "{{ input.start_date }}"
+          startTime: "{{ input.start_time }}"
+          endDate: "{{ input.end_date }}"
+          endTime: "{{ input.end_time }}"
+          notes: "{{ input.notes }}"
+          addToWaitlist: "{{ input.add_to_waitlist }}"
+    result: value.data
+    output: *resource
+  list_pets:
+    label: Find pets
+    description: >-
+      The pets that match a name, a parent's email or phone, some parents, or active or not - every page. Gingr
+      asks for at least one of them. Each has its name, breed, species, sex, weight and parent under attributes.
+    method: GET
+    path: /v1/pets
+    inputs:
+      - { name: pet_name, label: "The pet's name" }
+      - { name: parent_email, label: "The parent's email" }
+      - { name: parent_cell_phone, label: "The parent's cell phone" }
+      - { name: parent_ids, label: "These parents' pets (their ids)", kind: list }
+      - { name: active, label: "Only active (true) or inactive (false) pets", kind: boolean }
+    refuse: "has(input.pet_name) || has(input.parent_email) || has(input.parent_cell_phone) || has(input.parent_ids) || has(input.active) ? null : 'Gingr lists pets only by a filter: give a name, a parent\\'s email, phone or id, or active'"
+    query:
+      "filter[petName]": "{{ input.pet_name }}"
+      "filter[parentEmail]": "{{ input.parent_email }}"
+      "filter[parentCellPhone]": "{{ input.parent_cell_phone }}"
+      "filter[parentIds][]": "{{ input.parent_ids }}"
+      "filter[active]": "{{ input.active }}"
+      "page[size]": "100"
+    items: "has(value.data) ? value.data : []"
+    next: "has(value.meta) && has(value.meta.currentPage) && has(value.meta.lastPage) && value.meta.currentPage < value.meta.lastPage ? {'page[number]': string(value.meta.currentPage + 1)} : null"
+    max_pages: 20
+    output: *resource
+  get_pet:
+    label: Look up a pet
+    description: "A pet by its id: its name, breed, sex, weight, birthday, feeding, medications, temperament, allergies and its parent's id, under attributes."
+    method: GET
+    path: "/v1/pets/{{ input.pet_id }}"
+    inputs:
+      - { name: pet_id, label: "The pet's id", required: true, kind: number }
+    result: value.data
+    output: *resource
+  list_parents:
+    label: Find parents
+    description: Pet parents, every page - by first or last name (3 letters or more), email, cell phone or when they were added, if you say - each with their name, email, phones, home location and pets' ids under attributes.
+    method: GET
+    path: /v1/parents
+    inputs:
+      - { name: first_name, label: "First name (3 letters or more)" }
+      - { name: last_name, label: "Last name (3 letters or more)" }
+      - { name: email, label: "Email" }
+      - { name: cell_phone, label: "Cell phone" }
+      - { name: created_from, label: "Added from this day on, such as 2026-01-01" }
+      - { name: created_to, label: "Added up to this day (after the first)" }
+    query:
+      "filter[firstName]": "{{ input.first_name }}"
+      "filter[lastName]": "{{ input.last_name }}"
+      "filter[contact][email]": "{{ input.email }}"
+      "filter[contact][cellPhone]": "{{ input.cell_phone }}"
+      "filter[created][from]": "{{ input.created_from }}"
+      "filter[created][to]": "{{ input.created_to }}"
+      "page[size]": "100"
+    items: "has(value.data) ? value.data : []"
+    next: "has(value.meta) && has(value.meta.current_page) && has(value.meta.last_page) && value.meta.current_page < value.meta.last_page ? {'page[number]': string(value.meta.current_page + 1)} : null"
+    max_pages: 20
+    output: *resource

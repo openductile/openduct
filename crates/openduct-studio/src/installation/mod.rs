@@ -9,6 +9,9 @@
 //! - `GET /api/installation/usage`: runs, AI tokens and bytes, by day and workspace (usage/).
 //! - `GET /api/installation/activity`: runs going now, the last run's times, what is kept to run (activity.rs).
 //!
+//! A restore's test copy (test_copy.rs) is held for as long as it is one, and says so in the hold's words: its hold
+//! is not released here, only by taking its marker off on its machine.
+//!
 //! **Who may ask:** a program with the installation's token (`--installation-token-file`, sent as
 //! `Authorization: Bearer <token>`), or the installation's admin signed in - a change with the session's token, as
 //! every change. The token is kept only as its SHA-256; a wrong one is refused as a wrong password is, and an address
@@ -26,6 +29,9 @@ use crate::http::{Answer, Call, json, problem};
 use crate::model::{SCHEMA, Table, User};
 
 mod activity;
+mod test_copy; // a restore's test copy: paused, and reaching nothing outside
+
+pub use test_copy::TestCopy;
 
 /// Where the installation's own settings are kept: its hold.
 const TOPIC: &str = "__openduct.installation";
@@ -82,13 +88,23 @@ pub(crate) struct Installation {
     table: Table<HoldRecord>,
     switch: watch::Sender<bool>,
     seen: openduct_flow::runner::Hold,
+    /// A restore's test copy: held for as long as it is one, whatever the hold kept says - and never released here.
+    test_copy: Option<TestCopy>,
 }
 
 impl Installation {
-    pub(crate) async fn open(broker: &str, token: Option<&str>) -> Result<Self, String> {
+    pub(crate) async fn open(
+        broker: &str,
+        token: Option<&str>,
+        test_copy: Option<TestCopy>,
+    ) -> Result<Self, String> {
         let table: Table<HoldRecord> = Table::open(broker, TOPIC).await?;
-        let held = table.get(HOLD).await.is_some_and(|h| h.held);
-        if held {
+        let held = test_copy.is_some() || table.get(HOLD).await.is_some_and(|h| h.held);
+        if test_copy.is_some() {
+            tracing::warn!(
+                "a restore test copy: every trigger is paused and steps reach nothing outside, until it goes live"
+            );
+        } else if held {
             tracing::warn!("runs are on hold: nothing new starts until the installation releases them");
         }
         let (switch, seen) = openduct_flow::runner::Hold::switch(held);
@@ -98,7 +114,18 @@ impl Installation {
             table,
             switch,
             seen,
+            test_copy,
         })
+    }
+
+    /// The test copy this installation is, if it is one.
+    pub(crate) fn test_copy(&self) -> Option<&TestCopy> {
+        self.test_copy.as_ref()
+    }
+
+    /// Why a run may not be started, or kept to start later: a test copy's words.
+    pub(crate) fn refuses_runs(&self) -> Option<String> {
+        self.test_copy.as_ref().map(TestCopy::refusal)
     }
 
     /// What every workflow's runner reads of the hold.
@@ -113,7 +140,7 @@ impl Installation {
 
     /// The hold as kept, read again: another node of the cluster may have changed it.
     pub(crate) async fn refresh(&self) {
-        if self.table.refresh().await.is_ok() {
+        if self.test_copy.is_none() && self.table.refresh().await.is_ok() {
             let held = self.table.get(HOLD).await.is_some_and(|h| h.held);
             self.switch
                 .send_if_modified(|on| std::mem::replace(on, held) != held);
@@ -242,6 +269,11 @@ pub(crate) async fn route(state: &State, call: &Call) -> Option<Answer> {
             Ok(_) => activity::answer(state).await,
             Err(refused) => refused,
         },
+        // Where the installation keeps its work, and its backups.
+        (&Method::GET, "/api/installation/folder") => match caller(state, call).await {
+            Ok(_) => json(StatusCode::OK, &crate::folder::shown(state).await),
+            Err(refused) => refused,
+        },
         (_, path) if path.starts_with("/api/installation/") => {
             problem(StatusCode::NOT_FOUND, "no such request")
         }
@@ -277,8 +309,22 @@ async fn hold_now(state: &State, call: &Call) -> Answer {
             false
         }
     };
+    if let Some(copy) = state.installation.test_copy() {
+        return json(StatusCode::OK, &test_copy_body(copy));
+    }
     let _ = state.installation.table.refresh().await;
     json(StatusCode::OK, &hold_body(&state.installation.record().await, by))
+}
+
+/// A test copy's hold, as an answer: held since it was put back, saying what it is, on every page.
+fn test_copy_body(copy: &TestCopy) -> Value {
+    json!({
+        "held": true,
+        "since": copy.restored,
+        "reason": "a restore test copy",
+        "words": copy.words(),
+        "test_copy": copy,
+    })
 }
 
 /// `POST /api/installation/hold`: runs held, or released - those kept then run, in the order they came.
@@ -287,6 +333,10 @@ async fn set_hold(state: &State, call: &Call) -> Answer {
         Ok(who) => who,
         Err(refused) => return refused,
     };
+    // A test copy is held until its marker is taken off, on its machine - never released from the studio.
+    if let Some(copy) = state.installation.test_copy() {
+        return problem(StatusCode::CONFLICT, &copy.refusal());
+    }
     let Some(held) = call.body.get("held").and_then(Value::as_bool) else {
         return problem(
             StatusCode::UNPROCESSABLE_ENTITY,

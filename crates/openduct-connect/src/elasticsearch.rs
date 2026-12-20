@@ -34,7 +34,7 @@ enum Auth {
 }
 
 #[derive(Debug)]
-pub struct ElasticsearchSink {
+pub(crate) struct ElasticsearchSink {
     client: Client,
     url: String,
     index: String,

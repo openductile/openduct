@@ -18,6 +18,8 @@ import { chatSummary } from "../StepsChat"; // chat during a run
 import { ownApiSummary } from "../StepsOwnApi"; // the studio's own API
 import { memorySummary } from "../StepsMemory"; // the memory step
 import { guardSummary } from "../StepsGuard"; // guards
+import { intakeSummary } from "../StepsIntake"; // a conversation that fills in fields
+import { pictureSummary } from "../StepsPicture"; // pictures
 
 export type Family = "start" | "logic" | "data" | "ai" | "call" | "message" | "code" | "control";
 
@@ -34,6 +36,7 @@ export const FAMILY: Record<string, Family> = {
   for_each: "logic",
   parallel: "logic",
   repeat: "logic",
+  rounds: "logic",
   switch: "logic",
   list: "data",
   group: "data",
@@ -51,8 +54,10 @@ export const FAMILY: Record<string, Family> = {
   transcribe: "ai",
   make_image: "ai",
   speak: "ai",
+  make_video: "ai",
   memory: "ai",
   guard: "ai",
+  intake: "ai",
   split_text: "data", // retrieval
   vector_store: "data", // retrieval
   ask_documents: "ai", // retrieval
@@ -70,6 +75,7 @@ export const FAMILY: Record<string, Family> = {
   wait: "control",
   stop: "control",
   mcp: "call", // MCP
+  device_connect: "call", // devices
   // forms-and-resume
   form: "control",
   approval: "control",
@@ -80,6 +86,9 @@ export const FAMILY: Record<string, Family> = {
   convert: "data",
   pdf: "data", // a convert step that makes a PDF, in the list of steps to add
   file_details: "data",
+  share_file: "data",
+  picture: "data", // pictures
+  read_einvoice: "data",
   computer: "ai", // computer use
   // storage
   storage: "data",
@@ -88,6 +97,7 @@ export const FAMILY: Record<string, Family> = {
   browser: "call", // browser
   web: "call", // web
   mailbox: "message", // messaging
+  suppression: "message", // e-mail kept off suppressed addresses
   command: "call", // command and SSH
   ssh: "call", // command and SSH
   jwt: "data", // data steps
@@ -127,6 +137,7 @@ export const ICON: Record<string, string> = {
   for_each: "M17 2l3 3-3 3M4 11V9a4 4 0 0 1 4-4h12M7 22l-3-3 3-3M20 13v2a4 4 0 0 1-4 4H4",
   parallel: "M12 3v4M12 7 5 12v9M12 7l7 5v9M12 7v14",
   repeat: "M21 12a9 9 0 1 1-3-6.7M21 3v6h-6",
+  rounds: "M21 12a9 9 0 1 1-3-6.7M21 3v6h-6M9 12l2 2 4-4",
   ai: "M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8zM19 16l.8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8z",
   embed: "M4 12h4M16 12h4M12 4v4M12 16v4M8 8l8 8M16 8l-8 8",
   // more AI steps
@@ -138,7 +149,9 @@ export const ICON: Record<string, string> = {
   transcribe: "M9 3h6v9a3 3 0 0 1-6 0zM5 11a7 7 0 0 0 14 0M12 18v3M15 21h6M17 17h4",
   make_image: "M4 5h16v14H4zM4 16l5-5 4 4 3-3 4 4M15 9h.01",
   speak: "M4 9h4l5-4v14l-5-4H4zM16 9a4 4 0 0 1 0 6M19 6a8 8 0 0 1 0 12",
+  make_video: "M3 6h13v12H3zM16 10l5-3v10l-5-3M8 9.5v5l4-2.5z",
   guard: "M12 3l8 3v6c0 4.5-3.4 8.3-8 9-4.6-.7-8-4.5-8-9V6zM9 12l2 2 4-4",
+  intake: "M4 5h11v8H9l-4 3v-3H4zM14 13v3h4l3 3v-3h0V9h-6M7 8h5M7 10.5h3",
   memory: "M8 4h8a4 4 0 0 1 4 4v6a4 4 0 0 1-4 4h-5l-4 3v-3H8a4 4 0 0 1-4-4V8a4 4 0 0 1 4-4zM9 10h6M9 13h4",
   split_text: "M6 4h9l3 3v13H6zM4 12h16M9 9h4M9 16h6", // retrieval
   vector_store: "M4 6c0-2 16-2 16 0s-16 2-16 0zM4 6v12c0 2 16 2 16 0V6M9 12h.01M12 14h.01M15 11h.01", // retrieval
@@ -158,6 +171,8 @@ export const ICON: Record<string, string> = {
   end: "M6 6h12v12H6z",
   // MCP: a plug into a socket.
   mcp: "M9 3v5M15 3v5M6 8h12v3a6 6 0 0 1-12 0zM12 17v4",
+  // devices: a chip with its pins
+  device_connect: "M7 7h10v10H7zM10 3v4M14 3v4M10 17v4M14 17v4M3 10h4M3 14h4M17 10h4M17 14h4",
   // forms-and-resume
   form: "M5 3h14v18H5zM8 8h8M8 12h8M8 16h5",
   approval: "M9 11l3 3 8-8M20 12v7H4V5h11",
@@ -168,6 +183,9 @@ export const ICON: Record<string, string> = {
   convert: "M6 3h8l4 4v14H6zM14 3v4h4M12 10v8M9 15l3 3 3-3",
   pdf: "M6 3h8l4 4v14H6zM14 3v4h4M9 12h6M9 16h6M9 20h3",
   file_details: "M6 3h8l4 4v14H6zM14 3v4h4M12 11h.01M12 14v4",
+  share_file: "M6 3h8l4 4v14H6zM14 3v4h4M10 15l4-4M9 13l-1 1a2 2 0 0 0 3 3l1-1M15 13l1-1a2 2 0 0 0-3-3l-1 1",
+  picture: "M3 5h18v14H3zM3 16l5-5 4 4 3-3 6 6M15.5 8.5h.01", // pictures: a frame with hills and a sun
+  read_einvoice: "M6 3h8l4 4v14H6zM14 3v4h4M9 11h6M9 14h6M9 17l1.5 1.5L14 15",
   // storage: a folder, a box with a band, a stack of discs - and the triggers' own.
   storage: "M3 6h6l2 2h10v11H3zM3 10h18",
   compress: "M5 4h14v16H5zM12 4v3M12 9v2M12 13v2M10 17h4v-2h-4z",
@@ -178,6 +196,8 @@ export const ICON: Record<string, string> = {
   feed: "M5 19h.01M5 12a7 7 0 0 1 7 7M5 5a14 14 0 0 1 14 14",
   // messaging: a tray with a letter in it
   mailbox: "M3 13h5l1 2h6l1-2h5M3 13l2-8h14l2 8v6H3zM8 8h8M9 11h6",
+  // an envelope struck through
+  suppression: "M3 6h18v12H3zM3 6l9 7 9-7M4 20L20 4",
   command: "M4 5h16v14H4zM7 10l3 2-3 2M12 15h5", // command and SSH
   ssh: "M4 5h16v14H4zM7 10l3 2-3 2M12 15h5", // command and SSH
   jwt: "M8 15a4 4 0 1 1 0-8 4 4 0 0 1 0 8zM12 11h9M18 11v4M15 11v3", // data steps: a key
@@ -215,6 +235,8 @@ export function summaryOf(kind: string, step: Step): string {
       return `each of ${short(f.items, 30)}${typeof f.at_once === "number" && f.at_once > 1 ? `, ${f.at_once} at once` : ""}`;
     case "repeat":
       return `until ${short(f.until, 26)}, ${typeof f.max === "number" ? f.max : 3} tries at most`;
+    case "rounds":
+      return `until approved, ${typeof f.max === "number" ? f.max : 5} rounds at most`;
     case "parallel": {
       const n = Object.keys((f.branches ?? {}) as object).length;
       return `${n} branches at once`;
@@ -281,10 +303,14 @@ export function summaryOf(kind: string, step: Step): string {
       return typeof f.count === "number" && f.count > 1 ? `${f.count} pictures` : "a picture";
     case "speak":
       return f.voice ? `read aloud by ${short(f.voice, 24)}` : "read aloud";
+    case "make_video":
+      return typeof f.duration === "number" ? `a video, ${f.duration} seconds` : "a video";
     case "memory":
       return memorySummary(f);
     case "guard":
       return guardSummary(f);
+    case "intake":
+      return intakeSummary(f);
     case "agent": { // AI agents
       const n = Array.isArray(f.tools) ? f.tools.length : 0;
       return `${n} tool${n === 1 ? "" : "s"}${f.memory ? ", with memory" : ""}`;
@@ -306,7 +332,9 @@ export function summaryOf(kind: string, step: Step): string {
     case "postgres":
       return Array.isArray(f.statements) ? `${f.statements.length} statements${f.transaction ? ", in one transaction" : ""}` : short(f.sql);
     case "email":
-      return `to ${short(f.to, 36)}`;
+      return `to ${short(f.to, 36)}${typeof f.via === "string" ? ` via ${f.via}` : ""}${f.once ? ", once" : ""}`;
+    case "suppression":
+      return "event" in f ? "kept up with delivery events" : `${"add" in f ? "add" : "remove" in f ? "take off" : "check"} ${short(f.add ?? f.remove ?? f.check, 30)}`;
     case "telegram":
     case "slack":
     case "discord":
@@ -338,6 +366,8 @@ export function summaryOf(kind: string, step: Step): string {
       return f.error ? `fail: ${short(f.error, 34)}` : "end the run";
     case "mcp": // MCP
       return f.tool ? `call ${short(f.tool, 34)}` : "list the server's tools";
+    case "device_connect": // devices
+      return f.function ? `${short(f.function, 24)} on ${short(f.device, 24) || "a device"}` : "a device's function";
     case "table": // data tables
       return `${String(f.action ?? "get")} ${short(f.name, 30) || "a table"}`;
     case "state": // data tables
@@ -349,6 +379,12 @@ export function summaryOf(kind: string, step: Step): string {
       return `${short(f.format, 8)} file${f.name ? ` ${short(f.name, 28)}` : ""}`;
     case "file_details":
       return `of ${short(typeof body === "string" ? body : f.file, 34)}`;
+    case "share_file":
+      return `link to ${short(f.file, 26)}${f.via ? ` via ${short(f.via, 16)}` : ""}${f.expires ? ` for ${short(f.expires, 6)}` : ""}`;
+    case "picture": // pictures
+      return pictureSummary(typeof body === "string" ? body : f);
+    case "read_einvoice":
+      return `${f.strict === true ? "strictly, " : ""}of ${short(typeof body === "string" ? body : f.file, 34)}`;
     case "computer": // computer use
       return computerSummary(f);
     case "storage": // storage

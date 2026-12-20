@@ -4,8 +4,8 @@
 //! Keep nothing: a run that waits keeps its record on the disk only while it waits. The topic is only ever added
 //! to, and the records of a run that went on sit among those of runs still waiting - so, once a run has gone on (at
 //! most every [`EVERY_MS`], or as often as the program says), every run still waiting is written again further on (`again/<token>`: its record, its
-//! answer if one came, whether it was told and taken up), with the tokens finished in the last day and the key, and
-//! everything before is taken away. Done twice: the first time closes the segment the old records are in, the second
+//! answer if one came, whether it was told and taken up), with the events set aside behind them (`parked/<id>`), the
+//! tokens finished in the last day and the key, and everything before is taken away. Done twice: the first time closes the segment the old records are in, the second
 //! takes that segment from the disk.
 //!
 //! A run waiting past its time that nobody took up for a day more is let go, so no record outlives
@@ -73,6 +73,7 @@ impl Waits {
                 .entries
                 .values()
                 .flat_map(|e| std::iter::once(e.at).chain(e.claim.as_ref().map(|c| c.2)))
+                .chain(inner.parked.values().map(|p| p.at)) // one at a time: what is set aside
                 .min()
                 .map_or(first, |f| f.min(first));
             self.client(inner)
@@ -101,14 +102,19 @@ impl Waits {
                 Some(c) => claim_of(self.record_at(inner, c).await?),
                 None => Json::Null,
             };
-            let (queued, resumed) = inner
+            let (queued, resumed, remind) = inner
                 .entries
                 .get(&token)
-                .map(|e| (e.queued, e.resumed.clone()))
+                .map(|e| (e.queued, e.resumed.clone(), e.remind.again()))
                 .unwrap_or_default();
-            let again =
-                json!({ "again": true, "wait": wait, "claim": claim, "queued": queued, "resumed": resumed });
+            let again = json!({
+                "again": true, "wait": wait, "claim": claim, "queued": queued, "resumed": resumed, "remind": remind,
+            });
             let at = self.write(inner, &format!("again/{token}"), Some(&again)).await?;
+            first.get_or_insert(at);
+        }
+        // One at a time: the events set aside behind runs that wait.
+        if let Some(at) = self.park_again(inner).await? {
             first.get_or_insert(at);
         }
         let done: Vec<(String, i64)> = inner.done.iter().map(|(t, at)| (t.clone(), *at)).collect();
@@ -163,6 +169,7 @@ pub(super) fn fold_again(inner: &mut Inner, token: String, offset: i64, value: O
                     .to_owned();
                 entry.summary.answered = Some(by.clone());
                 entry.claim = Some((by, claim.get("at").and_then(Json::as_i64).unwrap_or(0), offset));
+                super::closed::claimed(entry, claim);
             }
         }
     }
@@ -172,4 +179,6 @@ pub(super) fn fold_again(inner: &mut Inner, token: String, offset: i64, value: O
     if let Some(run) = v.get("resumed").and_then(Json::as_str) {
         entry.resumed.get_or_insert_with(|| run.to_owned());
     }
+    // Reminders: which were claimed, told and sent, and where their copies are.
+    super::remind::fold_again(entry, v.get("remind"));
 }

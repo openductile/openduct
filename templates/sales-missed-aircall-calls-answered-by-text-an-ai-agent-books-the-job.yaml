@@ -1,0 +1,137 @@
+format: 2
+name: Missed calls answered by text, with an AI agent booking the job in your calendar
+description: >-
+  When a call to your Aircall number is missed, the caller gets a text within the minute: sorry we missed you,
+  reply here and we will book you in. When they reply, an AI agent carries the conversation by text - what the job
+  is, where, and when suits - looks at your Google Calendar for a free time in your working hours, books the visit,
+  and confirms it. It remembers each caller's conversation, texts a caller back once a day at most, and hands over
+  to you by saying a person will call when it cannot settle something. The text comes from the number you set -
+  the same one they called when that number can send texts through Twilio. In Aircall, add a webhook for call.ended
+  to this workflow's address with its token. Needs: an Aircall credential called aircall, a Twilio credential called
+  twilio, a Google Calendar credential called google_calendar, and an AI credential called model.
+category: Sales
+triggers:
+  # A call ended in Aircall: its webhook calls this workflow.
+  - name: call
+    webhook: { token: "" }
+    # What a test of it runs on: Aircall's event for a call nobody answered.
+    sample:
+      event: call.ended
+      resource: call
+      data:
+        id: 812345671
+        direction: inbound
+        status: done
+        missed_call_reason: no_available_agent
+        answered_at: null
+        raw_digits: "+44 7700 900123"
+        number: { id: 4411, name: Main line, digits: "+44 20 7946 0100" }
+  # The caller's reply by text: asked for every minute.
+  - name: reply
+    twilio: { when: new_sms, credential: twilio, to: "+442079460100" }
+    # What a test of it runs on: a text as this trigger gives it.
+    sample:
+      sid: SM3f1c2a7e4b6d8c0e2f4a6b8d0c2e4f6a
+      direction: inbound
+      from: "+447700900123"
+      to: "+442079460100"
+      body: "Hi, the kitchen tap is leaking under the sink. Could someone come Tuesday morning? 14 Mill Lane."
+      date_sent: "Fri, 18 Dec 2026 10:12:00 +0000"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the business's name, the number texts are sent from (as +442079460100: the number
+      # in the reply trigger above), the calendar jobs are booked in, your time zone, working hours, and how long a
+      # visit is.
+      business_name: '{{ "Mill Lane Plumbing" }}'
+      text_from: '{{ "+442079460100" }}'
+      calendar: '{{ "primary" }}'
+      zone: '{{ "Europe/London" }}'
+      hours: '{{ "Monday to Friday, 08:00 to 17:00" }}'
+      visit_minutes: "{{ 60 }}"
+      # The id of the tag a texted-back call gets in Aircall (a number: Aircall lists your tags with their ids).
+      # Leave it 0 to tag nothing.
+      texted_tag: "{{ 0 }}"
+  - name: what
+    switch:
+      cases:
+        - label: a missed call
+          when: '{{ trigger.name = "call" }}'
+          steps:
+            # Only calls in that nobody answered.
+            - where: '{{ And(value.event = "call.ended", value.data.direction = "inbound", IsBlank(value.data.answered_at), Not(IsBlank(value.data.raw_digits))) }}'
+            - name: caller
+              set:
+                number: '{{ regex_replace(value.data.raw_digits, "[^0-9+]", "") }}'
+            # One text a day to a caller, however often they ring.
+            - name: first_today
+              only_new:
+                items: '{{ [{ key: steps.caller.number & " " & format_time(now(), "%Y-%m-%d", steps.settings.zone) }] }}'
+                key: "{{ item.key }}"
+            - where: "{{ CountRows(steps.first_today) > 0 }}"
+            # The text goes back to the caller, from the number they called.
+            - name: text
+              set:
+                is: >-
+                  {{ With({ call: { from: steps.caller.number, to: steps.settings.text_from }, business_name: steps.settings.business_name },
+                  {to: call.from, from: call.to, body: "Sorry we missed you. Reply here and we will book you in - " & business_name}) }}
+            - name: sent
+              twilio:
+                action: send_sms
+                credential: twilio
+                to: "{{ steps.text.is.to }}"
+                from: "{{ steps.text.is.from }}"
+                text: "{{ steps.text.is.body }}"
+              # Not sent again on a failure: a second try could text the caller twice.
+              retry: { attempts: 1 }
+            - name: tag
+              if:
+                when: "{{ steps.settings.texted_tag > 0 }}"
+                then:
+                  - name: tagged
+                    aircall: { action: add_tags, credential: aircall, call_id: "{{ value.data.id }}", tags: "{{ [steps.settings.texted_tag] }}" }
+                    retry: { attempts: 2, wait: 10s }
+                    on_error: continue
+      default:
+        - where: '{{ And(Coalesce(value.direction, "inbound") = "inbound", Not(IsBlank(Trim(Coalesce(value.body, ""))))) }}'
+        - name: agent
+          agent:
+            credential: model
+            instructions: >-
+              {{ "You answer text messages for " & steps.settings.business_name & " from people whose call was missed, and book
+              their job. Keep every text under 300 letters, friendly and plain. Find out what the job is, the address,
+              and when suits them. Visits take " & steps.settings.visit_minutes & " minutes and are only booked " & steps.settings.hours &
+              " (" & steps.settings.zone & "). It is now " & format_time(now(), "%A %Y-%m-%d %H:%M", steps.settings.zone) &
+              ". Before you offer or book a time, look at the calendar for that day and offer only times with nothing in them.
+              Book only once the person has agreed a time and given the address: the visit's title is the job in a few
+              words, its description the address and what they said. Then confirm the day and time in your text.
+              Never quote a price. If they ask for something you cannot settle - a price, an emergency, a complaint -
+              say a person will call them back today." }}
+            input: "{{ Left(value.body, 1500) }}"
+            tools:
+              # The model gives the times it asks about; the calendar is always yours.
+              - name: calendar_day
+                description: The visits and other events already in the calendar between two times (as 2026-12-22T08:00:00Z).
+                google_calendar: { action: list_events, credential: google_calendar, calendar_id: "{{ steps.settings.calendar }}" }
+              - name: book_visit
+                description: Books a visit in the calendar - its title, start and end (as 2026-12-22T09:00:00Z) and description.
+                google_calendar: { action: add_event, credential: google_calendar, calendar_id: "{{ steps.settings.calendar }}", tell_guests: false }
+            allow: [calendar_day, book_visit]
+            memory: { key: '{{ "sms-" & Left(sha256(value.from), 16) }}', window: 12, forget_after: 7d }
+            max_turns: 6
+            max_tool_calls: 4
+            max_tokens: 400
+            # What a test run plays in place of asking a model.
+            sample:
+              - calls: [{ tool: calendar_day, args: { from: "2026-12-22T08:00:00Z", to: "2026-12-22T17:00:00Z" } }]
+              - says: Thanks - Tuesday morning works. I can offer 9:00 or 11:00 at 14 Mill Lane. Which suits you?
+          retry: { attempts: 2, wait: 15s }
+          on_error: continue
+        - name: answer
+          twilio:
+            action: send_sms
+            credential: twilio
+            to: "{{ value.from }}"
+            from: "{{ Coalesce(value.to, steps.settings.text_from) }}"
+            text: '{{ Left(Coalesce(steps.agent.text, "Thanks for your message - one of us will call you back today."), 600) }}'
+          retry: { attempts: 1 }

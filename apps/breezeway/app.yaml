@@ -1,0 +1,85 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Breezeway: written by hand from Breezeway's developer documentation, read 2026-12-19:
+# https://developer.breezeway.io/docs/authentication (a client id and secret traded for a token at
+# POST /public/auth/v1/, valid 24 hours, sent as "Authorization: JWT <token>"; the token address takes one
+# request a minute) and the API reference, each page with its OpenAPI definition: List properties
+# (GET /property: limit, page, status; answered {limit, page, results, total_pages, total_results}), Create task
+# (POST /task: name required, and home_id or reference_property_id; answered 201 with the task; 422 with an
+# empty record) and Retrieve task (GET /task/{id}). The reference shows no words for a refusal.
+format: 2
+app: breezeway
+name: Breezeway
+category: hospitality
+description: "Property care with Breezeway: properties listed, and cleaning, inspection and maintenance tasks created and read."
+docs: https://developer.breezeway.io/docs/getting-started
+hosts: [api.breezeway.io]
+base_url: "https://api.breezeway.io/public/inventory/v1"
+sign_in:
+  - id: breezeway
+    label: A client ID and secret
+    fields:
+      - { name: client_id, label: The client ID Breezeway gave }
+      - { name: client_secret, label: The client secret, secret: true }
+    login:
+      url: https://api.breezeway.io/public/auth/v1/
+      send: { client_id: "{{ credential.client_id }}", client_secret: "{{ credential.client_secret }}" }
+      token: value.access_token
+      lasts: 23h
+    headers: { Authorization: "JWT {{ credential.access_token }}" }
+error: "status >= 400 && type(value) == map ? (has(value.message) ? string(value.message) : (has(value.error) ? string(value.error) : (has(value.detail) ? string(value.detail) : null))) : null"
+default_action: create_task
+check: list_properties
+actions:
+  list_properties:
+    label: List properties
+    description: "Every property of the company, each with its Breezeway id, its name, address and the id it has in the booking system it came from."
+    method: GET
+    path: /property
+    inputs:
+      - { name: status, label: "Only properties of this status: active, inactive or pending_delete" }
+    query: { limit: "100", status: "{{ input.status }}" }
+    items: "has(value.results) ? value.results : []"
+    next: "has(value.page) && has(value.total_pages) && value.page < value.total_pages ? {'page': value.page + 1} : null"
+    max_pages: 20
+    output: { id: number, name: text, address1: text, address2: text, city: text, state: text, zipcode: text, country: text, status: text, reference_property_id: text, reference_external_property_id: text, company_id: number }
+  create_task:
+    label: Create a task
+    description: "A cleaning, inspection, maintenance or safety task on a property, on a date and at a time, for the people it is given to. The property is named by its Breezeway id or by the id it has in the booking system."
+    write: true
+    method: POST
+    path: /task
+    inputs:
+      - { name: name, label: What the task is called, required: true }
+      - { name: home_id, label: "The property's Breezeway id (or give the booking system's id below)", kind: number }
+      - { name: reference_property_id, label: "The property's id in the booking system", kind: number }
+      - { name: type_department, label: "The kind of task: housekeeping, inspection, maintenance or safety" }
+      - { name: type_priority, label: "How pressing: urgent, high, normal, low or watch" }
+      - { name: description, label: What is to be done }
+      - { name: scheduled_date, label: "The day (2026-12-24)" }
+      - { name: scheduled_time, label: "The time (11:00:00)" }
+      - { name: template_id, label: "The id of a task template to follow", kind: number }
+      - { name: assignments, label: "The Breezeway ids of the people it is given to", kind: list }
+      - { name: assign_default_workers, label: "Give it to the property's usual people", kind: boolean }
+    refuse: "(!has(input.home_id) || input.home_id == null) && (!has(input.reference_property_id) || input.reference_property_id == null) ? 'give the property: its Breezeway id (home_id) or its id in the booking system (reference_property_id)' : null"
+    send:
+      name: "{{ input.name }}"
+      home_id: "{{ input.home_id }}"
+      reference_property_id: "{{ input.reference_property_id }}"
+      type_department: "{{ input.type_department }}"
+      type_priority: "{{ input.type_priority }}"
+      description: "{{ input.description }}"
+      scheduled_date: "{{ input.scheduled_date }}"
+      scheduled_time: "{{ input.scheduled_time }}"
+      template_id: "{{ input.template_id }}"
+      assignments: "{{ input.assignments }}"
+      assign_default_workers: "{{ input.assign_default_workers }}"
+    output: &task { id: number, name: text, description: text, home_id: number, reference_property_id: text, type_department: text, type_priority: text, type_task_status: record, scheduled_date: text, scheduled_time: text, created_at: text, updated_at: text, report_url: text, assignments: list }
+  get_task:
+    label: Read a task
+    description: "One task: its status, when it is scheduled, who has it and the address of its report."
+    method: GET
+    path: "/task/{{ input.task_id }}"
+    inputs:
+      - { name: task_id, label: "The task's id", kind: number, required: true }
+    output: *task

@@ -1,8 +1,9 @@
 // Copyright 2026 Ductile AI, Inc
 // SPDX-License-Identifier: Apache-2.0
 
-//! Pipelines in `openduct start`: written and checked in the studio, tried over sample messages, turned on - their
-//! topics made - and run inside OpenDuct, their counts shown; turned off, they stop.
+//! Pipelines in `openduct start`: written and checked in the studio, previewed on the newest messages of their topic
+//! (or tried over messages a script gives), turned on - their topics made - and run inside OpenDuct, their counts
+//! shown; turned off, they stop.
 
 // A test file: a failed step should stop the test where it failed.
 #![allow(
@@ -96,6 +97,19 @@ fn a_pipeline_written_in_the_studio_runs_inside_openduct_and_shows_its_counts() 
     let lines = tried.body["lines"].as_array().unwrap();
     assert_eq!(lines.len(), 1, "{lines:?}");
     assert_eq!(lines[0]["value"]["total"], 10);
+    // Previewed before its topic has a message: said plainly, nothing made up.
+    let preview = || {
+        call(
+            &studio,
+            &signed,
+            "POST",
+            "/api/pipelines/preview",
+            Some(&json!({ "source": SOURCE }).to_string()),
+        )
+    };
+    let empty = preview();
+    assert_eq!(empty.status, 200, "{}", empty.body);
+    assert_eq!(empty.body, json!({ "topic": "orders", "messages": [] }));
 
     // Kept, then turned on: its topics are made, and it runs.
     let made = call(
@@ -155,6 +169,17 @@ fn a_pipeline_written_in_the_studio_runs_inside_openduct_and_shows_its_counts() 
         })
         .collect();
     assert_eq!(totals, [10, 12]);
+    // Previewed on the topic's newest messages, as they came: what each would write, and nothing written.
+    let shown = preview();
+    assert_eq!(shown.status, 200, "{}", shown.body);
+    let messages = shown.body["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 3, "{}", shown.body);
+    assert_eq!(messages[0]["in"]["value"]["id"], "A-1");
+    assert_eq!(messages[0]["out"][0]["value"]["total"], 10);
+    assert_eq!(messages[1]["out"], json!([]), "left out by its where");
+    assert_eq!(messages[2]["out"][0]["value"]["total"], 12);
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    assert_eq!(read(&running.broker, &clean).len(), 2, "a preview writes nothing");
     until(30, "its counts shown", || {
         let got = call(&studio, &signed, "GET", &format!("/api/pipelines/{id}"), None);
         got.body["read"] == 3 && got.body["written"] == 2 && got.body["running"] == true

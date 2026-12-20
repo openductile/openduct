@@ -1,0 +1,137 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# AWS Comprehend: written by hand from the Amazon Comprehend API Reference, read 2026-12-19:
+# https://docs.aws.amazon.com/comprehend/latest/APIReference/ - the pages API_DetectSentiment, API_DetectEntities,
+# API_DetectKeyPhrases, API_DetectDominantLanguage, API_DetectPiiEntities and API_DetectToxicContent (each
+# request's and answer's fields, limits and errors); the service's endpoints by Region at
+# https://docs.aws.amazon.com/general/latest/gr/comprehend.html; how a request is written (POST /, Content-Type
+# application/x-amz-json-1.1, X-Amz-Target "<service shape>.<operation>", a refusal named in __type) from the
+# AWS JSON 1.1 protocol at https://smithy.io/2.0/aws/protocols/aws-json-1_1-protocol.html; and the service's
+# shape name Comprehend_20171127, its protocol and its errors' Message member from AWS's published model,
+# https://github.com/aws/api-models-aws (models/comprehend/service/2017-11-27/comprehend-2017-11-27.json).
+# Signed with Signature Version 4. Labels and descriptions are our own words.
+format: 2
+app: aws_comprehend
+name: AWS Comprehend
+category: ai
+description: "Text analysis with Amazon Comprehend: a text's sentiment, the people, places and other things it names, its key phrases, its language, the personal information in it and how toxic it is."
+docs: https://docs.aws.amazon.com/comprehend/latest/APIReference/welcome.html
+hosts:
+  - comprehend.us-east-1.amazonaws.com
+  - comprehend.us-east-2.amazonaws.com
+  - comprehend.us-west-2.amazonaws.com
+  - comprehend.eu-west-1.amazonaws.com
+  - comprehend.eu-west-2.amazonaws.com
+  - comprehend.eu-central-1.amazonaws.com
+  - comprehend.ap-southeast-1.amazonaws.com
+  - comprehend.ap-southeast-2.amazonaws.com
+  - comprehend.ap-northeast-1.amazonaws.com
+  - comprehend.ap-northeast-2.amazonaws.com
+  - comprehend.ap-south-1.amazonaws.com
+  - comprehend.ca-central-1.amazonaws.com
+base_url: "https://comprehend.{{ credential.region }}.amazonaws.com"
+sign_in:
+  - id: aws_comprehend
+    label: An access key
+    fields:
+      - { name: access_key_id, label: "Access key ID (of an IAM user or role allowed comprehend:Detect*)" }
+      - { name: secret_access_key, label: Secret access key, secret: true }
+      - { name: session_token, label: Session token (temporary keys only), secret: true, optional: true }
+      - { name: region, label: "Region (us-east-1, eu-west-1, ...)" }
+    aws:
+      service: comprehend
+      region: "{{ credential.region }}"
+      access_key: "{{ credential.access_key_id }}"
+      secret: "{{ credential.secret_access_key }}"
+      session_token: "{{ credential.session_token }}"
+# A refusal names its kind in __type and says why in Message (message, from the service's front door).
+error: >-
+  status < 400 || type(value) != map ? null
+  : (has(value.Message) && value.Message != null ? string(value.Message)
+  : (has(value.message) && value.message != null ? string(value.message)
+  : (has(value.__type) ? string(value.__type) : null)))
+default_action: detect_sentiment
+actions:
+  detect_sentiment:
+    label: Detect sentiment
+    description: "Whether a text is positive, negative, neutral or mixed, with a confidence score for each. A text of at most 5 KB."
+    method: POST
+    path: /
+    headers: { X-Amz-Target: Comprehend_20171127.DetectSentiment, Content-Type: application/x-amz-json-1.1 }
+    inputs:
+      - { name: text, label: "The text to analyse (5 KB at most)", required: true }
+      - { name: language, label: "The language code (en, es, fr, de, it, pt, ar, hi, ja, ko, zh, zh-TW)", required: true }
+    send:
+      Text: "{{ input.text }}"
+      LanguageCode: "{{ input.language }}"
+    output: { Sentiment: text, SentimentScore: record }
+  detect_entities:
+    label: Detect entities
+    description: "People, places, organisations, dates, quantities and other named things found in a text, each with its type, position and confidence."
+    method: POST
+    path: /
+    headers: { X-Amz-Target: Comprehend_20171127.DetectEntities, Content-Type: application/x-amz-json-1.1 }
+    inputs:
+      - { name: text, label: "The text to analyse", required: true }
+      - { name: language, label: "The language code (en, es, fr, de, it, pt, ar, hi, ja, ko, zh, zh-TW)", required: true }
+    send:
+      Text: "{{ input.text }}"
+      LanguageCode: "{{ input.language }}"
+    items: "has(value.Entities) ? value.Entities : []"
+    output: { Text: text, Type: text, Score: number, BeginOffset: number, EndOffset: number }
+  detect_key_phrases:
+    label: Detect key phrases
+    description: "The key phrases in a text - noun phrases that capture the main points - each with its confidence and position."
+    method: POST
+    path: /
+    headers: { X-Amz-Target: Comprehend_20171127.DetectKeyPhrases, Content-Type: application/x-amz-json-1.1 }
+    inputs:
+      - { name: text, label: "The text to analyse", required: true }
+      - { name: language, label: "The language code", required: true }
+    send:
+      Text: "{{ input.text }}"
+      LanguageCode: "{{ input.language }}"
+    items: "has(value.KeyPhrases) ? value.KeyPhrases : []"
+    output: { Text: text, Score: number, BeginOffset: number, EndOffset: number }
+  detect_language:
+    label: Detect language
+    description: "Which language a text of at least 20 characters is in, as one or more language codes, the most likely first."
+    method: POST
+    path: /
+    headers: { X-Amz-Target: Comprehend_20171127.DetectDominantLanguage, Content-Type: application/x-amz-json-1.1 }
+    inputs:
+      - { name: text, label: "The text to analyse", required: true }
+    send:
+      Text: "{{ input.text }}"
+    items: "has(value.Languages) ? value.Languages : []"
+    output: { LanguageCode: text, Score: number }
+  detect_pii_entities:
+    label: Detect personal information
+    description: "Personal information found in a text - names, addresses, phone numbers, emails, bank accounts, dates of birth and more - each with its type, position and confidence."
+    method: POST
+    path: /
+    headers: { X-Amz-Target: Comprehend_20171127.DetectPiiEntities, Content-Type: application/x-amz-json-1.1 }
+    inputs:
+      - { name: text, label: "The text to analyse (100 KB at most)", required: true }
+      - { name: language, label: "The language code: en or es", required: true }
+    send:
+      Text: "{{ input.text }}"
+      LanguageCode: "{{ input.language }}"
+    items: "has(value.Entities) ? value.Entities : []"
+    output: { Type: text, Score: number, BeginOffset: number, EndOffset: number }
+  detect_toxicity:
+    label: Detect toxicity
+    description: "How toxic an English text is, from 0 to 1, with a score for each kind of toxic content Comprehend looks for. A text of at most 1 KB."
+    method: POST
+    path: /
+    headers: { X-Amz-Target: Comprehend_20171127.DetectToxicContent, Content-Type: application/x-amz-json-1.1 }
+    inputs:
+      - { name: text, label: "The text to analyse (1 KB at most)", required: true }
+      - { name: language, label: "The language code (only en is supported)", required: true }
+    send:
+      TextSegments:
+        - Text: "{{ input.text }}"
+      LanguageCode: "{{ input.language }}"
+    # One text is sent, so one result comes back: that result.
+    result: "has(value.ResultList) && size(value.ResultList) > 0 ? value.ResultList[0] : {}"
+    output: { Labels: list, Toxicity: number }

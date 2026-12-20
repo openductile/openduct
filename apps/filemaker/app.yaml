@@ -1,0 +1,228 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Claris FileMaker, written by hand from the Claris FileMaker Data API Guide
+# (https://help.claris.com/en/data-api-guide/content/index.html and its pages for each call), read 2026-11-28. No open
+# licence: only the API's facts are used, in our own words.
+# The Data API works in sessions: an account's name and password open one (POST .../sessions) and give its token.
+# So each action opens a session, makes its own request with the token, and closes the session again.
+app: filemaker
+name: Claris FileMaker
+category: database
+description: Records of a database on your own FileMaker Server, through the FileMaker Data API - found, read, added, changed, duplicated and removed - and its scripts run.
+docs: "https://help.claris.com/en/data-api-guide/content/index.html"
+base_url_field: url
+sign_in:
+  - id: filemaker
+    label: "An account name and password"
+    fields:
+      - { name: url, label: "The FileMaker Server's address, such as https://fm.example.com" }
+      - { name: database, label: "The hosted database's name" }
+      - { name: username, label: "The account name (one with the fmrest extended privilege)" }
+      - { name: password, label: "The password", secret: true }
+    basic: { username: "{{ credential.username }}", password: "{{ credential.password }}" }
+# An answer says how it went in messages: a code other than 0 is FileMaker's error, with its words.
+error: >-
+  type(value) == map && 'messages' in value && type(value.messages) == list && size(value.messages) > 0
+  && string(value.messages[0].code) != '0' ? value.messages[0].message : null
+default_action: create_record
+actions:
+  list_records:
+    label: "List a layout's records"
+    description: "The records of a layout's table, up to 100 unless more are asked for, in an order if given."
+    method: POST
+    path: "/fmi/data/vLatest/databases/{{ credential.database }}/sessions"
+    send: "{{ {} }}"
+    inputs:
+      - { name: layout, label: "The layout to work through (its name)", required: true }
+      - { name: limit, label: "At most this many (100 when empty)", kind: number }
+      - { name: offset, label: "Starting at this record (1 when empty)", kind: number }
+      - { name: sort, label: "In this order, as JSON text, such as [{\"fieldName\": \"Name\", \"sortOrder\": \"ascend\"}]" }
+    then:
+      - method: GET
+        path: "/fmi/data/vLatest/databases/{{ credential.database }}/layouts/{{ input.layout }}/records"
+        query: { _limit: "{{ input.limit }}", _offset: "{{ input.offset }}", _sort: "{{ input.sort }}" }
+        headers: { Authorization: "Bearer {{ input.previous.response.token }}" }
+      - method: DELETE
+        path: "/fmi/data/vLatest/databases/{{ credential.database }}/sessions/{{ input.answers[0].response.token }}"
+        result: "input.answers[1].response.data"
+    output: { recordId: text, modId: text, fieldData: record, portalData: record }
+  find_records:
+    label: "Find records"
+    description: "The records of a layout that match find requests, written as in FileMaker Pro (=Smith, >100, 1/1/2026...1/31/2026)."
+    method: POST
+    path: "/fmi/data/vLatest/databases/{{ credential.database }}/sessions"
+    send: "{{ {} }}"
+    inputs:
+      - { name: layout, label: "The layout to work through (its name)", required: true }
+      - { name: query, label: "The find requests: a list of records of fields and what to find, such as [{Group: \"=Surgeon\"}, {\"Work State\": NY, omit: \"true\"}]", required: true, kind: list }
+      - { name: sort, label: "In this order: a list of records, such as [{fieldName: Name, sortOrder: ascend}]", kind: list }
+      - { name: limit, label: "At most this many", kind: number }
+      - { name: offset, label: "Starting at this record", kind: number }
+    then:
+      - method: POST
+        path: "/fmi/data/vLatest/databases/{{ credential.database }}/layouts/{{ input.layout }}/_find"
+        headers: { Authorization: "Bearer {{ input.previous.response.token }}" }
+        send: { query: "{{ input.query }}", sort: "{{ input.sort }}", limit: "{{ string(input.limit) }}", offset: "{{ string(input.offset) }}" }
+      - method: DELETE
+        path: "/fmi/data/vLatest/databases/{{ credential.database }}/sessions/{{ input.answers[0].response.token }}"
+        result: "input.answers[1].response.data"
+    output: { recordId: text, modId: text, fieldData: record, portalData: record }
+  get_record:
+    label: "Look up a record"
+    description: "One record of a layout, by its id, with the related records its portals show."
+    method: POST
+    path: "/fmi/data/vLatest/databases/{{ credential.database }}/sessions"
+    send: "{{ {} }}"
+    inputs:
+      - { name: layout, label: "The layout to work through (its name)", required: true }
+      - { name: record_id, label: "The record's id", required: true }
+    then:
+      - method: GET
+        path: "/fmi/data/vLatest/databases/{{ credential.database }}/layouts/{{ input.layout }}/records/{{ input.record_id }}"
+        headers: { Authorization: "Bearer {{ input.previous.response.token }}" }
+      - method: DELETE
+        path: "/fmi/data/vLatest/databases/{{ credential.database }}/sessions/{{ input.answers[0].response.token }}"
+        result: "input.answers[1].response.data[0]"
+    output: { recordId: text, modId: text, fieldData: record, portalData: record }
+  create_record:
+    label: "Add a record"
+    description: "A new record through a layout, its fields given by their names; gives its id."
+    write: true
+    method: POST
+    path: "/fmi/data/vLatest/databases/{{ credential.database }}/sessions"
+    send: "{{ {} }}"
+    inputs:
+      - { name: layout, label: "The layout to work through (its name)", required: true }
+      - { name: fields, label: "Its fields' values, by their names, as a record (such as Name: Ann, City: Oslo)", required: true, kind: record }
+      - { name: portal_data, label: "Related records for the layout's portals, as a record of each portal's rows", kind: record }
+    then:
+      - method: POST
+        path: "/fmi/data/vLatest/databases/{{ credential.database }}/layouts/{{ input.layout }}/records"
+        headers: { Authorization: "Bearer {{ input.previous.response.token }}" }
+        send: { fieldData: "{{ input.fields }}", portalData: "{{ input.portal_data }}" }
+      - method: DELETE
+        path: "/fmi/data/vLatest/databases/{{ credential.database }}/sessions/{{ input.answers[0].response.token }}"
+        result: "input.answers[1].response"
+    output: { recordId: text, modId: text }
+  update_record:
+    label: "Change a record"
+    description: "Some fields of a record given new values; the others stay as they are. Only if it has not changed meanwhile, when its modification id is given."
+    write: true
+    method: POST
+    path: "/fmi/data/vLatest/databases/{{ credential.database }}/sessions"
+    send: "{{ {} }}"
+    inputs:
+      - { name: layout, label: "The layout to work through (its name)", required: true }
+      - { name: record_id, label: "The record's id", required: true }
+      - { name: fields, label: "The fields' new values, by their names, as a record", required: true, kind: record }
+      - { name: portal_data, label: "Related records to change, as a record of each portal's rows", kind: record }
+      - { name: mod_id, label: "The modification id the record has now (so a newer change is not written over)" }
+    then:
+      - method: PATCH
+        path: "/fmi/data/vLatest/databases/{{ credential.database }}/layouts/{{ input.layout }}/records/{{ input.record_id }}"
+        headers: { Authorization: "Bearer {{ input.previous.response.token }}" }
+        send: { fieldData: "{{ input.fields }}", portalData: "{{ input.portal_data }}", modId: "{{ input.mod_id }}" }
+      - method: DELETE
+        path: "/fmi/data/vLatest/databases/{{ credential.database }}/sessions/{{ input.answers[0].response.token }}"
+        result: "input.answers[1].response"
+    output: { modId: text }
+  delete_record:
+    label: "Delete a record"
+    description: "A record removed."
+    write: true
+    method: POST
+    path: "/fmi/data/vLatest/databases/{{ credential.database }}/sessions"
+    send: "{{ {} }}"
+    inputs:
+      - { name: layout, label: "The layout to work through (its name)", required: true }
+      - { name: record_id, label: "The record's id", required: true }
+    then:
+      - method: DELETE
+        path: "/fmi/data/vLatest/databases/{{ credential.database }}/layouts/{{ input.layout }}/records/{{ input.record_id }}"
+        headers: { Authorization: "Bearer {{ input.previous.response.token }}" }
+      - method: DELETE
+        path: "/fmi/data/vLatest/databases/{{ credential.database }}/sessions/{{ input.answers[0].response.token }}"
+        result: "{'deleted': true}"
+    output: { deleted: boolean }
+  duplicate_record:
+    label: "Duplicate a record"
+    description: "A copy of a record made; gives the copy's id."
+    write: true
+    method: POST
+    path: "/fmi/data/vLatest/databases/{{ credential.database }}/sessions"
+    send: "{{ {} }}"
+    inputs:
+      - { name: layout, label: "The layout to work through (its name)", required: true }
+      - { name: record_id, label: "The record's id", required: true }
+    then:
+      - method: POST
+        path: "/fmi/data/vLatest/databases/{{ credential.database }}/layouts/{{ input.layout }}/records/{{ input.record_id }}"
+        headers: { Authorization: "Bearer {{ input.previous.response.token }}" }
+      - method: DELETE
+        path: "/fmi/data/vLatest/databases/{{ credential.database }}/sessions/{{ input.answers[0].response.token }}"
+        result: "input.answers[1].response"
+    output: { recordId: text, modId: text }
+  run_script:
+    label: "Run a script"
+    description: "A FileMaker script of the database run through a layout, with a parameter if given; gives the script's error code (0 when it went well)."
+    write: true
+    method: POST
+    path: "/fmi/data/vLatest/databases/{{ credential.database }}/sessions"
+    send: "{{ {} }}"
+    inputs:
+      - { name: layout, label: "The layout to work through (its name)", required: true }
+      - { name: script, label: "The script's name (one no other script shares)", required: true }
+      - { name: param, label: "The text the script gets as its parameter" }
+    then:
+      - method: GET
+        path: "/fmi/data/vLatest/databases/{{ credential.database }}/layouts/{{ input.layout }}/script/{{ input.script }}"
+        query: { script.param: "{{ input.param }}" }
+        headers: { Authorization: "Bearer {{ input.previous.response.token }}" }
+      - method: DELETE
+        path: "/fmi/data/vLatest/databases/{{ credential.database }}/sessions/{{ input.answers[0].response.token }}"
+        result: "input.answers[1].response"
+    output: { scriptError: text, scriptResult: text }
+  list_layouts:
+    label: "List layouts"
+    description: "The layouts of the database, folders with the layouts in them."
+    method: POST
+    path: "/fmi/data/vLatest/databases/{{ credential.database }}/sessions"
+    send: "{{ {} }}"
+    then:
+      - method: GET
+        path: "/fmi/data/vLatest/databases/{{ credential.database }}/layouts"
+        headers: { Authorization: "Bearer {{ input.previous.response.token }}" }
+      - method: DELETE
+        path: "/fmi/data/vLatest/databases/{{ credential.database }}/sessions/{{ input.answers[0].response.token }}"
+        result: "input.answers[1].response.layouts"
+    output: { name: text, isFolder: boolean, folderLayoutNames: list }
+  get_layout:
+    label: "Describe a layout"
+    description: "A layout's fields with their kinds, its portals and its value lists."
+    method: POST
+    path: "/fmi/data/vLatest/databases/{{ credential.database }}/sessions"
+    send: "{{ {} }}"
+    inputs:
+      - { name: layout, label: "The layout to work through (its name)", required: true }
+    then:
+      - method: GET
+        path: "/fmi/data/vLatest/databases/{{ credential.database }}/layouts/{{ input.layout }}"
+        headers: { Authorization: "Bearer {{ input.previous.response.token }}" }
+      - method: DELETE
+        path: "/fmi/data/vLatest/databases/{{ credential.database }}/sessions/{{ input.answers[0].response.token }}"
+        result: "input.answers[1].response"
+    output: { fieldMetaData: list, portalMetaData: record, valueLists: list }
+  list_scripts:
+    label: "List scripts"
+    description: "The scripts of the database, folders with the scripts in them."
+    method: POST
+    path: "/fmi/data/vLatest/databases/{{ credential.database }}/sessions"
+    send: "{{ {} }}"
+    then:
+      - method: GET
+        path: "/fmi/data/vLatest/databases/{{ credential.database }}/scripts"
+        headers: { Authorization: "Bearer {{ input.previous.response.token }}" }
+      - method: DELETE
+        path: "/fmi/data/vLatest/databases/{{ credential.database }}/sessions/{{ input.answers[0].response.token }}"
+        result: "input.answers[1].response.scripts"
+    output: { name: text, isFolder: boolean, folderScriptNames: list }

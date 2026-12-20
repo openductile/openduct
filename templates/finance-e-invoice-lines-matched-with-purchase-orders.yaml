@@ -1,0 +1,155 @@
+format: 2
+name: E-invoice lines matched with purchase orders, differences to a person
+description: >-
+  Checking a supplier's invoice against what was ordered - each line, its quantity, its price, deliveries split over
+  several invoices - is slow by hand, and XRechnung, ZUGFeRD, Factur-X and Peppol (UBL) e-invoices already carry the
+  order reference and each line's item ids. Every five minutes this reads the e-invoices attached to new mail in a
+  mailbox (any, over IMAP) and finds the order they name among your purchase order lines (a data table). Each
+  invoice line is matched with an order line by the order line it names, then by item id (the buyer's or the
+  seller's), then by its wording, which a model compares with the order's. Quantities are summed over every invoice
+  for the same order line, so a split delivery is fine and an over-invoiced one is not; prices are compared within a
+  tolerance. Lines with no match, too much invoiced or another price go to a person by e-mail, line by line; an
+  invoice that matches is noted, so its quantities count for the next one. Only the items' wording - names and
+  descriptions, no amounts and no company or person - goes to the model, and only when an id does not match. Needs:
+  an IMAP credential called invoices-mail, an AI credential called model, an SMTP credential called mail, a data
+  table purchase_order_lines (text columns order, line, item_id, description; number columns quantity and
+  unit_price) with your orders' lines, and a data table invoiced_order_lines (text columns order, line, invoice,
+  at; number column quantity).
+category: Finance
+trigger:
+  mailbox: { credential: invoices-mail, folder: INBOX, every: 5m }
+# What a test runs on: a new message as this trigger gives it.
+sample:
+  uid: 1004
+  uidvalidity: 1
+  folder: INBOX
+  subject: Invoice EX-2026-0143 for your order PO-2026-118
+  from: { name: Example Office Supplies, address: invoices@supplies.example.com }
+  to: [{ name: Purchasing, address: purchasing@example.com }]
+  date: "2026-11-20T09:00:00Z"
+  seen: false
+  text: Please find invoice EX-2026-0143 attached.
+  attachments: [{ name: EX-2026-0143.xml, type: application/xml, size: 9120 }]
+steps:
+  - name: settings
+    set:
+      # Change these to your own: who hears about differences, and how far a price may differ (0.01 is 1%).
+      person: '{{ "purchasing@example.com" }}'
+      price_tolerance: "{{ 0.01 }}"
+  - name: email
+    mailbox: { action: read, credential: invoices-mail, uid: "{{ value.uid }}" }
+  - name: files
+    for_each:
+      items: "{{ Coalesce(steps.email.attachments, []) }}"
+      steps:
+        - name: read
+          read_einvoice: { file: "{{ item }}", attachments: false }
+  # The first invoice in the mail (a credit note is not matched); mail with none goes no further.
+  - name: pick
+    set:
+      it: '{{ First(Filter(ForAll(Coalesce(steps.files, []) As f, f.read), And(found = true, invoice.type = "invoice"))).invoice }}'
+  - where: "{{ Not(IsBlank(steps.pick.it)) }}"
+  - name: order
+    table: { name: purchase_order_lines, action: get, where: { order: "{{ Coalesce(steps.pick.it.order_reference, \"-\") }}" }, limit: 1000 }
+  - name: no_order
+    if:
+      when: "{{ CountRows(Coalesce(steps.order, [])) = 0 }}"
+      then:
+        - name: told_no_order
+          email:
+            credential: mail
+            to: "{{ steps.settings.person }}"
+            subject: "Invoice {{ steps.pick.it.number }} from {{ steps.pick.it.seller.name }}: no order to match"
+            text: >-
+              {{ "Invoice " & steps.pick.it.number & " from " & steps.pick.it.seller.name & If(IsBlank(steps.pick.it.order_reference),
+              " names no purchase order.", " names the order " & steps.pick.it.order_reference & ", which is not among the purchase order lines.") &
+              " Match it by hand." }}
+        - stop: {}
+  - name: invoiced
+    table: { name: invoiced_order_lines, action: get, where: { order: "{{ steps.pick.it.order_reference }}" }, limit: 5000 }
+  # Matched before (the supplier sent it twice): nothing more to do.
+  - where: "{{ CountRows(Filter(Coalesce(steps.invoiced, []) As b, b.invoice = steps.pick.it.number)) = 0 }}"
+  # By the order line the invoice line names, then by an item id.
+  - name: by_id
+    set:
+      lines: >-
+        {{ ForAll(steps.pick.it.lines As l, {
+        id: l.id, name: l.name, quantity: l.quantity, price: If(Coalesce(l.quantity, 0) = 0, 0, l.net_amount / l.quantity),
+        order_line: First(Filter(steps.order As o, Or(
+          And(Not(IsBlank(l.order_line)), Text(o.line) = l.order_line),
+          And(Not(IsBlank(o.item_id)), Or(Text(o.item_id) = l.buyer_item_id, Text(o.item_id) = l.seller_item_id))))).line }) }}
+  - name: unmatched
+    set:
+      lines: "{{ Filter(steps.by_id.lines, IsBlank(order_line)) }}"
+  # Only the items' wording goes to the model: no amounts, no supplier, no person.
+  - name: by_wording
+    if:
+      when: "{{ CountRows(steps.unmatched.lines) > 0 }}"
+      then:
+        - name: wording
+          ai:
+            credential: model
+            system: >-
+              You match items of a supplier's invoice with the items of a purchase order by what they are, from their
+              wording only. Give each invoice item the order item it is, or an empty string when none is clearly the
+              same thing. Never match two different products because they are alike.
+            prompt: >-
+              {{ "Invoice items (id: wording):" & Char(10) & Concat(ForAll(steps.unmatched.lines As l, l.id & ": " & l.name), Value, Char(10)) &
+              Char(10) & Char(10) & "Order items (line: wording):" & Char(10) &
+              Concat(ForAll(steps.order As o, o.line & ": " & o.description), Value, Char(10)) }}
+            schema:
+              type: object
+              properties:
+                pairs:
+                  type: array
+                  items:
+                    type: object
+                    properties: { invoice_item: { type: string }, order_line: { type: string } }
+                    required: [invoice_item, order_line]
+              required: [pairs]
+            max_tokens: 800
+          retry: { attempts: 2, wait: 15s }
+  - name: checked
+    set:
+      lines: >-
+        {{ ForAll(steps.by_id.lines As m, With({ line: Coalesce(m.order_line,
+          First(Filter(Coalesce(steps.wording.json.pairs, []) As p, And(p.invoice_item = m.id, Not(IsBlank(p.order_line))))).order_line) },
+        With({ o: First(Filter(steps.order As o, Text(o.line) = Text(line))),
+          before: Sum(Filter(Coalesce(steps.invoiced, []) As b, Text(b.line) = Text(line)), quantity) }, {
+        id: m.id, name: m.name, quantity: m.quantity, price: m.price, order_line: line,
+        how: If(IsBlank(m.order_line), If(IsBlank(line), "none", "wording"), "id"),
+        ordered: o.quantity, invoiced_before: before, unit_price: o.unit_price,
+        problem: If(IsBlank(line), "no order line found",
+          If(Coalesce(before, 0) + m.quantity > o.quantity,
+            "invoiced " & Text(Coalesce(before, 0) + m.quantity) & " of " & Text(o.quantity) & " ordered" &
+            If(Coalesce(before, 0) > 0, " (" & Text(before) & " on earlier invoices)", ""),
+          If(Or(m.price > o.unit_price * (1 + steps.settings.price_tolerance), m.price < o.unit_price * (1 - steps.settings.price_tolerance)),
+            "price " & Text(m.price, "0.00##") & " instead of " & Text(o.unit_price, "0.00##"),
+          ""))) }))) }}
+  - name: differences
+    set:
+      lines: '{{ Filter(steps.checked.lines, problem <> "") }}'
+  - name: told
+    if:
+      when: "{{ CountRows(steps.differences.lines) > 0 }}"
+      then:
+        - name: differences_sent
+          email:
+            credential: mail
+            to: "{{ steps.settings.person }}"
+            subject: "Invoice {{ steps.pick.it.number }} from {{ steps.pick.it.seller.name }} differs from order {{ steps.pick.it.order_reference }}"
+            text: >-
+              {{ "Invoice " & steps.pick.it.number & " of " & steps.pick.it.issue_date & " from " & steps.pick.it.seller.name & " (total " &
+              Text(steps.pick.it.totals.with_vat, "0.00") & " " & steps.pick.it.currency & ") was checked against order " &
+              steps.pick.it.order_reference & ". These lines differ:" & Char(10) & Char(10) &
+              Concat(ForAll(steps.differences.lines As d, "- Line " & d.id & ", " & d.name & ": " & d.problem &
+              If(d.how = "wording", " (matched with order line " & d.order_line & " by its wording)", "")), Value, Char(10)) & Char(10) & Char(10) &
+              "Nothing was noted as invoiced: once it is sorted out, note the quantities in invoiced_order_lines, or have the supplier send a corrected invoice." }}
+      else:
+        - name: noted
+          table:
+            name: invoiced_order_lines
+            action: insert
+            rows: >-
+              {{ ForAll(steps.checked.lines As c, { order: steps.pick.it.order_reference, line: Text(c.order_line), invoice: steps.pick.it.number,
+              quantity: c.quantity, at: Now() }) }}

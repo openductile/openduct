@@ -43,7 +43,7 @@ const SETTINGS: &[&str] = &[
 ];
 
 #[derive(Debug)]
-pub struct S3Sink {
+pub(crate) struct S3Sink {
     client: Client,
     pipeline: String,
     bucket: String,

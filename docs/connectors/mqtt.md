@@ -57,6 +57,10 @@ acknowledged every message in it. The value is published as it is, with no heade
 | `client_id` | `openduct-<pipeline name>-<unique>` | Each copy of a pipeline has its own, so several can run at once. |
 | `username`, `password`, `keep_alive`, `ca`, `client_cert`, `client_key` | | As for reading. |
 
+`limits` keeps what is written within bounds: a field's range or allowed values, and how many messages a second,
+minute or hour ([limits](../connectors.md#limits-on-what-reaches-a-device)). A message outside them goes to
+`on_error.topic`.
+
 A message with no key when `topic` has `{key}`, a key that would put `+` or `#` in the MQTT topic, or a message
 larger than 16 MiB goes to `on_error.topic` with the reason.
 

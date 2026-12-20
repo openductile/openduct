@@ -200,9 +200,13 @@ fn as_git(workspace: crate::model::Workspace, git: &GitSettings) -> Access {
             created: 0,
             updated: 0,
             deleted: None,
+            links: Vec::new(),
+            two_factor: None,
+            two_factor_pending: None,
         },
         workspace,
         role: Role::Editor,
+        custom: None,
     }
 }
 
@@ -234,6 +238,7 @@ mod tests {
                 .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
                 .collect(),
             host: "localhost".into(),
+            proxy: None,
         }
     }
 

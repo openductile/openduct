@@ -468,7 +468,13 @@ pub(crate) async fn send_missed(
         return;
     }
     let error = format!("goal missed: {}", measured.says);
-    let Some((value, mut details)) = super::failures::event_of(workflow, run, event, "goal", &error) else {
+    let failed = super::failures::Failed {
+        step: "goal",
+        error: &error,
+        failure: None,
+        placed: None,
+    };
+    let Some((value, mut details)) = super::failures::event_of(workflow, run, event, failed) else {
         return;
     };
     if let Some(fields) = details.as_object_mut() {

@@ -1,0 +1,177 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Open WebUI: written by hand from Open WebUI's own documentation (https://docs.openwebui.com/reference/api/, its
+# source open-webui/docs, read 2026-12-19): Quickstart (API keys, sent as a bearer token; http://localhost:3000),
+# Completions (POST /api/chat/completions with files, the sources in its answer; POST /api/embeddings), Models
+# (GET /api/models) and Files & Knowledge (POST /api/v1/files/ as a form with process_in_background and metadata,
+# GET /api/v1/files/, GET /api/v1/files/{id}/process/status, DELETE /api/v1/files/{id}, GET /api/v1/knowledge/,
+# POST /api/v1/knowledge/create, POST /api/v1/knowledge/{id}/file/add and /file/remove). A refusal's {detail} is
+# from its code (open-webui/open-webui: backend/open_webui/routers, constants.py). Labels are our own words.
+format: 2
+app: open_webui
+name: Open WebUI
+category: ai
+description: "Your own Open WebUI: an answer from any of its models - over your files and knowledge bases when you name them - with files uploaded and knowledge bases kept up to date."
+docs: "https://docs.openwebui.com/reference/api/"
+base_url_field: url
+sign_in:
+  - id: open_webui
+    label: "An Open WebUI API key"
+    fields:
+      - { name: url, label: "Your Open WebUI's address, such as http://localhost:3000" }
+      - { name: api_key, label: "An API key (sk-...), from Settings > Profile > API keys", secret: true }
+    headers: { Authorization: "Bearer {{ credential.api_key }}" }
+# Open WebUI's refusals: {detail: "..."}; a provider's own refusal is passed on as it came ({error: {message}}).
+error: >-
+  status >= 400 && type(value) == map
+  ? ('detail' in value
+      ? (type(value.detail) == string ? value.detail
+        : (type(value.detail) == list && size(value.detail) > 0 && type(value.detail[0]) == map && 'msg' in value.detail[0] ? string(value.detail[0].msg) : 'Open WebUI refused it'))
+      : ('error' in value && type(value.error) == map && 'message' in value.error ? string(value.error.message) : null))
+  : null
+check: list_models
+default_action: chat
+actions:
+  chat:
+    label: Ask a model
+    description: >-
+      A conversation sent to any model in Open WebUI - a workspace model keeps its system prompt and settings -
+      answered in the chat completions shape. Name files or knowledge bases and they are searched first: the passages
+      found come back as sources beside the answer.
+    write: true
+    method: POST
+    path: /api/chat/completions
+    timeout: 300
+    inputs:
+      - { name: model, label: "The model's id, as List models gives it", required: true }
+      - { name: messages, label: "The messages so far, each a record with role (system, user, assistant) and content", required: true, kind: list }
+      - { name: files, label: "Files and knowledge bases to search first: records with type (file or collection) and id", kind: list }
+      - { name: max_tokens, label: "At most this many tokens in the reply", kind: number }
+      - { name: temperature, label: "Randomness (lower is more predictable)", kind: number }
+      - { name: tool_ids, label: "Workspace tools it may run, by id", kind: list }
+      - { name: features, label: "What to turn on: a record such as web_search true", kind: record }
+    send:
+      model: "{{ input.model }}"
+      messages: "{{ input.messages }}"
+      files: "{{ input.files }}"
+      max_tokens: "{{ input.max_tokens }}"
+      temperature: "{{ input.temperature }}"
+      tool_ids: "{{ input.tool_ids }}"
+      features: "{{ input.features }}"
+    output: { id: text, object: text, created: number, model: text, choices: list, usage: record, sources: list }
+  embed:
+    label: Embed text
+    description: "Vectors for a list of texts from one of Open WebUI's models, in the OpenAI shape."
+    write: true
+    method: POST
+    path: /api/embeddings
+    timeout: 120
+    inputs:
+      - { name: model, label: "The model's id, as List models gives it", required: true }
+      - { name: input, label: "The texts", required: true, kind: list }
+    send:
+      model: "{{ input.model }}"
+      input: "{{ input.input }}"
+    output: { object: text, data: list, model: text }
+  list_models:
+    label: List models
+    description: "Every model this key can use, by its id."
+    method: GET
+    path: /api/models
+    items: value.data
+    max_pages: 1
+    output: { id: text, name: text, info: record }
+  upload_file:
+    label: Upload a file
+    description: >-
+      A file of the run uploaded to Open WebUI, its text extracted and indexed before the step ends - check
+      data.status in what comes back. Name a knowledge base and the file is added to it on the server.
+    write: true
+    method: POST
+    path: /api/v1/files/
+    body: multipart
+    timeout: 300
+    query: { process_in_background: "false" }
+    inputs:
+      - { name: file, label: "The file (a run's file, from an earlier step)", required: true, kind: record }
+      - { name: knowledge_id, label: "A knowledge base's id, to add the file to it" }
+    send:
+      file: "{{ input.file }}"
+      metadata: '{{ If(IsBlank(input.knowledge_id), Blank(), JSON({ knowledge_id: input.knowledge_id })) }}'
+    output: { id: text, filename: text, status: boolean, data: record, meta: record }
+  list_files:
+    label: List files
+    description: "The files you have uploaded, 50 a page, without their extracted text."
+    method: GET
+    path: /api/v1/files/
+    query: { page: "1", content: "false" }
+    items: value.items
+    next: "size(value.items) < 50 ? null : {'page': string((page == null ? 1 : int(page.page)) + 1)}"
+    max_pages: 10
+    output: { id: text, filename: text, meta: record }
+  file_status:
+    label: A file's processing status
+    description: "Whether a file's text has been extracted and indexed: completed, or failed with the reason."
+    method: GET
+    path: "/api/v1/files/{{ input.file_id }}/process/status"
+    inputs:
+      - &file_id { name: file_id, label: "The file's id", required: true }
+    output: { status: text, error: text }
+  delete_file:
+    label: Delete a file
+    description: "A file deleted, with its vectors and its links to knowledge bases."
+    write: true
+    method: DELETE
+    path: "/api/v1/files/{{ input.file_id }}"
+    inputs: [*file_id]
+    result: "{'id': input.file_id, 'deleted': status < 300}"
+    output: { id: text, deleted: boolean }
+  list_knowledge:
+    label: List knowledge bases
+    description: "The knowledge bases you can read, 30 a page."
+    method: GET
+    path: /api/v1/knowledge/
+    query: { page: "1" }
+    items: value.items
+    next: "size(value.items) < 30 ? null : {'page': string((page == null ? 1 : int(page.page)) + 1)}"
+    max_pages: 10
+    output: { id: text, name: text, description: text }
+  create_knowledge:
+    label: Create a knowledge base
+    description: "A new, empty knowledge base, with its id for the files added to it."
+    write: true
+    method: POST
+    path: /api/v1/knowledge/create
+    inputs:
+      - { name: name, label: "Its name", required: true }
+      - { name: description, label: "What it holds", required: true }
+    send:
+      name: "{{ input.name }}"
+      description: "{{ input.description }}"
+    output: { id: text, name: text, description: text }
+  add_file_to_knowledge:
+    label: Add a file to a knowledge base
+    description: "A file already uploaded and processed, added to a knowledge base. Text the knowledge base already holds is refused as a duplicate."
+    write: true
+    method: POST
+    path: "/api/v1/knowledge/{{ input.knowledge_id }}/file/add"
+    inputs:
+      - &knowledge_id { name: knowledge_id, label: "The knowledge base's id", required: true }
+      - *file_id
+    send: { file_id: "{{ input.file_id }}" }
+    result: "{'knowledge_id': input.knowledge_id, 'file_id': input.file_id, 'added': status < 300}"
+    output: { knowledge_id: text, file_id: text, added: boolean }
+  remove_file_from_knowledge:
+    label: Remove a file from a knowledge base
+    description: "A file taken out of a knowledge base. The file itself is deleted too, unless you say to keep it (or the server keeps knowledge files)."
+    write: true
+    method: POST
+    path: "/api/v1/knowledge/{{ input.knowledge_id }}/file/remove"
+    inputs:
+      - *knowledge_id
+      - *file_id
+      - { name: delete_file, label: "Delete the file itself too (yes when empty)", kind: boolean }
+    query: { delete_file: "{{ input.delete_file }}" }
+    send: { file_id: "{{ input.file_id }}" }
+    result: "{'knowledge_id': input.knowledge_id, 'file_id': input.file_id, 'removed': status < 300}"
+    output: { knowledge_id: text, file_id: text, removed: boolean }

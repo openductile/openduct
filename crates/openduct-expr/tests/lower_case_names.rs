@@ -361,3 +361,45 @@ fn compressed_text_comes_back_and_never_grows_past_a_text() {
         .unwrap_err();
     assert!(refused.contains("at most"), "{refused}");
 }
+
+#[test]
+fn text_is_matched_the_way_people_type_it() {
+    gives(&[
+        (r#"unaccent("dipirona sódica")"#, r#""dipirona sodica""#),
+        (r#"unaccent("Müller Straße")"#, r#""Muller Strasse""#),
+        (r#"unaccent(word)"#, r#""cafe-1""#),
+        (r#"unaccent("दवा")"#, r#""दवा""#),
+        (r#"unaccent(nothing)"#, "null"),
+        // PostgreSQL's own example.
+        (r#"similarity("word", "words")"#, "0.571429"),
+        (r#"similarity("Dipirona Sódica", "dipirona sodica")"#, "1"),
+        (r#"similarity(word, nothing)"#, "0"),
+        (r#"similarity("ibuprofeno", "paracetamol") < 0.2"#, "true"),
+        (r#"edit_distance("teh", "the")"#, "1"),
+        (r#"edit_distance("paracetmol", "paracetamol")"#, "1"),
+        (r#"edit_distance(nothing, "abc")"#, "3"),
+        (r#"edit_distance(Lower(unaccent("SÓDICA")), "sodica")"#, "0"),
+    ]);
+    refuses(&[(r#"edit_distance(pad_left("a", 1001, "a"), "a")"#, "at most 1000")]);
+}
+
+#[test]
+fn the_addresses_in_a_text_come_with_where_they_are() {
+    gives(&[
+        // The accent is 2 bytes and the rocket 4: the bytes are not the characters.
+        (
+            r#"links_in("Café 🚀 lire https://example.com/a?b=1 demain")"#,
+            r#"[{"url":"https://example.com/a?b=1","start":13,"length":25,"byte_start":16,"byte_end":41}]"#,
+        ),
+        (
+            r#"index(links_in("See https://example.com/a."), 1).url"#,
+            r#""https://example.com/a""#,
+        ),
+        (
+            r#"count_rows(links_in("http://example.com and https://example.org"))"#,
+            "2",
+        ),
+        (r#"links_in("no address here")"#, "[]"),
+        (r#"links_in(nothing)"#, "[]"),
+    ]);
+}

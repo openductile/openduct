@@ -1,0 +1,164 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Clover: written by hand from Clover's developer documentation, https://docs.clover.com/dev/reference (read
+# 2026-12-19): the Platform API operations Gets a list of orders, Get a single order, Create custom orders, Get all
+# inventory items, Create an inventory item, Get a list of customers, Get all employees and Get a single merchant
+# (each page's OpenAPI definition), and the guides Clover developer environments (one address for each region),
+# Add pagination requests (limit and offset; 100 by default, 1,000 at most; a list answers {elements, href}),
+# Apply filters to API requests (filter, repeated), Use expandable fields (expand, three at most), Work with API
+# usage and rate limits, and Create merchant-specific API token. Refusals answer {message}.
+format: 2
+app: clover
+name: Clover
+category: industry
+description: "A Clover point of sale: orders with their lines, inventory items, customers, employees and the merchant's details - listed and read; an item or an order added."
+docs: https://docs.clover.com/dev/reference
+hosts: [api.clover.com, api.eu.clover.com, api.la.clover.com, apisandbox.dev.clover.com]
+base_url: "https://api.clover.com"
+sign_in:
+  - id: clover
+    label: An API token (North America)
+    fields: &fields
+      - { name: access_token, label: "The API token (the merchant's own, or an OAuth access token)", secret: true }
+      - { name: merchant_id, label: "The merchant id (mId)" }
+    headers: &headers { Authorization: "Bearer {{ credential.access_token }}" }
+  - id: clover_eu
+    label: An API token (Europe)
+    base_url: "https://api.eu.clover.com"
+    fields: *fields
+    headers: *headers
+  - id: clover_la
+    label: An API token (Latin America)
+    base_url: "https://api.la.clover.com"
+    fields: *fields
+    headers: *headers
+  - id: clover_sandbox
+    label: An API token (the sandbox, for testing)
+    base_url: "https://apisandbox.dev.clover.com"
+    fields: *fields
+    headers: *headers
+error: "status < 400 ? null : (type(value) == map && has(value.message) ? value.message : null)"
+check: get_merchant
+actions:
+  list_orders:
+    label: List orders
+    description: "Orders, each with its total (in cents), state, payment state, times (milliseconds since 1970) and its lines - all, or those that pass the filters given, such as createdTime>=1796083200000 or state=locked; up to 1,000."
+    method: GET
+    path: "/v3/merchants/{{ credential.merchant_id }}/orders"
+    inputs:
+      - { name: filter, label: "Filters: one or a list, each a field, a comparison and a value (createdTime>=1796083200000, state=locked, total>1000)", kind: list, description: "Fields: id, state, total, payType, title, note, createdTime, clientCreatedTime, modifiedTime, deletedTime, employee.id, employee.name, device.id, orderType, externalReferenceId, manualTransaction, testMode, touched, cardTransaction.last4." }
+      - { name: expand, label: "What comes with each order, three at most, separated by commas (lineItems when empty)", description: "lineItems, lineItems.discounts, lineItems.modifications, customers, payments, payment.tender, payment.cardTransaction, refunds, credits, voids, discounts, serviceCharge, orderType, employee." }
+    query:
+      filter: "{{ input.filter }}"
+      expand: '{{ If(IsBlank(input.expand), "lineItems", input.expand) }}'
+      limit: "100"
+    items: "has(value.elements) ? value.elements : []"
+    next: "!has(value.elements) || size(value.elements) < 100 ? null : {'offset': string((page == null ? 0 : int(page.offset)) + 100)}"
+    max_pages: 10
+    output: &order { id: text, currency: text, total: number, state: text, paymentState: text, payType: text, title: text, note: text, taxRemoved: boolean, manualTransaction: boolean, testMode: boolean, createdTime: number, clientCreatedTime: number, modifiedTime: number, employee: record, lineItems: record, href: text }
+  get_order:
+    label: Get an order
+    description: "One order with its lines; and, when asked, its customers, payments, discounts, refunds or service charge."
+    method: GET
+    path: "/v3/merchants/{{ credential.merchant_id }}/orders/{{ input.order_id }}"
+    inputs:
+      - { name: order_id, label: "The order's id", required: true }
+      - { name: expand, label: "What comes with it, three at most, separated by commas (lineItems when empty)", description: "lineItems, customers, payments, discounts, refunds, credits, serviceCharge, orderFulfillmentEvent." }
+    query:
+      expand: '{{ If(IsBlank(input.expand), "lineItems", input.expand) }}'
+    output: *order
+  create_order:
+    label: Create an order
+    description: "A new, empty order with a title and note. Lines are added in Clover or by other calls; this does not take them."
+    write: true
+    method: POST
+    path: "/v3/merchants/{{ credential.merchant_id }}/orders"
+    inputs:
+      - { name: title, label: "A title for the order" }
+      - { name: note, label: "A note, printed on the receipt" }
+      - { name: state, label: "Its state: open (Clover's advice) or locked; with none the order is hidden in Clover's screens" }
+      - { name: test_mode, label: "A test order (its payments are not processed)", kind: boolean }
+    send:
+      title: "{{ input.title }}"
+      note: "{{ input.note }}"
+      state: "{{ input.state }}"
+      testMode: "{{ input.test_mode }}"
+    output: *order
+  list_items:
+    label: List inventory items
+    description: "The merchant's inventory items, each with its name, price (in cents), SKU and product code - all, or those that pass the filters given, such as name=Coffee or lowStock=true; up to 10,000."
+    method: GET
+    path: "/v3/merchants/{{ credential.merchant_id }}/items"
+    inputs:
+      - { name: filter, label: "Filters: one or a list, each a field, a comparison and a value (name=Coffee, sku=A-1, price>500)", kind: list, description: "Fields: id, name, alternateName, sku, itemCode, price, hidden, available, autoManage, lowStock, itemStock.quantity, modifiedTime, deleted, tags.id, tags.name, itemGroup.id, isRevenue, defaultTaxRates." }
+      - { name: expand, label: "What comes with each item, three at most, separated by commas", description: "tags, categories, taxRates, modifierGroups, itemStock, options, ageRestricted." }
+    query:
+      filter: "{{ input.filter }}"
+      expand: "{{ input.expand }}"
+      limit: "1000"
+    items: "has(value.elements) ? value.elements : []"
+    next: "!has(value.elements) || size(value.elements) < 1000 ? null : {'offset': string((page == null ? 0 : int(page.offset)) + 1000)}"
+    max_pages: 10
+    output: &item { id: text, name: text, alternateName: text, price: number, priceType: text, sku: text, code: text, cost: number, unitName: text, hidden: boolean, available: boolean, defaultTaxRates: boolean, isRevenue: boolean, modifiedTime: number }
+  create_item:
+    label: Create an inventory item
+    description: "A new inventory item with its name and price in cents; and its SKU, product code and cost when given."
+    write: true
+    method: POST
+    path: "/v3/merchants/{{ credential.merchant_id }}/items"
+    inputs:
+      - { name: name, label: "The item's name", required: true }
+      - { name: price, label: "Its price in cents (750 is 7.50)", required: true, kind: number }
+      - { name: price_type, label: "FIXED, VARIABLE or PER_UNIT" }
+      - { name: sku, label: "SKU" }
+      - { name: code, label: "Product code (UPC or EAN)" }
+      - { name: cost, label: "What it costs the merchant, in cents", kind: number }
+      - { name: unit_name, label: "Its unit, such as pound, when priced per unit" }
+    send:
+      name: "{{ input.name }}"
+      price: "{{ input.price }}"
+      priceType: "{{ input.price_type }}"
+      sku: "{{ input.sku }}"
+      code: "{{ input.code }}"
+      cost: "{{ input.cost }}"
+      unitName: "{{ input.unit_name }}"
+    output: *item
+  list_customers:
+    label: List customers
+    description: "The merchant's customers, each with its name and since when - with emails and phone numbers when asked (expand emailAddresses,phoneNumbers) - all, or those that pass the filters given; up to 1,000."
+    method: GET
+    path: "/v3/merchants/{{ credential.merchant_id }}/customers"
+    inputs:
+      - { name: filter, label: "Filters: one or a list (firstName=Jane, emailAddress=jane@example.com, phoneNumber=5550100)", kind: list, description: "Fields: id, firstName, lastName, fullName, emailAddress, phoneNumber, marketingAllowed, customerSince, deletedTime." }
+      - { name: expand, label: "What comes with each customer, three at most, separated by commas", description: "addresses, emailAddresses, phoneNumbers, cards, metadata." }
+    query:
+      filter: "{{ input.filter }}"
+      expand: "{{ input.expand }}"
+      limit: "100"
+    items: "has(value.elements) ? value.elements : []"
+    next: "!has(value.elements) || size(value.elements) < 100 ? null : {'offset': string((page == null ? 0 : int(page.offset)) + 100)}"
+    max_pages: 10
+    output: { id: text, firstName: text, lastName: text, marketingAllowed: boolean, customerSince: number, emailAddresses: record, phoneNumbers: record, addresses: record }
+  list_employees:
+    label: List employees
+    description: "The merchant's employees, each with its name, nickname, email and role (ADMIN, MANAGER or EMPLOYEE); up to 1,000."
+    method: GET
+    path: "/v3/merchants/{{ credential.merchant_id }}/employees"
+    inputs:
+      - { name: filter, label: "Filters: one or a list (role=MANAGER, name=Sam, email=sam@example.com)", kind: list, description: "Fields: id, name, nickname, email, role, role.id, customId, modifiedTime, deletedTime." }
+    query:
+      filter: "{{ input.filter }}"
+      limit: "100"
+    items: "has(value.elements) ? value.elements : []"
+    next: "!has(value.elements) || size(value.elements) < 100 ? null : {'offset': string((page == null ? 0 : int(page.offset)) + 100)}"
+    max_pages: 10
+    output: { id: text, name: text, nickname: text, customId: text, email: text, role: text, isOwner: boolean, inviteSent: boolean, claimedTime: number }
+  get_merchant:
+    label: Look up the merchant
+    description: "The merchant's name and id; and its address or owner when asked (expand address,owner)."
+    method: GET
+    path: "/v3/merchants/{{ credential.merchant_id }}"
+    inputs:
+      - { name: expand, label: "What comes with it, three at most, separated by commas (address, owner, openingHours...)" }
+    query: { expand: "{{ input.expand }}" }
+    output: { id: text, name: text, owner: record, address: record }

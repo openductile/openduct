@@ -12,7 +12,6 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use bytes::{Buf, Bytes, BytesMut};
 use kafka_protocol::messages::{
@@ -169,7 +168,9 @@ async fn run(listener: TcpListener, state: Arc<State>, mut stopped: watch::Recei
     let permits = Arc::new(Semaphore::new(state.config.max_connections));
     let mut background = tokio::task::JoinSet::new();
     background.spawn(coordinator_clock(Arc::clone(&state), stopped.clone()));
-    background.spawn(retention(Arc::clone(&state), stopped.clone()));
+    if !state.config.retention_check_interval.is_zero() {
+        background.spawn(retention(Arc::clone(&state), stopped.clone()));
+    }
     let mut connections = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
@@ -261,10 +262,7 @@ async fn retention(state: Arc<State>, mut stopped: watch::Receiver<bool>) {
             _ = stopped.changed() => return,
             _ = every.tick() => {
                 let store = Arc::clone(&state.store);
-                let now = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
-                    .unwrap_or(0);
+                let now = openduct_storage::now_ms();
                 match tokio::task::spawn_blocking(move || store.enforce_retention(now)).await {
                     Ok(Ok(0)) => {}
                     Ok(Ok(removed)) => tracing::info!(removed, "retention removed old batches"),

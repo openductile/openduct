@@ -1,0 +1,143 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# When I Work: written by hand from When I Work's API descriptions (read 2026-12-19): "When I Work API
+# Documentation" 1.0.0, https://apidocs.wheniwork.com/external/monolith/docs-master.json - its W-Token security
+# scheme (a token for a developer key, an email and a password; Authorization: Bearer; W-UserId for a person of
+# several workplaces), List Shifts, Create Shift, List Users, List Times, List Schedules (Locations), List Positions
+# and the V2Error answer {error, code} - and the Login Service's, https://apidocs.wheniwork.com/external/login/docs-master.json
+# (POST https://api.login.wheniwork.com/login answers {person, token}).
+format: 2
+app: when_i_work
+name: When I Work
+category: payroll_hr
+description: "Shifts in When I Work - assigned and open - listed and added, with the workplace's users, schedules, positions and time entries."
+docs: https://apidocs.wheniwork.com/external/index.html
+hosts: [api.wheniwork.com, api.login.wheniwork.com]
+base_url: "https://api.wheniwork.com/2"
+sign_in:
+  - id: when_i_work
+    label: A developer key with a user's email and password
+    fields:
+      - { name: developer_key, label: "The developer key (When I Work gives it on request)", secret: true }
+      - { name: email, label: "The user's email address" }
+      - { name: password, label: "The user's password", secret: true }
+      - { name: user_id, label: "The user id in the workplace to act in (for a person of several workplaces)", optional: true }
+    login:
+      url: https://api.login.wheniwork.com/login
+      headers: { W-Key: "{{ credential.developer_key }}" }
+      send: { email: "{{ credential.email }}", password: "{{ credential.password }}" }
+      token: value.token
+    headers:
+      Authorization: "Bearer {{ credential.access_token }}"
+      W-UserId: "{{ credential.user_id }}"
+error: "status < 400 ? null : (type(value) == map && has(value.error) ? string(value.error) : null)"
+check: list_locations
+actions:
+  list_shifts:
+    label: List shifts
+    description: "Shifts between two times (from now for three days when none are given), each with its user, schedule, position and times. An open shift - one nobody has yet - has user_id 0 and comes only when asked for."
+    method: GET
+    path: /shifts
+    inputs:
+      - { name: start, label: "From (such as 2026-12-21 00:00:00; now when empty)" }
+      - { name: end, label: "To (three days after now when empty)" }
+      - { name: user_id, label: "Only this user's", kind: number }
+      - { name: location_id, label: "Only these schedules (one location id, or several)" }
+      - { name: include_open, label: "With the open shifts of the user's own schedules", kind: boolean }
+      - { name: include_onlyopen, label: "Only the open shifts of the user's own schedules", kind: boolean }
+      - { name: include_allopen, label: "Open shifts of every schedule (a manager or admin; with one of the two above)", kind: boolean }
+      - { name: unpublished, label: "With unpublished shifts (a supervisor)", kind: boolean }
+      - { name: limit, label: "The most shifts to give", kind: number }
+    query:
+      start: "{{ input.start }}"
+      end: "{{ input.end }}"
+      user_id: "{{ input.user_id }}"
+      location_id: "{{ input.location_id }}"
+      include_open: "{{ input.include_open }}"
+      include_onlyopen: "{{ input.include_onlyopen }}"
+      include_allopen: "{{ input.include_allopen }}"
+      unpublished: "{{ input.unpublished }}"
+      limit: "{{ input.limit }}"
+    items: "has(value.shifts) ? value.shifts : []"
+    output: &shift { id: number, account_id: number, user_id: number, location_id: number, position_id: number, site_id: number, start_time: text, end_time: text, break_time: number, color: text, notes: text, published: boolean, is_open: boolean, instances: number, linked_users: list, created_at: text, updated_at: text }
+  create_shift:
+    label: Create a shift
+    description: "One shift on a schedule, for a user or open (no user, or user_id 0) for anyone eligible to take."
+    write: true
+    method: POST
+    path: /shifts
+    inputs:
+      - { name: start_time, label: "When it starts (such as Mon, 21 Dec 2026 08:30:00 -0600)", required: true }
+      - { name: end_time, label: "When it ends (such as Mon, 21 Dec 2026 14:30:00 -0600)", required: true }
+      - { name: user_id, label: "The user's id (0 for an open shift)", kind: number }
+      - { name: location_id, label: "The schedule (location) id", kind: number }
+      - { name: position_id, label: "The position id", kind: number }
+      - { name: site_id, label: "The job site id", kind: number }
+      - { name: notes, label: "Notes" }
+      - { name: break_time, label: "Unpaid breaks, in hours (0.5 is half an hour)", kind: number }
+      - { name: published, label: "Published (people see it)", kind: boolean }
+    send:
+      start_time: "{{ input.start_time }}"
+      end_time: "{{ input.end_time }}"
+      user_id: "{{ input.user_id }}"
+      location_id: "{{ input.location_id }}"
+      position_id: "{{ input.position_id }}"
+      site_id: "{{ input.site_id }}"
+      notes: "{{ input.notes }}"
+      break_time: "{{ input.break_time }}"
+      published: "{{ input.published }}"
+    result: value.shift
+    output: *shift
+  list_users:
+    label: List users
+    description: "The workplace's users, each with its name, email, phone, role (1 admin, 2 manager, 3 supervisor, 5 employee as When I Work numbers them), schedules and positions - all, one schedule's, or those found by name or email."
+    method: GET
+    path: /users
+    inputs:
+      - { name: search, label: "Words in the first name, last name or email" }
+      - { name: location_id, label: "Only the users of this schedule (location id)" }
+      - { name: show_pending, label: "With pending users (yes when empty)", kind: boolean }
+      - { name: show_deleted, label: "With deleted users (a supervisor or above)", kind: boolean }
+    query:
+      search: "{{ input.search }}"
+      location_id: "{{ input.location_id }}"
+      show_pending: "{{ input.show_pending }}"
+      show_deleted: "{{ input.show_deleted }}"
+    items: "has(value.users) ? value.users : []"
+    output: { id: number, login_id: number, account_id: number, role: number, email: text, first_name: text, last_name: text, phone_number: text, employee_code: text, activated: boolean, hours_max: number, hourly_rate: number, employment_type: text, positions: list, locations: list, is_deleted: boolean, is_hidden: boolean, created_at: text, updated_at: text }
+  list_time_entries:
+    label: List time entries
+    description: "Clock-in and clock-out records between two times (the last three days when none are given), each with its user, shift, length in hours and whether it is approved."
+    method: GET
+    path: /times
+    inputs:
+      - { name: start, label: "From (three days ago when empty)" }
+      - { name: end, label: "To (now when empty)" }
+      - { name: user_id, label: "Only these users' (one id, or several separated by commas)" }
+      - { name: only_open, label: "Only those not yet clocked out", kind: boolean }
+      - { name: updated_at, label: "Only those changed since this time" }
+    query:
+      start: "{{ input.start }}"
+      end: "{{ input.end }}"
+      user_id: "{{ input.user_id }}"
+      only_open: "{{ input.only_open }}"
+      updated_at: "{{ input.updated_at }}"
+    items: "has(value.times) ? value.times : []"
+    output: { id: number, account_id: number, user_id: number, creator_id: number, position_id: number, location_id: number, site_id: number, shift_id: number, start_time: text, end_time: text, notes: text, length: number, hourly_rate: number, is_approved: boolean, updated_at: text, created_at: text }
+  list_locations:
+    label: List schedules
+    description: "The workplace's schedules (When I Work's API calls them locations), each with its name and address."
+    method: GET
+    path: /locations
+    items: "has(value.locations) ? value.locations : []"
+    output: { id: number, account_id: number, name: text, address: text, is_default: boolean, is_deleted: boolean, latitude: number, longitude: number, created_at: text, updated_at: text }
+  list_positions:
+    label: List positions
+    description: "The workplace's positions (such as Dishwasher or Host), each with its name and colour."
+    method: GET
+    path: /positions
+    inputs:
+      - { name: show_deleted, label: "With deleted positions", kind: boolean }
+    query: { show_deleted: "{{ input.show_deleted }}" }
+    items: "has(value.positions) ? value.positions : []"
+    output: { id: number, account_id: number, name: text, color: text, sort: number, created_at: text, updated_at: text }

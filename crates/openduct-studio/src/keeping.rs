@@ -93,6 +93,7 @@ async fn applied(state: &State, mode: KeepValues) {
         state.chat.forget_all().await;
         state.tables.forget_all().await;
         state.memory.forget_all().await;
+        state.hook_repeats.keys.forget_all(); // a webhook's repeats taken as one
     }
 }
 
@@ -117,14 +118,28 @@ pub(crate) async fn keep_trimming(state: Arc<State>, every: Duration, mut stop: 
     }
 }
 
-/// The workflows that are on and started by a topic, by the topic's name on the broker: their groups.
+/// The workflows that are on and started by a topic, by the topic's name on the broker: their groups. Of a workflow's
+/// several triggers, each topic's is read in a group of its own (`<group>.<name>`).
 pub(crate) async fn readers(state: &State) -> keep_values::trim::Readers {
     let mut out = keep_values::trim::Readers::new();
     for (_, trigger) in state.model.triggers.all().await {
-        if let (true, Some(topic)) = (trigger.active, trigger.topic.as_ref()) {
+        if !trigger.active {
+            continue;
+        }
+        let group = openduct_flow::runner::Topics::of(&trigger.workflow).group;
+        let read: Vec<(&String, String)> = if trigger.several.is_empty() {
+            trigger.topic.iter().map(|t| (t, group.clone())).collect()
+        } else {
+            trigger
+                .several
+                .iter()
+                .filter_map(|n| Some((n.topic.as_ref()?, format!("{group}.{}", n.name))))
+                .collect()
+        };
+        for (topic, group) in read {
             out.entry(openduct_flow::workspace_topic(&trigger.workspace, topic))
                 .or_default()
-                .push(openduct_flow::runner::Topics::of(&trigger.workflow).group);
+                .push(group);
         }
     }
     out

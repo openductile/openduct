@@ -197,6 +197,19 @@ fn a_case_reads_and_says_what_is_wrong() {
         ),
         ("expect: { result: 1 }", "expect.result: not expected of a run"),
         ("fails: { a: 3 }", "fails.a: why the step fails"),
+        (
+            "fails: { a: { error: x, kind: lost } }",
+            "kind not_sent, answered (with its status)",
+        ),
+        (
+            "fails: { a: { error: x, kind: answered } }",
+            "fails.a: why the step fails",
+        ),
+        ("fails: { a: { kind: not_sent } }", "fails.a: why the step fails"),
+        (
+            "fails: { a: { error: x, why: y } }",
+            "fails.a: why the step fails",
+        ),
         ("answer: { a: 3 }", "answer is not a setting of a case"),
         ("checks: { a: { starts: x } }", "starts is not part of a check"),
         (
@@ -296,4 +309,45 @@ async fn two_versions_are_compared_case_by_case_and_the_new_one_is_worse_when_an
          down      passed\n\
          2 of 3 cases passed.\n"
     );
+}
+
+/// A post to a channel that carries on when it fails, and stops the run when its post may have arrived.
+const POST: &str = r#"
+name: Post
+format: 2
+steps:
+  - name: post
+    on_error: continue
+    http: { method: POST, url: https://social.example/posts, json: { text: hello } }
+  - name: check
+    if:
+      when: '{{ steps.post.error_kind = "may_have_arrived" }}'
+      then:
+        - name: look
+          stop: { error: "the post may be up: look before posting again" }
+"#;
+
+#[tokio::test]
+async fn a_case_makes_a_step_fail_as_a_request_that_may_have_arrived_and_the_workflow_chooses_by_it() {
+    let lost = ran(
+        POST,
+        "fails:\n  post: { error: no answer in time, kind: may_have_arrived }\nexpect:\n  ends: failed\n  steps:\n    post: { error_kind: may_have_arrived, may_send_twice: true }\n",
+    )
+    .await;
+    assert!(lost.passed, "{:?}", lost.differed);
+    assert_eq!(lost.run["at"], "look");
+    assert_eq!(lost.run["steps"][0]["error_kind"], "may_have_arrived");
+    // Answered with its status, or in words only: the workflow goes on.
+    let busy = ran(
+        POST,
+        "fails:\n  post: { error: answered 503, kind: answered, status: 503 }\nexpect:\n  steps:\n    post: { error_kind: answered, error_status: 503 }\n",
+    )
+    .await;
+    assert!(busy.passed, "{:?}", busy.differed);
+    let plain = ran(
+        POST,
+        "fails:\n  post: refused\nexpect:\n  steps:\n    post: { error_kind: failed }\n",
+    )
+    .await;
+    assert!(plain.passed, "{:?}", plain.differed);
 }

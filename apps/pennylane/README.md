@@ -33,6 +33,11 @@ takes is in Pennylane's API reference.
 - **Create a supplier** (`create_supplier`): Adds a supplier.
 - **Find supplier invoices** (`list_supplier_invoices`): Invoices received from suppliers, all of them or those that meet conditions.
 - **Look up a supplier invoice** (`get_supplier_invoice`): One supplier invoice, by its id.
+- **Import a supplier e-invoice** (`import_supplier_e_invoice`): a Factur-X PDF, or UBL or CII XML, read by Pennylane
+  into a supplier invoice; gives its id and address. Needs the scope `supplier_invoices:all`. Written from the API
+  description's `createSupplierInvoiceEInvoiceImport` (Company V2, version 2.0, read 2026-12-13); its options -
+  the supplier and the ledger account of each line - are not sent, so Pennylane chooses them. Tested with a recorded
+  exchange only.
 - **Find products** (`list_products`): Products and services put on invoices, all of them or those that meet conditions.
 - **Look up a product** (`get_product`): One product, by its id.
 - **Create a product** (`create_product`): Adds a product or service to put on invoices.

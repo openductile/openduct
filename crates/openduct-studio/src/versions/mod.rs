@@ -237,6 +237,10 @@ async fn restore(state: &State, call: &Call, id: &str, n: &str) -> Answer {
     if let Err(answer) = crate::cicd::studio_edit(state, &access).await {
         return answer; // a workspace that takes changes only by push or promotion
     }
+    // custom roles: a workflow that is on runs what is saved - restoring a version is publishing.
+    if let Err(answer) = crate::roles::publishing(&access, record.active) {
+        return answer;
+    }
     let number = match number(n, record.version) {
         Ok(n) => n,
         Err(answer) => return answer,

@@ -266,7 +266,7 @@ async fn download(state: &State, call: &Call) -> Answer {
 }
 
 /// `Content-Disposition` for a file called `name`: saved as a download, or shown where it is opened (`inline`).
-fn disposition(name: &str, inline: bool) -> Option<HeaderValue> {
+pub(crate) fn disposition(name: &str, inline: bool) -> Option<HeaderValue> {
     let plain: String = name
         .chars()
         .map(|c| {

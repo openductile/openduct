@@ -1,0 +1,155 @@
+format: 2
+name: An AI agent checks your open orders on a supplier's portal each morning and updates the sheet
+description: >-
+  For the supplier whose order status lives only behind a sign-in page - no API, no e-mail updates, just a portal
+  someone opens every morning. An AI agent does it instead: it opens the portal in a browser, signs in with the stored
+  user name and password (typed for it, never shown to the model), finds each open order from your Google Sheet, and
+  reads its status and the expected delivery date, whatever the portal's pages look like - no selectors to keep up to
+  date when the portal changes. Each order's row is updated with what it found and when, and Slack hears only about
+  what changed: a new status, a later date, an order it could not find, or a sign-in that failed. Up to 15 open orders
+  a morning. The agent is told to read only, and its pages are limited to the portal's own address; for a portal where
+  a click can change an order, set approve to submit and a person approves each form it sends. Only the order numbers
+  go to the model, which reads the portal's pages: use it on portals that show your orders, not other people's
+  personal details. Needs: a browser set up by the installation's admin (--browser), an AI credential called model, a
+  basic credential called portal (the portal's user name and password), a Google Sheets credential called sheets and a
+  Slack credential called slack.
+category: Operations
+trigger:
+  schedule: { every: weekday, at: "08:00", timezone: Europe/Berlin }
+sample:
+  scheduled_at: "2026-12-15T07:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the portal's sign-in page (and its host name in the agent's hosts list below), the
+      # sheet and its tab - columns A to F: Order, Supplier's order no., Status, Expected delivery, Last checked,
+      # Note - and the Slack channel.
+      portal: '{{ "https://portal.supplier.example/login" }}'
+      spreadsheet_id: '{{ "1AbCdEfOpenOrders000000000000000000000000000" }}'
+      tab: '{{ "Orders" }}'
+      channel: '{{ "#purchasing" }}'
+      today: '{{ format_time(Now(), "%Y-%m-%d", "Europe/Berlin") }}'
+  - name: sheet
+    google_sheets:
+      action: read_rows
+      credential: sheets
+      spreadsheet_id: "{{ steps.settings.spreadsheet_id }}"
+      range: '{{ steps.settings.tab & "!A1:F1000" }}'
+    retry: { attempts: 3, wait: 30s }
+  # The open orders - not delivered, not cancelled - with the sheet's row of each (the heading is row 1).
+  - name: open
+    set:
+      orders: >-
+        {{ FirstN(Filter(ForAll(Sequence(CountRows(Coalesce(steps.sheet, [])) - 1, 2) As n,
+             With({r: Index(steps.sheet, n)},
+               {row: n, order: If(IsBlank(Index(r, 1)), "", Trim(Text(Index(r, 1)))), theirs: If(IsBlank(Index(r, 2)), "", Trim(Text(Index(r, 2)))),
+                status: If(IsBlank(Index(r, 3)), "", Trim(Text(Index(r, 3)))), expected: If(IsBlank(Index(r, 4)), "", Trim(Text(Index(r, 4))))})) As o,
+             And(o.order <> "", Not(Lower(o.status) in ["delivered", "cancelled", "canceled"]))), 15) }}
+  - where: "{{ CountRows(steps.open.orders) > 0 }}"
+  # THE AGENT: it decides how to sign in, where to look and what to read. Only the order numbers go to the model.
+  - name: check
+    agent:
+      credential: model
+      instructions: >-
+        You check orders on a supplier's web portal for a small business. Sign in first: type the stored values
+        username and password into the sign-in form (use secret, not text) and send it. Then find each order given -
+        with the portal's search, or in its list of orders - and read its status and the expected delivery date. Read
+        only: never click anything that changes, cancels, repeats, pays for or sends an order or a message. Keep to
+        what the pages say. When you cannot sign in, stop and say why. Dates as YYYY-MM-DD; an order you cannot find
+        gets the status "not found".
+      input: >-
+        {{ "Today: " & steps.settings.today & Char(10) & "The orders (the sheet's row, our order number, the supplier's order number):" & Char(10) &
+           Concat(steps.open.orders, "- row " & row & ": " & order & If(theirs = "", "", ", supplier's no. " & theirs), Char(10)) }}
+      tools:
+        - name: portal
+          description: The supplier's portal, in a browser.
+          browse:
+            start: "{{ steps.settings.portal }}"
+            # The only hosts its pages may be on: change to your portal's.
+            hosts: [portal.supplier.example]
+            secrets: { username: portal.username, password: portal.password }
+            max_actions: 150
+            timeout: 15m
+      output:
+        schema:
+          type: object
+          properties:
+            signed_in: { type: boolean }
+            problem: { type: string, maxLength: 300, description: "what went wrong, when something did" }
+            orders:
+              type: array
+              maxItems: 15
+              items:
+                type: object
+                properties:
+                  row: { type: integer }
+                  status: { type: string, maxLength: 60 }
+                  expected: { type: string, maxLength: 10, description: "YYYY-MM-DD, or empty when the portal gives none" }
+                  note: { type: string, maxLength: 200, description: "anything else the order's page says that matters: a part shipped, a delay's reason" }
+                required: [row, status]
+          required: [signed_in, orders]
+      max_turns: 40
+      max_tool_calls: 100
+      timeout: 20m
+      # What a test run plays in place of asking a model: the turns a model took on the sample sheet.
+      sample:
+        - calls: [{ tool: portal, args: { action: read } }]
+        - calls:
+            - { tool: portal, args: { action: type, element: 2, secret: username } }
+            - { tool: portal, args: { action: type, element: 3, secret: password } }
+        - calls: [{ tool: portal, args: { action: click, element: 4 } }]
+        - calls: [{ tool: portal, args: { action: type, element: 6, text: "SO-88231" } }]
+        - calls: [{ tool: portal, args: { action: press, key: Enter } }]
+        - says: '{"signed_in": true, "orders": [{"row": 2, "status": "Shipped", "expected": "2026-12-18", "note": "Sent in two parcels; the second leaves 16 December."}]}'
+    retry: { attempts: 2, wait: 5m }
+    # A morning the portal is down is said in Slack; the sheet stays as it was.
+    on_error: continue
+  - name: found
+    set:
+      ok: '{{ And(IsBlank(steps.check.error), steps.check.json.signed_in = true) }}'
+      # What the agent read, for rows that were asked about only.
+      results: >-
+        {{ Filter(Coalesce(steps.check.json.orders, []) As f, f.row in ForAll(steps.open.orders As o, o.row)) }}
+  - name: changes
+    set:
+      list: >-
+        {{ Filter(ForAll(steps.found.results As f,
+             With({was: First(Filter(steps.open.orders As o, o.row = f.row))},
+               With({expected: If(IsBlank(f.expected), "", f.expected)},
+                 {row: f.row, order: was.order, status: f.status, expected: expected, note: If(IsBlank(f.note), "", f.note),
+                  was_status: was.status, was_expected: was.expected,
+                  changed: Or(Lower(f.status) <> Lower(was.status), expected <> was.expected)}))) As c, c.changed) }}
+  - name: rows
+    for_each:
+      items: "{{ steps.found.results }}"
+      steps:
+        - name: write
+          google_sheets:
+            action: set_rows
+            credential: sheets
+            spreadsheet_id: "{{ steps.settings.spreadsheet_id }}"
+            range: '{{ steps.settings.tab & "!C" & item.row & ":F" & item.row }}'
+            rows: '{{ [[item.status, If(IsBlank(item.expected), "", item.expected), steps.settings.today, If(IsBlank(item.note), "", item.note)]] }}'
+          retry: { attempts: 3, wait: 30s }
+  - name: summary
+    set:
+      text: >-
+        {{ If(Not(steps.found.ok),
+             "The supplier portal could not be checked this morning: " &
+             regex_replace(Trim(Coalesce(steps.check.json.problem, steps.check.error, "the agent did not sign in")), "[.!]+$", "") & ". The sheet is as it was.",
+             "Supplier orders that changed:" & Char(10) &
+             Concat(steps.changes.list,
+               "- " & order & ": " & If(Lower(status) <> Lower(was_status), If(was_status = "", "", was_status & " -> ") & status, status) &
+               If(expected <> was_expected, ", delivery " & If(was_expected = "", "", was_expected & " -> ") & If(expected = "", "not given", expected), "") &
+               If(note = "", "", " (" & note & ")"), Char(10))) }}
+  - name: tell
+    if:
+      when: "{{ Or(Not(steps.found.ok), CountRows(steps.changes.list) > 0) }}"
+      then:
+        - name: message
+          slack:
+            action: send
+            credential: slack
+            channel: "{{ steps.settings.channel }}"
+            text: "{{ steps.summary.text }}"
+          retry: { attempts: 3, wait: 30s }

@@ -42,33 +42,47 @@ hides it again, and a browser's password manager still finds the field. A creden
 
 ## A page for each part
 
-- [Triggers](studio/triggers.md): what starts a workflow: a webhook, a schedule, a topic, a form, a chat, a new e-mail, file or database row, an app's event.
+- [Triggers](studio/triggers.md): what starts a workflow: a webhook, a schedule, a topic, a form, a chat, a new e-mail, file or database row, an app's event - or [several of them](studio/triggers.md#several-triggers-on-one-workflow), each run saying which.
 - [AI agents](studio/ai-agents.md): a model that works towards a goal over several turns, with the tools and the memory you give it.
+- [A conversation that fills in fields](studio/intake.md): the questions a request needs answered, asked one message at a time - the model reads, rules decide.
 - [The chat](studio/chat.md): a chat page of the workflow's own, on its address or on your site.
 - [Answers from your documents](studio/documents.md): keep documents, find the passages nearest a question, and answer from them with their sources.
 - [Files between steps](studio/files.md): how a file is passed from step to step, read, converted and sent.
+- [Pictures](studio/pictures.md): a picture resized, cropped, converted and compressed, for each place it goes.
+- [E-invoices](studio/e-invoices.md): XRechnung, Peppol BIS, Factur-X and ZUGFeRD invoices read into one shape and checked; and an invoice a model or OCR read, checked by rules (`invoice_check`).
 - [SQL databases](studio/sql-databases.md): read and write MySQL, SQL Server and PostgreSQL, and start a workflow from a new or changed row.
 - [MongoDB](studio/mongodb.md): find, insert, update, delete and aggregate the documents of a collection.
 - [LDAP directories](studio/ldap.md): search, add, change and delete people and groups in OpenLDAP, Active Directory and other directories.
 - [Storage: folders, servers, archives and Redis](studio/storage.md): files on SFTP and FTP servers, in S3 and other stores, in archives, and values in Redis.
-- [Web pages: read, pick out, crawl, sitemaps and feeds](studio/web-pages.md): fetch a page, pick values out of it, crawl a site, read sitemaps and feeds.
+- [Web pages: read, pick out, tables, crawl, sitemaps and feeds](studio/web-pages.md): fetch a page, pick values out of it, read its tables as rows, crawl a site, read sitemaps and feeds.
 - [Email and messengers](studio/email-and-messengers.md): read and send mail from any mailbox, and send to Slack, Telegram and the other messengers.
 - [Forms and runs that wait](studio/forms.md): a form that starts a workflow, and runs that wait for an approval, an answer or a time.
 - [Runs: failures, data, what is kept and time saved](studio/runs.md): one workflow for the failures of many, values saved with a run to find it by, what a history keeps and shows, the time runs save.
 - [A goal with a number](studio/goals.md): what a workflow is for, measured at the end of each run and held to a target; a run that missed is said, counted and sent on.
 - [Kept cases](studio/cases.md): inputs a workflow is tried on, each with what is expected; run with one command, two versions compared on them, and run before a workflow goes live.
 - [What a run cost](studio/cost.md): a run's AI tokens in money, by a price list the installation's admin sets - empty until then - worked out when the run is read and never kept with it.
+- [Testing safely](studio/testing-safely.md): a development or test workspace reaches only the people on its test list, by every path, and holds every other send with what it would have sent; `[TEST]` marks, calendar attendees taken off, production accounts refused, test customers tracked, and Try the guard.
 - [Keep nothing](studio/keep-nothing.md): an installation that keeps no record values - run outlines only - or run data and tables, switched by its admin while it runs.
 - [The audit log](studio/audit-log.md): who changed what in a workspace, and when.
 - [Holding runs, usage and activity](studio/installation.md): the installation's own API, for whoever runs it: hold new runs during maintenance without losing what comes in, read counts of runs, AI tokens and bytes, and see whether anything is running. It limits nothing.
 - [Finding and keeping work in order](studio/organising.md): folders and tags for workflows and credentials.
 - [Embedding the studio in your site](studio/embedding.md): the studio in a frame of a site you name, signed in.
+- [Two-factor sign-in](studio/two-factor-sign-in.md): a code from an authenticator app after the studio's password, or one of ten recovery codes; a workspace's admins can ask it of everyone in it.
+- [Signing in with an identity provider](studio/sign-in.md): people sign in through OpenID Connect, Entra ID, SAML, an LDAP directory (Active Directory, OpenLDAP) or a proxy in front of the studio (Cloudflare Access, Google IAP, Pomerium, oauth2-proxy, Authelia, Authentik, Tailscale), with roles from their groups.
+- [The security report](studio/security-report.md): what in a workspace, or the installation, is weaker than it
+  could be, and what to do.
+- [Policies](studio/policies.md): which kinds of steps, apps and kinds of credentials the workspaces may use.
+- [Log streaming](studio/log-streaming.md): audit entries and finished runs sent as they happen to a webhook, a
+  syslog server or a Sentry project.
 - [MCP: tools for AI assistants, and from them](studio/mcp.md): offer workflows to AI assistants as tools, and use other servers' tools in a workflow.
+- [Shared workflows](studio/shared-workflows.md): one workflow that other workflows, a website and agents call, with a contract held for every caller - its input checked before anything runs, its answer required, a retry's key, and the version that answered.
 - [Data tables](studio/data-tables.md): a workspace's own tables: rows a workflow reads, adds and changes.
 - [Commands: a program here, a command over SSH](studio/commands.md): run a program on the machine OpenDuct runs on, or a command on another server over SSH.
 - [Code steps](studio/code-steps.md): JavaScript and Python built in, or on the machine's own Python and Node.js with any package at an exact version.
 - [A browser, for the sites with no API](studio/browser.md): a real Chrome or Chromium that a step, or an agent's `browse` tool, acts on as a person would.
 - [Computer use: a model works a desktop](studio/computer-use.md): a model works a desktop the admin runs, from pictures of it, for programs with no API and no web page.
+- [A handover sheet for each workflow](studio/handover-sheet.md): one page in plain words, made from the workflow itself - what it is for, what starts it, what it reads and sends, its cases, what happens when something fails, how it is tested and what it relies on.
+- [Pricing rules and quotes](studio/pricing.md): promotions, payment and delivery rules in a data table the business edits; a `price` step that prices a cart exactly with a breakdown; quotes kept under an id and honoured until they expire.
 
 ## Workspaces and people
 
@@ -80,8 +94,9 @@ hides it again, and a browser's password manager still finds the field. A creden
   Name* does - and deletes it, for the installation's admin, asking first. A workspace with a live workflow is not
   deleted (make its workflows drafts first), nor is the installation's last one. With two or more, *All workspaces*
   shows them all at a glance.
-- **Members** have one of three roles: **Admin** (members too), **Editor** (builds and runs), **Viewer** (looks).
-  The installation's admin sees every workspace, and may hold new runs for the whole installation: see
+- **Members** have one of three roles: **Admin** (members too), **Editor** (builds and runs), **Viewer** (looks) -
+  or a [custom role](studio/roles.md) of the workspace's own, such as a Builder who changes workflows but does not
+  turn them on. The installation's admin sees every workspace, and may hold new runs for the whole installation: see
   [holding runs](studio/installation.md).
 - **Alerts**: a workspace's admin chooses where failed runs are told - Slack, Microsoft Teams, Google Chat, Discord,
   Telegram or WhatsApp.
@@ -93,10 +108,10 @@ or an app by any word.
 
 | Group | Steps |
 |---|---|
-| AI | Ask AI (one form whatever the model: OpenAI, Anthropic, Google Gemini, Mistral, Groq, OpenRouter, Together, Azure OpenAI, Amazon Bedrock, DeepSeek, xAI, a model on this machine through Ollama or LM Studio, or any compatible endpoint; its answer can be held to a JSON schema), Embed text, Classify text and Sentiment (each category's or label's steps run), Extract fields, Summarise, Guard a text, Transcribe audio, Make a picture, Read a text aloud: see [AI steps](ai-steps.md). AI agent and Agent memory: see [AI agents](studio/ai-agents.md). Ask your documents: see [answers from your documents](studio/documents.md). Use a computer: see [computer use](studio/computer-use.md) |
-| Data | Set fields, List tools (keep, sort, de-duplicate, limit), Group and summarise, Merge (append, join, match as an inner, left, right, outer or anti join, pair, combine, choose the branch that ran), Date and time, Look up a file, JSON Web Token, Markdown and HTML, Compare two lists, Only new items, Save with the run: see [data steps](studio/data-steps.md). Query a database (PostgreSQL; with pgvector, the texts nearest a question), MySQL, SQL Server: see [SQL databases](studio/sql-databases.md). MongoDB: see [MongoDB](studio/mongodb.md). LDAP directory: see [LDAP directories](studio/ldap.md). Data table, Keep between runs: see [data tables](studio/data-tables.md). Split text, Vector store: see [answers from your documents](studio/documents.md). Extract from a file, Convert to a file, Make a PDF, File details: see [files between steps](studio/files.md). Files on a server or a folder, Zip and unzip, Redis: see [storage](studio/storage.md) |
+| AI | Ask AI (one form whatever the model: OpenAI, Anthropic, Google Gemini, Mistral, Groq, OpenRouter, Together, Azure OpenAI, Amazon Bedrock, DeepSeek, xAI, a model on this machine through Ollama or LM Studio, or any compatible endpoint; its answer can be held to a JSON schema), Embed text, Classify text and Sentiment (each category's or label's steps run), Extract fields, Summarise, Guard a text, Transcribe audio, Make a picture, Read a text aloud: see [AI steps](ai-steps.md). Fill in fields by conversation: see [a conversation that fills in fields](studio/intake.md). AI agent and Agent memory: see [AI agents](studio/ai-agents.md). Ask your documents: see [answers from your documents](studio/documents.md). Use a computer: see [computer use](studio/computer-use.md) |
+| Data | Set fields, List tools (keep, sort, de-duplicate, limit), Group and summarise, Merge (append, join, match as an inner, left, right, outer or anti join, pair, combine, choose the branch that ran), Date and time, Look up a file, JSON Web Token, Markdown and HTML, Compare lists (two, or what changed since last time), Only new items, Find the row people meant (written as text for now), Save with the run: see [data steps](studio/data-steps.md). Query a database (PostgreSQL; with pgvector, the texts nearest a question), MySQL, SQL Server: see [SQL databases](studio/sql-databases.md). MongoDB: see [MongoDB](studio/mongodb.md). LDAP directory: see [LDAP directories](studio/ldap.md). Data table, Keep between runs: see [data tables](studio/data-tables.md). Split text, Vector store: see [answers from your documents](studio/documents.md). Extract from a file, Convert to a file, Make a PDF, File details: see [files between steps](studio/files.md). Change a picture: see [pictures](studio/pictures.md). Read an e-invoice: see [e-invoices](studio/e-invoices.md). Files on a server or a folder, Zip and unzip, Redis: see [storage](studio/storage.md) |
 | Logic | Filter (only if), Branch (if / else), Switch (several ways), Loop (for each, its items one after another or several at once), Branches at once, Repeat until good: see [steps at the same time](studio/flow-control.md) |
-| Calls and topics | HTTP request (any API, signed in with a credential or an app's own: see [the HTTP step](studio/http.md)), Write to a topic, Respond to webhook (a body or a file; see [answering the caller](studio/triggers.md#answering-the-caller)), MCP tool ([MCP](studio/mcp.md)), Read a web page ([web pages](studio/web-pages.md)), Use a browser ([a browser](studio/browser.md)), Run a command, Run a command over SSH ([commands](studio/commands.md)), and the [apps](apps.md) that are not messengers |
+| Calls and topics | HTTP request (any API, signed in with a credential or an app's own: see [the HTTP step](studio/http.md)), Write to a topic, Respond to webhook (a body or a file; see [answering the caller](studio/triggers.md#answering-the-caller)), MCP tool ([MCP](studio/mcp.md)), Call a device ([Device Connect](connectors/device_connect.md#the-device_connect-step)), Read a web page ([web pages](studio/web-pages.md)), Use a browser ([a browser](studio/browser.md)), Run a command, Run a command over SSH ([commands](studio/commands.md)), and the [apps](apps.md) that are not messengers |
 | Messages | Send an e-mail (through your own mail server), Mailbox (IMAP), Telegram, Slack, Discord, Teams, Google Chat, WhatsApp ([email and messengers](studio/email-and-messengers.md)), and the messaging apps |
 | Code | Code: JavaScript, Code: Python - a snippet of your own, run in a locked-down process: no environment, no files but its input and output, limits on its memory, CPU time and processes, stopped after 60 seconds. Or on the machine's own Python or Node.js with packages from PyPI or npm, up to 10 minutes: see [code steps](studio/code-steps.md) |
 | Control | Run a workflow (another of the workspace, its result used), Wait (a while, until a time, or for a call to its one-time address), Ask with a form, Ask for approval ([forms and runs that wait](studio/forms.md)), Chat message ([the chat](studio/chat.md)), Stop (end the run, or fail it with a reason) |
@@ -125,7 +140,8 @@ run either stops and sends its record to **CatchErr** (by default), or carries o
   and **Delete** (asked first: *Delete it* or *Keep it*).
 - **Draft or live.** A workflow is a **draft**, which nothing starts but Preview and Run, or **live**, its trigger starting
   runs: the switch in its header (`active` in the API).
-- **The canvas** shows the trigger and the steps; a branch, a switch and a loop show their own steps inside them.
+- **The canvas** shows the trigger (several side by side) and the steps; a branch, a switch and a loop show their own
+  steps inside them.
 - **A step's window** has three parts: **Input** (what the step can read - what the trigger really gave the last
   preview or run, each earlier step's result from it, how the run started; a field clicked goes into the box being written in, and a field
   the step names that is not there is said), **Set** (its settings), and **Output** (what it gave last time),
@@ -297,6 +313,11 @@ database's address. It is sealed when it is kept and never shown back; a test re
   change. A credential made before these dates were kept says "age not known, first seen" with the day this
   installation first saw it, never a made-up age. Changing a key is a person's act: OpenDuct does not change a
   vendor's key for you.
+- **Personal and shared**: a credential is the workspace's, or a person's own; it can be shared with people and with
+  other workspaces, and a run uses it only where that allows - see [credentials](studio/credentials.md).
+- **Kept in a store of secrets**: a field may read `secret://<store>/<path>#<key>` - AWS Secrets Manager, HashiCorp
+  Vault, Azure Key Vault, Google Secret Manager, 1Password Connect or Infisical - and is read when it is used; see
+  [values kept in a store](studio/credentials.md#values-kept-in-a-store-of-secrets).
 - **No secret in an environment variable.** The studio keeps credentials sealed in the cluster; OpenDuct's own
   secrets (the cluster secret, storage keys, a password) come from files: see
   [deployment](deployment.md#secrets-are-files).

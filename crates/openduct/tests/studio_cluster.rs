@@ -3,7 +3,9 @@
 
 //! Three `openduct start` nodes as one cluster: an account made on one signs in on another, a session made by one is
 //! good on the others, a credential sealed by one is opened by another, webhook events sent to any node all run, and
-//! a schedule runs each time once - not once on every node.
+//! a schedule runs each time once - not once on every node; and calls with one key sent to every node at once, to a
+//! webhook that treats repeats as one, start one run. A file shared by link on one node is fetched from the others,
+//! its downloads counted across them.
 
 // A test file: a failed step should stop the test where it failed.
 #![allow(
@@ -81,6 +83,9 @@ fn cluster(dirs: &[tempfile::TempDir]) -> Vec<Running> {
                         "--studio-listen",
                         "127.0.0.1:0",
                         "--allow-private-network",
+                        "--file-links",
+                        "--studio-url",
+                        "https://flows.example.com",
                     ],
                     &[("OPENDUCT_CLUSTER_SECRET_FILE", secret.to_str().unwrap())],
                 )
@@ -162,6 +167,67 @@ fn recorder() -> (u16, Arc<Mutex<Vec<String>>>) {
         }
     });
     (port, seen)
+}
+
+/// A server that answers 200 and keeps the body of every request.
+fn catcher() -> (u16, Arc<Mutex<Vec<String>>>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let caught = Arc::new(Mutex::new(Vec::new()));
+    let kept = Arc::clone(&caught);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut got = Vec::new();
+            let mut buf = [0u8; 8192];
+            while let Ok(n) = stream.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                got.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&got);
+                if let Some((head, rest)) = text.split_once("\r\n\r\n") {
+                    let length = head
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length: ")
+                                .map(|v| v.trim().parse::<usize>().unwrap())
+                        })
+                        .unwrap_or(0);
+                    if rest.len() >= length {
+                        kept.lock().unwrap().push(rest.to_owned());
+                        break;
+                    }
+                }
+            }
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}");
+        }
+    });
+    (port, caught)
+}
+
+/// A GET with no session: its status and body.
+fn fetch(addr: &str, path: &str) -> (u16, Vec<u8>) {
+    let mut stream = std::net::TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(60)))
+        .unwrap();
+    write!(
+        stream,
+        "GET {path} HTTP/1.1\r\nhost: {addr}\r\nconnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut answer = Vec::new();
+    stream.read_to_end(&mut answer).unwrap();
+    let at = answer.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let status = String::from_utf8_lossy(&answer[..at])
+        .split(' ')
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    (status, answer[at + 4..].to_vec())
 }
 
 fn runs(studio: &str, signed: &[String], id: &str) -> Vec<Value> {
@@ -269,6 +335,62 @@ fn three_nodes_share_accounts_sessions_credentials_and_runs_and_a_schedule_runs_
         seen.lock().unwrap()
     );
 
+    // A file shared by link, on whichever node runs it: fetched from the others, its two downloads counted across all.
+    let (catch_port, caught) = catcher();
+    let share = json!({ "name": "Share", "trigger": "webhook", "steps": [
+        { "name": "card", "convert": { "format": "text", "text": "{{ value.text }}", "name": "card.txt" } },
+        { "name": "link", "share_file": { "file": "{{ steps.card }}", "downloads": 2 } },
+        { "name": "tell", "http": { "method": "POST", "url": format!("http://127.0.0.1:{catch_port}/link"), "json": { "url": "{{ steps.link.url }}" } } },
+    ] });
+    let sharing = call(
+        &studios[0],
+        &signed,
+        "POST",
+        "/api/workflows",
+        Some(&json!({ "definition": share }).to_string()),
+    );
+    assert_eq!(sharing.status, 201, "{}", sharing.body);
+    let share_hook = sharing.body["hook"].as_str().unwrap().to_owned();
+    let sharing = sharing.body["id"].as_str().unwrap().to_owned();
+    call(
+        &studios[0],
+        &signed,
+        "POST",
+        &format!("/api/workflows/{sharing}/active"),
+        Some(r#"{"active": true}"#),
+    );
+    until(30, "a file shared", || {
+        http(
+            &studios[0],
+            "POST",
+            &share_hook,
+            &[JSON],
+            Some(r#"{"text": "hello, cluster"}"#),
+        )
+        .status
+            == 202
+    });
+    until(60, "its link told", || !caught.lock().unwrap().is_empty());
+    let told: Value = serde_json::from_str(&caught.lock().unwrap()[0]).unwrap();
+    let path = told["url"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("https://flows.example.com")
+        .unwrap()
+        .to_owned();
+    for studio in &studios[1..] {
+        assert_eq!(
+            fetch(studio, &path),
+            (200, b"hello, cluster".to_vec()),
+            "{studio}"
+        );
+    }
+    assert_eq!(
+        fetch(&studios[0], &path).0,
+        404,
+        "its two downloads used up, across the nodes"
+    );
+
     // A schedule every 2 seconds, on in all three nodes: each time runs once.
     let tick = json!({ "name": "Tick", "trigger": { "schedule": { "every": "2s" } }, "steps": [{ "name": "now", "set": { "at": "trigger.at" } }] });
     let ticker = call(
@@ -355,5 +477,85 @@ fn three_nodes_share_accounts_sessions_credentials_and_runs_and_a_schedule_runs_
         times.len(),
         "each time ran once, across the loss too: {times:?}"
     );
+    drop(nodes);
+}
+
+/// A webhook that treats repeats as one: the same call, with one key, sent to all three nodes at once - three to each -
+/// starts one run, and every node gives its answer again after.
+#[test]
+fn three_nodes_given_one_key_at_once_start_one_run() {
+    let dirs: Vec<tempfile::TempDir> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let nodes = cluster(&dirs);
+    let studios: Vec<String> = nodes.iter().map(|n| n.studio.clone()).collect();
+    let signed = owner(&studios[0]);
+    let definition = json!({ "name": "Once", "trigger": { "webhook": {
+        "token": TOKEN, "idempotency": { "key": "{{ trigger.headers[\"idempotency-key\"] }}" } } },
+        "steps": [
+            { "name": "slow", "wait": "2s" },
+            { "name": "reply", "respond": { "status": 201, "body": { "at": "{{ trigger.at }}" } } }
+        ] });
+    let made = call(
+        &studios[0],
+        &signed,
+        "POST",
+        "/api/workflows",
+        Some(&json!({ "definition": definition }).to_string()),
+    );
+    assert_eq!(made.status, 201, "{}", made.body);
+    let hook = made.body["hook"].as_str().unwrap().to_owned();
+    let id = made.body["id"].as_str().unwrap().to_owned();
+    let on = call(
+        &studios[0],
+        &signed,
+        "POST",
+        &format!("/api/workflows/{id}/active"),
+        Some(r#"{"active": true}"#),
+    );
+    assert_eq!(on.status, 200, "{}", on.body);
+    let token = format!("x-openduct-token: {TOKEN}");
+    // Every node knows the webhook: a call with no key is refused there, and runs nothing.
+    for studio in &studios {
+        until(60, "the webhook known on every node", || {
+            http(studio, "POST", &hook, &[JSON, &token], Some("{}")).status == 400
+        });
+    }
+    let send = |studio: &str| {
+        http(
+            studio,
+            "POST",
+            &hook,
+            &[JSON, &token, "idempotency-key: one-key"],
+            Some(r#"{"order": 1}"#),
+        )
+    };
+    let answers: Vec<studio::Answer> = std::thread::scope(|scope| {
+        let sending: Vec<_> = (0..9)
+            .map(|n| {
+                let studio = studios[n % 3].as_str();
+                scope.spawn(move || send(studio))
+            })
+            .collect();
+        sending.into_iter().map(|s| s.join().unwrap()).collect()
+    });
+    let repeat_of = |a: &studio::Answer| {
+        a.headers
+            .lines()
+            .any(|l| l.to_ascii_lowercase().starts_with("x-openduct-repeat-of:"))
+    };
+    let statuses: Vec<u16> = answers.iter().map(|a| a.status).collect();
+    let ran: Vec<&studio::Answer> = answers
+        .iter()
+        .filter(|a| a.status == 201 && !repeat_of(a))
+        .collect();
+    assert_eq!(ran.len(), 1, "{statuses:?}");
+    assert!(statuses.iter().all(|s| *s == 201 || *s == 409), "{statuses:?}");
+    for studio in &studios {
+        let again = send(studio);
+        assert_eq!((again.status, &again.body), (201, &ran[0].body), "{studio}");
+        assert!(repeat_of(&again));
+    }
+    until(30, "the run kept", || !runs(&studios[0], &signed, &id).is_empty());
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    assert_eq!(runs(&studios[0], &signed, &id).len(), 1);
     drop(nodes);
 }

@@ -7,6 +7,8 @@
 mod both;
 pub mod braces;
 mod crypto;
+/// Authenticator codes (RFC 6238), as `Totp` makes them: for the studio's two-factor sign-in.
+pub use crypto::{authenticator_code, base32};
 pub mod from_cel;
 pub(crate) mod helpers;
 mod layout;

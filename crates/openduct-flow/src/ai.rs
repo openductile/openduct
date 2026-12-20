@@ -546,7 +546,23 @@ pub(crate) fn embed_request(
         Json::Array(items) if items.iter().all(Json::is_string) && !items.is_empty() => Json::Array(items),
         _ => return Err("input: a text, or a list of texts".to_owned()),
     };
-    let body = json!({ "model": model, "input": input });
+    let mut body = json!({ "model": model, "input": input });
+    // A shorter vector, from the models that make one (OpenAI's text-embedding-3 and later, and services that pass
+    // `dimensions` on): left out, the model's own length.
+    let dimensions = fields
+        .get("dimensions")
+        .map(crate::template::as_text)
+        .filter(|d| !d.trim().is_empty());
+    if let Some(d) = dimensions {
+        let most = u64::from(crate::tables::MAX_DIMENSIONS);
+        let n = d
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|n| (1..=most).contains(n))
+            .ok_or_else(|| format!("dimensions: a whole number from 1 to {most}, not {d:?}"))?;
+        put(&mut body, "dimensions", json!(n));
+    }
     Ok(post(
         format!("{}/embeddings", base(credential)?),
         headers(credential)?,

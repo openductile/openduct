@@ -7,7 +7,8 @@
 //! - **A workflow's own events** (`<id>.in`: webhooks, forms, the Run button, chat messages, answers that wake a waiting
 //!   run): taken away up to where its runs have got (the group's committed place), never further, so an event not yet
 //!   run - a workflow that is off, or held - is still there. In the schedule's partition, where polls also keep what
-//!   they have seen, up to the last record of that too: a poll's finds go with the next poll.
+//!   they have seen, up to the last record of that too - of each trigger's, for a workflow with several: a poll's finds
+//!   go with the next poll.
 //! - **Every other topic of records** (a topic a `topic` step writes or a workflow is started by, the files runs make
 //!   and are sent): records written more than [`AT_MOST`] (an hour) ago - and, for a topic workflows are started by,
 //!   as soon as every one of them that is on has run them (their groups' committed places), whichever comes first. A
@@ -114,8 +115,8 @@ async fn events(client: &mut Routed, topic: &str, group: &str, partitions: &[i32
     for (partition, at) in committed.into_iter().filter(|(_, at)| *at > 0) {
         let mut cut = at;
         if partition == SCHEDULE_PARTITION {
-            match crate::runner::polling::last_seen_at(client, topic).await {
-                Ok(Some((seen, _))) => cut = cut.min(seen),
+            match crate::runner::polling::seen_floor(client, topic).await {
+                Ok(Some(seen)) => cut = cut.min(seen),
                 Ok(None) => {}
                 Err(_) => continue,
             }

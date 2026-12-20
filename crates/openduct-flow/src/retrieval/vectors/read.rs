@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Reading where a `vector_store` or `ask_documents` step keeps its pieces, when the workflow is read: the store, its
-//! credential, the table or collection (its name checked for its store), the distance, and Pinecone's namespace or
-//! MongoDB's index - and, with the store known, whether it can express the step's filter.
+//! credential, the table or collection (its name checked for its store), the distance, and Pinecone's namespace,
+//! MongoDB's index or Supabase's search function - and, with the store known, whether it can express the step's
+//! filter.
 
 use serde_json::{Map, Value as Json};
 
@@ -19,6 +20,7 @@ pub(crate) const SETTINGS: &[&str] = &[
     "distance",
     "namespace",
     "index",
+    "function",
 ];
 
 fn text<'a>(s: &'a Map<String, Json>, name: &str) -> Option<&'a str> {
@@ -115,6 +117,18 @@ pub(crate) fn target(s: &Map<String, Json>, at: &str) -> Result<Target, String> 
         }
         Ok(Some(v.to_owned()))
     };
+    // Supabase's search function gives a similarity: the cosine one, or the inner product.
+    if store == Some(StoreKind::Supabase) && distance == Distance::L2 {
+        return Err(format!(
+            "{at}.distance: cosine or inner_product on Supabase, whose search function gives a similarity"
+        ));
+    }
+    let function = only_for("function", StoreKind::Supabase)?;
+    if function.as_ref().is_some_and(|f| f.contains('-')) {
+        return Err(format!(
+            "{at}.function: letters, digits and _ (a function's name)"
+        ));
+    }
     Ok(Target {
         store,
         credential,
@@ -122,6 +136,7 @@ pub(crate) fn target(s: &Map<String, Json>, at: &str) -> Result<Target, String> 
         distance,
         namespace: only_for("namespace", StoreKind::Pinecone)?,
         index: only_for("index", StoreKind::Mongodb)?,
+        function,
     })
 }
 
@@ -195,6 +210,22 @@ mod tests {
             (
                 json!({ "credential": "x", "collection": "a b" }),
                 "not a collection's name",
+            ),
+            (
+                json!({ "store": "supabase", "credential": "x", "table": "docs", "distance": "l2" }),
+                "cosine or inner_product on Supabase",
+            ),
+            (
+                json!({ "store": "qdrant", "credential": "x", "collection": "c", "function": "f" }),
+                "of Supabase only",
+            ),
+            (
+                json!({ "store": "supabase", "credential": "x", "table": "docs", "function": "match-docs" }),
+                "a function's name",
+            ),
+            (
+                json!({ "store": "supabase", "credential": "x", "table": "my docs" }),
+                "not a table Supabase takes",
             ),
         ] {
             let e = read(bad.clone()).unwrap_err();

@@ -1,0 +1,98 @@
+format: 2
+name: OpenClaw's replies to customers on WhatsApp, held until a person approves them
+description: >-
+  A customer writes to your WhatsApp Business number and your OpenClaw agent drafts the reply - but nothing is sent
+  until a person has seen it. The draft goes by email to a reviewer with the customer's message: they send it as it
+  is, change the words first, or reject it. Drafts that mention a refund go to the manager, the rest to the agent on
+  duty. Only what was approved is sent, from your number; a draft nobody answers in four hours is not sent. Each
+  decision is kept in a table - sent, sent after a change, rejected or not answered. Email addresses and phone
+  numbers in the customer's message are masked before OpenClaw reads it, and the conversation is named by a digest,
+  not the number. Needs: a WhatsApp credential called whatsapp (the number's webhook pointed at this workflow), an
+  OpenClaw credential called openclaw (your Gateway, with its Chat Completions endpoint on), an email credential
+  called mail, and a data table called whatsapp_replies (columns at, reviewer, outcome, about).
+category: Support
+trigger:
+  whatsapp: { when: new_message, credential: whatsapp }
+# What a test runs on: a message as the trigger gives it.
+sample:
+  from: "4915123456789"
+  name: Lena
+  phone_number_id: "109876543210"
+  message:
+    id: wamid.HBgNNDkxNTEyMzQ1Njc4OVUCABIYFjNFQjBDNUE
+    from: "4915123456789"
+    timestamp: "1797674400"
+    type: text
+    text: { body: "Hi, the lamp arrived cracked. Can I get a refund? You can also mail me at lena@example.com" }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the OpenClaw agent that drafts, and who reviews (their studio sign-in addresses).
+      agent: '{{ "support" }}'
+      reviewers: '{{ { manager: "manager@example.com", agent: "care@example.com" } }}'
+  # Only words: a picture or a voice note is left for a person.
+  - where: '{{ And(value.message.type = "text", Not(IsBlank(Trim(Coalesce(value.message.text.body, ""))))) }}'
+  - name: asked
+    guard:
+      text: "{{ Left(value.message.text.body, 3000) }}"
+      mask: personal
+  - name: draft
+    openclaw:
+      action: ask_agent
+      credential: openclaw
+      agent: "{{ steps.settings.agent }}"
+      conversation: '{{ "whatsapp-" & Left(sha256(value.from), 16) }}'
+      message: >-
+        {{ "A customer wrote on WhatsApp. Draft the reply, in their language, in at most four short sentences. A person
+        reads your draft before it is sent: write only the reply itself. Promise nothing you cannot check." &
+        Char(10) & Char(10) & "Customer: " & steps.asked.text }}
+    retry: { attempts: 2, wait: 20s }
+  - name: reply
+    set:
+      text: '{{ Trim(Coalesce(First(steps.draft.choices).message.content, "")) }}'
+  - where: "{{ Not(IsBlank(steps.reply.text)) }}"
+  # A reply about a refund is the manager's to approve; any other, the agent's on duty.
+  - name: route
+    set:
+      who: '{{ if(contains(lower(steps.reply.text), "refund"), "manager", "agent") }}'
+  - name: reviewer
+    set:
+      email: "{{ Column(steps.settings.reviewers, steps.route.who) }}"
+  - name: decide
+    approval:
+      title: "Send this reply to {{ value.name }} on WhatsApp?"
+      description: '{{ "They wrote: " & Left(value.message.text.body, 1500) }}'
+      fields:
+        - { name: reply, label: The reply, type: long_text, default: "{{ steps.reply.text }}" }
+      approve: Send it
+      reject: Do not send
+      approvers: ["{{ steps.reviewer.email }}"]
+      via: { app: email, credential: mail, to: "{{ steps.reviewer.email }}", subject: "A WhatsApp reply waits for you ({{ steps.route.who }})" }
+      timeout: 4h
+      on_timeout: continue
+  - name: outcome
+    set:
+      is: >-
+        {{ If(steps.decide.timed_out, "not_answered", If(Not(steps.decide.approved), "rejected",
+        If(IsBlank(Trim(Coalesce(steps.decide.reply, ""))), "rejected", If(CountRows(steps.decide.edited) > 0, "sent_edited", "sent")))) }}
+  - name: send
+    if:
+      when: '{{ Or(steps.outcome.is = "sent", steps.outcome.is = "sent_edited") }}'
+      then:
+        # What was approved, not the draft. Not tried again: a second try could send it twice.
+        - name: sent
+          whatsapp:
+            action: send
+            credential: whatsapp
+            to: "{{ value.from }}"
+            text: "{{ steps.decide.reply }}"
+          retry: { attempts: 1 }
+  - name: log
+    table:
+      name: whatsapp_replies
+      action: insert
+      row:
+        at: "{{ Now() }}"
+        reviewer: "{{ steps.route.who }}"
+        outcome: "{{ steps.outcome.is }}"
+        about: '{{ "whatsapp-" & Left(sha256(value.from), 16) }}'

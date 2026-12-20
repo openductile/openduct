@@ -1,0 +1,45 @@
+format: 2
+name: "Order piece: take the payment"
+description: >-
+  One piece of "An order in pieces: paid, stocked and confirmed, in one run", which calls it with "Run a workflow":
+  the order's amount charged to the customer's saved card in Stripe, at once and with nobody present. Its tries are
+  its own - a Stripe that does not answer is asked again, up to four times - and every try, and every Run again of the
+  order, carries the same idempotency key, made from the order number: Stripe answers a repeat with the first payment
+  and never charges twice. A card that is declined or needs the customer (3-D Secure) stops the order here, in
+  Stripe's words, before any stock is written or e-mail sent. It answers with the payment's id and status. Nothing is
+  sent to a model. Needs: a Stripe credential called stripe.
+category: E-commerce
+trigger: manual
+# What a test runs on: what the order workflow gives it.
+sample:
+  order: A-1042
+  customer: cus_RkP3q9Lm2
+  payment_method: pm_1QfAz82eZvKYlo2C
+  amount: 10080
+  currency: eur
+steps:
+  - name: charge
+    stripe:
+      action: charge_saved_card
+      credential: stripe
+      customer: "{{ value.customer }}"
+      payment_method: "{{ value.payment_method }}"
+      amount: "{{ value.amount }}"
+      currency: "{{ value.currency }}"
+      # The same for every try of this order, so Stripe takes the payment once.
+      idempotency_key: '{{ "order-" & value.order & "-payment" }}'
+      description: '{{ "Order " & value.order }}'
+      order: "{{ value.order }}"
+    retry: { attempts: 4, wait: 15s }
+  - name: paid
+    if:
+      when: '{{ steps.charge.status <> "succeeded" }}'
+      then:
+        - stop: { error: '{{ "the payment for order " & value.order & " is " & steps.charge.status & ", not taken" }}' }
+  # What the order workflow reads as steps.payment.result.
+  - name: payment
+    set:
+      payment_intent: "{{ steps.charge.id }}"
+      status: "{{ steps.charge.status }}"
+      amount: "{{ steps.charge.amount }}"
+      currency: "{{ steps.charge.currency }}"

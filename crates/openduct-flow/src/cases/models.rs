@@ -25,7 +25,15 @@ use crate::model::{Kind, Workflow};
 use crate::run::{DryRun, Effects, Event, HttpRequest};
 
 /// The step kinds that ask a model for an answer.
-const AI_KINDS: &[&str] = &["ai", "classify", "sentiment", "extract", "summarise", "agent"];
+const AI_KINDS: &[&str] = &[
+    "ai",
+    "classify",
+    "sentiment",
+    "extract",
+    "summarise",
+    "agent",
+    "intake",
+];
 /// Characters to a token, for an estimate before anything is asked.
 const CHARS_A_TOKEN: usize = 4;
 
@@ -105,6 +113,10 @@ pub fn ai_steps(workflow: &Workflow) -> (BTreeSet<String>, BTreeSet<String>) {
             Kind::Ai(ai) => Some(ai.credential.clone()),
             Kind::App(app) if app.app == "ai" => Some(app.credential.clone()),
             Kind::Agent(agent) => Some(agent.credential.clone()),
+            Kind::Extra(extra) => match &**extra {
+                crate::extra_steps::ExtraStep::Intake(intake) => intake.credential.clone(),
+                _ => None,
+            },
             _ => None,
         };
         if let Some(credential) = credential {
@@ -255,6 +267,9 @@ impl Effects for Asking {
     }
     fn recorded_turns(&self, step: &str) -> Option<Arc<Vec<crate::agent::recorded::Turn>>> {
         self.dry.recorded_turns(step)
+    }
+    fn intake_held(&self) -> Option<&crate::intake::Held> {
+        self.dry.intake_held()
     }
 }
 

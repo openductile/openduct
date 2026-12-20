@@ -1,0 +1,154 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# WildApricot: written by hand from WildApricot's API description (Swagger 2.0, "Wild Apricot Public API" 7.24.0,
+# https://api.swaggerhub.com/apis/WildApricot/wild-apricot_public_api/7.24.0, shown at
+# https://app.swaggerhub.com/apis-docs/WildApricot/wild-apricot_public_api/7.24.0; read 2026-12-19): the OAuth 2.0
+# client credentials sign-in with an API key (token address https://oauth.wildapricot.org/auth/token, client id
+# APIKEY, the key as the client's secret, scope auto), https://api.wildapricot.org/v2.2, GET /accounts,
+# /accounts/{accountId}/contacts (asynchronous unless $async=false), /contacts/{contactId}, /events,
+# /eventregistrations and /invoices, and the refusal {code, message, details}. WildApricot's own article on
+# authentication (gethelp.wildapricot.com/en/articles/484) could not be read: the token's answer is taken to be
+# OAuth 2.0's (access_token, expires_in), as the description's scheme says. Labels and descriptions are our own
+# words.
+format: 2
+app: wildapricot
+name: WildApricot
+category: industry
+description: "Members, events and invoices of a club or association kept in WildApricot: contacts listed and looked up, events and who registered for them, and invoices."
+docs: "https://app.swaggerhub.com/apis-docs/WildApricot/wild-apricot_public_api/7.24.0"
+hosts: [api.wildapricot.org, oauth.wildapricot.org]
+base_url: "https://api.wildapricot.org/v2.2"
+sign_in:
+  - id: wildapricot
+    label: "An API key"
+    fields:
+      - { name: api_key, label: "The API key of an authorized application in WildApricot", secret: true }
+      - { name: account_id, label: "The account's id (a number; List accounts gives it)" }
+    login:
+      url: https://oauth.wildapricot.org/auth/token
+      body: form
+      basic: { username: APIKEY, password: "{{ credential.api_key }}" }
+      send: { grant_type: client_credentials, scope: auto }
+      token: value.access_token
+      expires_in: value.expires_in
+    headers: { Authorization: "Bearer {{ credential.access_token }}" }
+# WildApricot's refusal of a request it cannot read: {code, message, details}.
+error: "status >= 400 && type(value) == map && has(value.message) ? string(value.message) : null"
+check: list_accounts
+default_action: list_contacts
+actions:
+  list_accounts:
+    label: "List accounts"
+    description: "The accounts the key reaches - usually one - each with its id (what the credential's account id is), name and web address."
+    method: GET
+    path: /accounts
+    items: value
+    max_pages: 1
+    output: { Id: number, Name: text, Url: text, PrimaryDomainName: text, IsFreeAccount: boolean, TimeZone: record, Currency: record }
+  list_contacts:
+    label: "List members and contacts"
+    description: >-
+      The account's contacts, members or not, each with its id, names, email, membership level and status (Active,
+      Lapsed, PendingNew, PendingRenewal, PendingUpgrade) and its field values; all, those matching a filter, or
+      those whose name, organization, email or phone holds some text. It reads every page (100 each, 10 pages at
+      most) unless you say how many or where to start.
+    method: GET
+    path: "/accounts/{{ credential.account_id }}/contacts"
+    inputs:
+      - { name: filter, label: "A filter in WildApricot's own words, such as Status eq Active" }
+      - { name: simple_query, label: "Text to find in the name, organization, email or phone" }
+      - { name: select, label: "Only these fields, by name, separated by commas" }
+      - { name: sort, label: "Order: Name or MemberSince, with asc or desc (MemberSince desc)" }
+      - { name: top, label: "At most this many", kind: number }
+      - { name: skip, label: "Leave out this many from the start", kind: number }
+    query:
+      "$async": "false"
+      "$filter": "{{ input.filter }}"
+      simpleQuery: "{{ input.simple_query }}"
+      "$select": "{{ input.select }}"
+      "$sort": "{{ input.sort }}"
+      "$top": "{{ Coalesce(input.top, 100) }}"
+      "$skip": "{{ input.skip }}"
+    items: value.Contacts
+    next: "(has(input.top) && input.top != null) || (has(input.skip) && input.skip != null) || size(value.Contacts) < 100 ? null : {'$skip': (page == null ? 0 : int(page['$skip'])) + 100}"
+    max_pages: 10
+    output: { Id: number, Url: text, FirstName: text, LastName: text, Organization: text, Email: text, DisplayName: text, ProfileLastUpdated: text, MembershipLevel: record, MembershipEnabled: boolean, Status: text, IsAccountAdministrator: boolean, TermsOfUseAccepted: boolean, FieldValues: list }
+  get_contact:
+    label: "Look up a member or contact"
+    description: "One contact by its id: names, email, membership level and status, and FieldValues - every field of the contact, each with its FieldName, SystemCode (MemberSince, RenewalDue, ...) and Value."
+    method: GET
+    path: "/accounts/{{ credential.account_id }}/contacts/{{ input.contact_id }}"
+    inputs:
+      - { name: contact_id, label: "The contact's id", required: true }
+    output: { Id: number, Url: text, FirstName: text, LastName: text, Organization: text, Email: text, DisplayName: text, ProfileLastUpdated: text, MembershipLevel: record, MembershipEnabled: boolean, Status: text, IsAccountAdministrator: boolean, TermsOfUseAccepted: boolean, FieldValues: list }
+  list_events:
+    label: "List events"
+    description: >-
+      The account's events, each with its id, name, start and end, location, the most registrations it takes and
+      how many are confirmed and pending; all, or those matching a filter. It reads every page (100 each, 10 pages
+      at most) unless you say how many or where to start.
+    method: GET
+    path: "/accounts/{{ credential.account_id }}/events"
+    inputs:
+      - { name: filter, label: "A filter, such as IsUpcoming eq true or StartDate gt 2026-12-01" }
+      - { name: sort, label: "Order: ByStartDate asc or ByStartDate desc" }
+      - { name: top, label: "At most this many", kind: number }
+      - { name: skip, label: "Leave out this many from the start", kind: number }
+    query:
+      "$async": "false"
+      "$filter": "{{ input.filter }}"
+      "$sort": "{{ input.sort }}"
+      "$top": "{{ Coalesce(input.top, 100) }}"
+      "$skip": "{{ input.skip }}"
+    items: value.Events
+    next: "(has(input.top) && input.top != null) || (has(input.skip) && input.skip != null) || size(value.Events) < 100 ? null : {'$skip': (page == null ? 0 : int(page['$skip'])) + 100}"
+    max_pages: 10
+    output: { Id: number, Url: text, Name: text, EventType: text, StartDate: text, StartTimeSpecified: boolean, EndDate: text, EndTimeSpecified: boolean, Location: text, RegistrationEnabled: boolean, Tags: list, RegistrationsLimit: number, PendingRegistrationsCount: number, ConfirmedRegistrationsCount: number, CheckedInAttendeesNumber: number }
+  list_event_registrations:
+    label: "List event registrations"
+    description: "Who registered for an event, or the events a contact registered for: each registration with its event, contact, type, fee, what is paid, when it was made and its status. Give an event or a contact; WildApricot reads the contact alone when both are given."
+    method: GET
+    path: "/accounts/{{ credential.account_id }}/eventregistrations"
+    inputs:
+      - { name: event_id, label: "The event's id" }
+      - { name: contact_id, label: "Or the contact's id" }
+      - { name: include_waitlist, label: "Those on the waiting list too", kind: boolean }
+    refuse: "(has(input.event_id) && input.event_id != null) || (has(input.contact_id) && input.contact_id != null) ? null : 'give an event or a contact: WildApricot lists registrations only for one of them'"
+    query:
+      eventId: "{{ input.event_id }}"
+      contactId: "{{ input.contact_id }}"
+      includeWaitlist: "{{ input.include_waitlist }}"
+    items: value
+    max_pages: 1
+    output: { Id: number, Url: text, Event: record, Contact: record, RegistrationType: record, RegistrationTypeId: number, DisplayName: text, Organization: text, IsCheckedIn: boolean, RegistrationFee: number, PaidSum: number, IsPaid: boolean, RegistrationFields: list, RegistrationDate: text, Memo: text, IsGuestRegistration: boolean, OnWaitlist: boolean, Status: text }
+  list_invoices:
+    label: "List invoices"
+    description: >-
+      Invoices, each with its number, date, value, what is paid, the contact and what it is for; a contact's, an
+      event's, or those made between two dates, and only the unpaid or the paid ones when you say. WildApricot
+      reads the contact alone when a contact and an event are both given. It reads every page (100 each, 10 pages
+      at most) unless you say how many or where to start.
+    method: GET
+    path: "/accounts/{{ credential.account_id }}/invoices"
+    inputs:
+      - { name: contact_id, label: "The contact the invoices are for" }
+      - { name: event_id, label: "Or the event whose registrations they are for" }
+      - { name: unpaid_only, label: "Only unpaid invoices", kind: boolean }
+      - { name: paid_only, label: "Only paid invoices", kind: boolean }
+      - { name: start_date, label: "Made since this date (2026-12-01)" }
+      - { name: end_date, label: "Made before this date" }
+      - { name: top, label: "At most this many", kind: number }
+      - { name: skip, label: "Leave out this many from the start", kind: number }
+    query:
+      contactId: "{{ input.contact_id }}"
+      eventId: "{{ input.event_id }}"
+      unpaidOnly: "{{ input.unpaid_only }}"
+      paidOnly: "{{ input.paid_only }}"
+      StartDate: "{{ input.start_date }}"
+      EndDate: "{{ input.end_date }}"
+      "$top": "{{ Coalesce(input.top, 100) }}"
+      "$skip": "{{ input.skip }}"
+    items: value.Invoices
+    next: "(has(input.top) && input.top != null) || (has(input.skip) && input.skip != null) || size(value.Invoices) < 100 ? null : {'$skip': (page == null ? 0 : int(page['$skip'])) + 100}"
+    max_pages: 10
+    output: { Id: number, Url: text, Value: number, DocumentDate: text, Contact: record, CreatedDate: text, UpdatedDate: text, DocumentNumber: text, IsPaid: boolean, PaidAmount: number, OrderType: text, EventRegistration: record, OrderDetails: list, Memo: text, PublicMemo: text, VoidedDate: text }

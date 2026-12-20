@@ -337,3 +337,104 @@ fn an_sftp_server_is_reached_its_key_kept_and_then_required() {
     drop((server, other));
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// A backup's place on an SFTP server: a large file written in parts and read back whole, listed, deleted; a server
+/// whose key was not given is never trusted, and its key is said to be checked and given.
+#[test]
+fn whole_files_are_kept_on_an_sftp_server_whose_key_is_given() {
+    use openduct_flow::storage::off_site::{Kind, OffSite};
+    let (Some(sshd), Some(_)) = (
+        found(&[
+            "/usr/sbin/sshd",
+            "/usr/local/sbin/sshd",
+            "/opt/homebrew/sbin/sshd",
+        ]),
+        Command::new("ssh-keygen").arg("-?").output().ok(),
+    ) else {
+        println!("passed by: no sshd or ssh-keygen on this machine");
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("openduct-sftp-off-site-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("home")).unwrap();
+    let dir = std::fs::canonicalize(dir).unwrap();
+    keygen(&dir, "host_ed25519", "ed25519", None);
+    keygen(&dir, "user_ed25519", "ed25519", None);
+    std::fs::copy(dir.join("user_ed25519.pub"), dir.join("authorized_keys")).unwrap();
+    let server = start(
+        &sshd,
+        &dir,
+        "main",
+        &format!("HostKey {}\n", dir.join("host_ed25519").display()),
+    );
+    let user = std::env::var("USER").unwrap_or_else(|_| "root".to_owned());
+    let mut fields = BTreeMap::from([
+        ("host".to_owned(), "127.0.0.1".to_owned()),
+        ("port".to_owned(), server.port.to_string()),
+        ("username".to_owned(), user),
+        (
+            "private_key".to_owned(),
+            std::fs::read_to_string(dir.join("user_ed25519")).unwrap(),
+        ),
+        (
+            "folder".to_owned(),
+            dir.join("home/backups").display().to_string(),
+        ),
+    ]);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        // No key given: refused, with the key to check and give.
+        let unknown = OffSite::new(Kind::Sftp, fields.clone()).unwrap();
+        let e = unknown.list().await.unwrap_err();
+        assert!(e.contains("host_key=ssh-ed25519 SHA256:"), "{e}");
+        let key = e
+            .split("host_key=")
+            .nth(1)
+            .unwrap()
+            .split(" once")
+            .next()
+            .unwrap()
+            .to_owned();
+        assert!(
+            key.ends_with(&fingerprint(&dir.join("host_ed25519.pub"))),
+            "{key}"
+        );
+        fields.insert("host_key".to_owned(), key);
+        let place = OffSite::new(Kind::Sftp, fields).unwrap();
+        let local = dir.join("archive.tar.gz");
+        let bytes: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&local, &bytes).unwrap();
+        place
+            .put(&local, "openduct-backup-20261213-000000Z.tar.gz")
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read(dir.join("home/backups/openduct-backup-20261213-000000Z.tar.gz")).unwrap(),
+            bytes
+        );
+        let listed = place.list().await.unwrap();
+        assert_eq!(
+            listed,
+            [("openduct-backup-20261213-000000Z.tar.gz".to_owned(), 3_000_000)]
+        );
+        let back = dir.join("back.tar.gz");
+        assert_eq!(
+            place
+                .get("openduct-backup-20261213-000000Z.tar.gz", &back)
+                .await
+                .unwrap(),
+            3_000_000
+        );
+        assert_eq!(std::fs::read(&back).unwrap(), bytes);
+        place
+            .delete("openduct-backup-20261213-000000Z.tar.gz")
+            .await
+            .unwrap();
+        assert!(place.list().await.unwrap().is_empty());
+    });
+    drop(server);
+    let _ = std::fs::remove_dir_all(&dir);
+}

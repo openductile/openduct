@@ -22,6 +22,10 @@ error: value.error.message
 actions:
   add_row:
     label: Add a row
+    description: >-
+      A row at the end of a sheet, its values in the sheet's column order, read as if typed - but text the sheet would
+      run as a formula is written as plain text unless formulas is on. Add a row by column names puts a record in the
+      header's order instead.
     write: true
     method: POST
     path: "/spreadsheets/{{ input.spreadsheet_id }}/values/{{ input.sheet }}:append"
@@ -29,11 +33,22 @@ actions:
       - { name: spreadsheet_id, label: "The spreadsheet's id (in its address)", required: true }
       - { name: sheet, label: "The sheet's name, such as Sheet1", required: true }
       - { name: values, label: "The row's values, in order (as JSON)", required: true, kind: list }
+      - &formulas
+        name: formulas
+        label: "Let a value that begins with = run as a formula (no unless set: only for formulas the workflow writes itself)"
+        kind: boolean
+        description: >-
+          Off, text the sheet would run as a formula - starting with =, @, or + or - when it is not an amount - is
+          written as plain text (a ' in front, which the sheet hides), so =IMPORTXML(...) typed into a form never runs.
+          Numbers, amounts and dates are still read as typed. On, such text is a formula the sheet runs when opened.
     query: { valueInputOption: USER_ENTERED }
-    send: { values: "{{ If(IsBlank(input.values), Blank(), [input.values]) }}" }
+    send: { values: "{{ If(IsBlank(input.values), Blank(), [If(input.formulas, input.values, SpreadsheetSafe(input.values))]) }}" }
+    output: { spreadsheetId: text, tableRange: text, updates: record }
   add_rows:
     label: Add rows
-    description: Several rows at the end of a sheet in one request, each a list of its values in order, read as if typed.
+    description: >-
+      Several rows at the end of a sheet in one request, each a list of its values in order, read as if typed - but
+      text the sheet would run as a formula is written as plain text unless formulas is on.
     write: true
     method: POST
     path: "/spreadsheets/{{ input.spreadsheet_id }}/values/{{ input.sheet }}:append"
@@ -41,8 +56,82 @@ actions:
       - { name: spreadsheet_id, label: "The spreadsheet's id (in its address)", required: true }
       - { name: sheet, label: "The sheet's name, such as Sheet1", required: true }
       - { name: rows, label: "The rows, each a list of its values in order (as JSON)", required: true, kind: list }
+      - *formulas
     query: { valueInputOption: USER_ENTERED }
-    send: { values: "{{ input.rows }}" }
+    send: { values: "{{ If(input.formulas, input.rows, SpreadsheetSafe(input.rows)) }}" }
+    output: { spreadsheetId: text, tableRange: text, updates: record }
+  add_row_by_name:
+    label: Add a row by column names
+    description: >-
+      A row at the end of a sheet from a record of column names and values, put in the order of the sheet's header
+      row; a column it does not name is left blank. A sheet with no header row gets one, of the record's names.
+      Values are read as if typed, but text the sheet would run as a formula is written as plain text unless formulas
+      is on.
+    write: true
+    method: POST
+    path: "/spreadsheets/{{ input.spreadsheet_id }}/values/{{ EncodeUrl(\"'\" & Substitute(input.sheet, \"'\", \"''\") & \"'\") }}:append"
+    inputs:
+      - { name: spreadsheet_id, label: "The spreadsheet's id (in its address)", required: true }
+      - { name: sheet, label: "The sheet's name, such as Sheet1", required: true }
+      - { name: row, label: "The row: each column's name and its value (as JSON)", required: true, kind: record }
+      - *formulas
+    header_row:
+      read:
+        method: GET
+        path: "/spreadsheets/{{ input.spreadsheet_id }}/values/{{ EncodeUrl(\"'\" & Substitute(input.sheet, \"'\", \"''\") & \"'!1:1\") }}"
+        result: "value.values == null ? [] : value.values"
+    query:
+      valueInputOption: USER_ENTERED
+      insertDataOption: INSERT_ROWS
+    send:
+      values: >-
+        {{ If(input.header.made, [SpreadsheetSafe(input.header.columns), If(input.formulas, input.header.cells,
+        SpreadsheetSafe(input.header.cells))], [If(input.formulas, input.header.cells, SpreadsheetSafe(input.header.cells))]) }}
+    result: >-
+      {"row_number": double(regex.extract(value.updates.updatedRange, '([0-9]+)$')), "made_header": input.header.made,
+      "updated_range": value.updates.updatedRange}
+    output: { row_number: number, made_header: boolean, updated_range: text }
+  update_or_add_row:
+    label: Update the row with this key, or add it
+    description: >-
+      The first row whose key column holds the record's value (ignoring case and spaces) gets the columns the record
+      names - the others stay as they are; with no such row, the record is added at the end, as Add a row by column
+      names does. Two writers at once can both find no row: keep a workflow's key unique before this step too.
+    write: true
+    method: POST
+    path: "/spreadsheets/{{ input.spreadsheet_id }}/values/{{ EncodeUrl(\"'\" & Substitute(input.sheet, \"'\", \"''\") & \"'\") }}:append"
+    inputs:
+      - { name: spreadsheet_id, label: "The spreadsheet's id (in its address)", required: true }
+      - { name: sheet, label: "The sheet's name, such as Sheet1", required: true }
+      - { name: row, label: "The row: each column's name and its value (as JSON)", required: true, kind: record }
+      - { name: key_column, label: "The column a row is found by, such as Email: the row gives its value", required: true }
+      - *formulas
+    header_row:
+      read:
+        method: GET
+        path: "/spreadsheets/{{ input.spreadsheet_id }}/values/{{ EncodeUrl(\"'\" & Substitute(input.sheet, \"'\", \"''\") & \"'\") }}"
+        query: { majorDimension: ROWS }
+        result: "value.values == null ? [] : value.values"
+      key: key_column
+      found:
+        method: PUT
+        path: "/spreadsheets/{{ input.spreadsheet_id }}/values/{{ EncodeUrl(\"'\" & Substitute(input.sheet, \"'\", \"''\") & \"'!\" & input.header.row_number & \":\" & input.header.row_number) }}"
+        query: { valueInputOption: USER_ENTERED }
+        send: { values: "{{ [If(input.formulas, input.header.cells, SpreadsheetSafe(input.header.cells))] }}" }
+        result: >-
+          {"row_number": input.header.row_number, "updated": true, "added": false, "matches": input.header.matches,
+          "made_header": false}
+    query:
+      valueInputOption: USER_ENTERED
+      insertDataOption: INSERT_ROWS
+    send:
+      values: >-
+        {{ If(input.header.made, [SpreadsheetSafe(input.header.columns), If(input.formulas, input.header.cells,
+        SpreadsheetSafe(input.header.cells))], [If(input.formulas, input.header.cells, SpreadsheetSafe(input.header.cells))]) }}
+    result: >-
+      {"row_number": double(regex.extract(value.updates.updatedRange, '([0-9]+)$')), "updated": false, "added": true,
+      "matches": 0, "made_header": input.header.made}
+    output: { row_number: number, updated: boolean, added: boolean, matches: number, made_header: boolean }
   read_rows:
     label: Read rows
     description: The rows of a range - the first being the header row when the range starts at row 1 - each a list of its cells in order.
@@ -60,6 +149,9 @@ actions:
     result: "value.values == null ? [] : value.values"
   set_rows:
     label: Write over rows
+    description: >-
+      The cells of a range written over with a list of rows, read as if typed - but text the sheet would run as a
+      formula is written as plain text unless formulas is on.
     write: true
     method: PUT
     path: "/spreadsheets/{{ input.spreadsheet_id }}/values/{{ input.range }}"
@@ -67,8 +159,10 @@ actions:
       - { name: spreadsheet_id, label: "The spreadsheet's id (in its address)", required: true }
       - { name: range, label: "Where, such as Sheet1!A2:C2", required: true }
       - { name: rows, label: "The rows: a list of lists (as JSON)", required: true, kind: list }
+      - *formulas
     query: { valueInputOption: USER_ENTERED }
-    send: { values: "{{ input.rows }}" }
+    send: { values: "{{ If(input.formulas, input.rows, SpreadsheetSafe(input.rows)) }}" }
+    output: { spreadsheetId: text, updatedRange: text, updatedRows: number, updatedColumns: number, updatedCells: number }
   clear_range:
     label: Clear rows
     description: Empties the cells of a range - their values only, not their formatting - such as a tab rewritten each time.

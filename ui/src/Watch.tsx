@@ -9,6 +9,7 @@ import { api, type LogLine, type WorkspaceRun } from "./api";
 import { RunData, RunView } from "./Editor";
 import { GoalLine } from "./Goal";
 import { statusWords } from "./HoldNotice";
+import { startedBy } from "./triggers"; // several triggers
 
 // forms-and-resume: "waiting"
 const STATUSES = ["all", "done", "failed", "skipped", "waiting"] as const;
@@ -25,9 +26,9 @@ function ago(ms?: number): string {
   return new Date(ms).toLocaleString();
 }
 
+/** Its trigger's kind, and - of several - which one. */
 function triggerOf(run: WorkspaceRun): string {
-  const t = run.trigger?.trigger;
-  return typeof t === "string" ? t : "";
+  return startedBy(run.trigger);
 }
 
 /** The words of a search that name a run's data (`order=A-1`, `customer:c-9`), and the rest. */

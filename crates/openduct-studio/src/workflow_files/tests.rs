@@ -132,6 +132,38 @@ fn what_a_workflow_needs_is_found_wherever_it_is_named() {
 }
 
 #[test]
+fn several_triggers_are_written_read_and_renamed_as_one_is() {
+    let definition = json!({
+        "name": "Intake",
+        "triggers": [
+            { "name": "mail", "gmail": { "when": "new_email", "credential": "gmail", "every": "5m" } },
+            { "name": "broken", "failed": { "workflow": "Billing" } },
+            { "name": "hook", "webhook": { "token": "t" }, "sample": { "a": 1 } }
+        ],
+        "steps": [],
+    });
+    let n = needs(&definition);
+    assert_eq!(n.credentials.into_iter().collect::<Vec<_>>(), ["gmail"]);
+    assert_eq!(n.workflows.into_iter().collect::<Vec<_>>(), ["Billing"]);
+    let mut renamed = definition.clone();
+    rename_workflows(&mut renamed, &|w| {
+        (w == "Billing").then(|| "id-of-billing".to_owned())
+    });
+    assert_eq!(renamed["triggers"][1]["failed"]["workflow"], "id-of-billing");
+    let mut gone = definition.clone();
+    assert_eq!(rename_credential(&mut gone, "gmail", "gmail-support"), 1);
+    assert_eq!(gone["triggers"][0]["gmail"]["credential"], "gmail-support");
+    // Written as a file and read back: the same list, in the same order, each with its name.
+    let back = read("intake.yaml", &write(&definition, true)).unwrap();
+    assert_eq!(back.on, Some(true));
+    assert_eq!(back.definition["triggers"], definition["triggers"]);
+    // A file's change of triggers is a change of its settings.
+    let mut more = definition.clone();
+    more["triggers"][2]["webhook"]["token"] = json!("u");
+    assert_eq!(changes(&definition, &more).settings, vec!["triggers"]);
+}
+
+#[test]
 fn what_only_switched_off_steps_name_is_needed_only_when_they_are_switched_on() {
     let definition = json!({
         "name": "Daily",
@@ -309,4 +341,25 @@ fn a_credential_renamed_is_renamed_wherever_a_step_or_the_trigger_names_it_and_o
     assert_eq!(definition["steps"][4]["http"]["credential"], "{{ vars.which }}");
     assert_eq!(definition["steps"][5]["set"]["note"], "gmail");
     assert_eq!(rename_credential(&mut definition, "gmail", "x"), 0, "none left");
+}
+
+#[test]
+fn the_store_a_file_is_shared_through_is_renamed_and_a_messenger_s_credential_inside_its_via() {
+    let mut definition = json!({
+        "name": "Post",
+        "trigger": "manual",
+        "steps": [
+            { "name": "link", "share_file": { "file": "{{ value.photo }}", "via": "media" } },
+            { "name": "ask", "form": { "fields": [], "via": { "app": "slack", "credential": "media", "to": "#ops" } } },
+        ],
+    });
+    assert_eq!(
+        needs(&definition).credentials.into_iter().collect::<Vec<_>>(),
+        ["media"],
+        "the store, and the messenger's credential"
+    );
+    assert_eq!(rename_credential(&mut definition, "media", "photos"), 2);
+    assert_eq!(definition["steps"][0]["share_file"]["via"], "photos");
+    assert_eq!(definition["steps"][1]["form"]["via"]["credential"], "photos");
+    assert_eq!(definition["steps"][1]["form"]["via"]["app"], "slack");
 }

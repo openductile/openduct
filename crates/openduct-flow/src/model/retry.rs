@@ -30,3 +30,16 @@ pub(super) fn read(fields: &Map<String, Json>, at: &str) -> Result<(u32, Duratio
     }
     Ok((attempts, wait))
 }
+
+/// `retry: {after_may_have_arrived: true}`: the step is tried again even when its request changes something and may
+/// have arrived, so it may do twice what it asked ([`crate::delivery`]). Without it, such a step is not tried again.
+pub(super) fn after_may_have_arrived(fields: &Map<String, Json>, at: &str) -> Result<bool, String> {
+    match fields.get("retry").and_then(|r| r.get("after_may_have_arrived")) {
+        None => Ok(false),
+        Some(Json::Bool(again)) => Ok(*again),
+        Some(_) => Err(format!(
+            "{at}.retry.after_may_have_arrived: true (tried again even when its request may have arrived, so it may \
+             be done twice) or false"
+        )),
+    }
+}

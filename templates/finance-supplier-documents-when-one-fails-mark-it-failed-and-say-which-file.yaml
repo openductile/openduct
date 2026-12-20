@@ -1,0 +1,61 @@
+format: 2
+name: "Supplier documents: when one fails, mark it failed and say which file"
+description: >-
+  The workflow that looks after the failures of "Supplier invoices from Gmail, read and logged for matching" and
+  "Delivery note photos from Google Drive, read and logged for matching" (and of the matching they run). A run that
+  stops leaves its document's row in the data table supplier_documents as failed, with the step and the reason, so
+  it is never missing - only waiting to be run again - and the person you name gets an e-mail with the file's name,
+  where it stopped, and what to do: fix the cause, then Run again in the workflow's CatchErr, which goes on from the
+  failed step. Nothing is sent to a model. Needs: a mail server credential called mail and the data table
+  supplier_documents. Choose this workflow under When a run fails, also send it to, in the two reading workflows.
+category: Finance
+trigger: failed
+# What a test runs on: the record that started the run that failed - here a delivery note's file.
+sample:
+  id: 1N0t3Ph0t0Hcw0412a
+  name: IMG_20261210_141502.jpg
+  mimeType: image/jpeg
+  createdTime: "2026-12-10T14:15:20.000Z"
+  webViewLink: https://drive.google.com/file/d/1N0t3Ph0t0Hcw0412a/view
+steps:
+  - name: settings
+    set:
+      # Change this to your own: who is told.
+      to: '{{ "accounts@pots.example" }}'
+  - name: document
+    set:
+      # A Drive file comes with its own link; an e-mail does not.
+      key: '{{ If(Not(IsBlank(value.webViewLink)), "note:" & value.id, "invoice:" & value.id) }}'
+      step: '{{ Coalesce(trigger.step, "a step") }}'
+      error: '{{ Left(Coalesce(trigger.error, "the run failed, saying no more"), 500) }}'
+  # The file's name, as the ledger took it when the document was picked up.
+  - name: row
+    table: { name: supplier_documents, action: get, where: { doc_key: "{{ steps.document.key }}" }, limit: 1 }
+  - name: file
+    set:
+      name: >-
+        {{ Coalesce(First(Coalesce(steps.row, [])).file_name, If(Not(IsBlank(value.webViewLink)), "a delivery note photo",
+        "an invoice e-mail")) }}
+  # Marked failed - and added, when it failed before its row was taken: never missing.
+  - name: marked
+    table:
+      name: supplier_documents
+      action: upsert
+      key: doc_key
+      row:
+        doc_key: "{{ steps.document.key }}"
+        kind: '{{ If(Not(IsBlank(value.webViewLink)), "delivery_note", "invoice") }}'
+        file_name: "{{ steps.file.name }}"
+        status: failed
+        error: '{{ steps.document.step & ": " & steps.document.error }}'
+        at: "{{ Now() }}"
+  - name: told
+    email:
+      credential: mail
+      to: "{{ steps.settings.to }}"
+      subject: '{{ "Not read or matched: " & Left(steps.file.name, 120) }}'
+      text: >-
+        {{ "Reading or matching " & steps.file.name & " stopped at " & steps.document.step & ":" & Char(10) &
+        steps.document.error & Char(10) & Char(10) & "Its row in the supplier_documents table says failed." & Char(10) & "Fix the cause, then Run again in " &
+        Coalesce(trigger.name, "the workflow") & "'s CatchErr: it goes on from the step that failed. Run " & Coalesce(trigger.run, "") }}
+    retry: { attempts: 3, wait: 30s }

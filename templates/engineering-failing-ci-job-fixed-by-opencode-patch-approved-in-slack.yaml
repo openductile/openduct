@@ -1,0 +1,145 @@
+format: 2
+name: A failing CI job on main fixed by OpenCode, the patch approved in Slack before it is pushed
+description: >-
+  When a CI job fails on the main branch, a last step of the job sends its log to this workflow. OpenCode is given
+  the last 4,000 letters of the log - where the failure is - in the repository's folder on your OpenCode server,
+  finds the cause, and commits a fix on a branch of its own without pushing it. Its patch and what it found are
+  posted to your team's Slack channel with Approve and Reject buttons: approved, OpenCode pushes the branch and opens
+  a pull request; rejected or not answered in a day, the branch stays on the server and nothing is pushed. Keys,
+  email addresses and phone numbers in the log are masked before OpenCode's model reads it. In the CI job, add a
+  step that runs only on failure and posts {"repository", "branch", "commit", "run_url", "job": {"name", "log"}} to
+  this workflow's address with its token. Needs: an OpenCode credential called opencode (opencode serve on a machine
+  with the repository cloned, and git and the gh command signed in), and a Slack credential called slack.
+category: Engineering
+trigger:
+  # Left empty here: each workflow made from the template is given a token of its own.
+  webhook: { token: "" }
+# What a test runs on: what the CI job's failure step sends.
+sample:
+  repository: your-company/shop
+  branch: main
+  commit: 9f2c1e7a4b6d8c0e2f4a6b8d0c2e4f6a8b0d2c4e
+  run_url: https://github.com/your-company/shop/actions/runs/7741203345
+  job:
+    name: test
+    log: |
+      Run npm test
+      > shop@2.8.0 test
+      > vitest run
+       FAIL  checkout/total.test.js > total > rounds once
+      AssertionError: expected 20.01 to be 20
+       ❯ checkout/total.test.js:14:27
+      Test Files  1 failed | 41 passed (42)
+      npm ERR! Test failed. Contact build@example.com with the log.
+      Error: Process completed with exit code 1.
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the branch watched, the repository's folder on the OpenCode server, the Slack
+      # channel, and who may approve (their studio sign-in addresses; empty: anyone with the message).
+      branch: '{{ "main" }}'
+      folder: '{{ "/srv/repos/shop" }}'
+      channel: '{{ "#ci" }}'
+      approvers: '{{ ["lead@example.com"] }}'
+  - where: '{{ And(value.branch = steps.settings.branch, Not(IsBlank(job.log))) }}'
+  # The end of the log is where the failure is.
+  - name: log
+    guard:
+      text: "{{ right(job.log, 4000) }}"
+      mask: all
+  - name: names
+    set:
+      fix_branch: '{{ "ci-fix/" & Left(value.commit, 8) }}'
+  - name: session
+    opencode:
+      action: create_session
+      credential: opencode
+      title: "CI fix: {{ job.name }} at {{ Left(value.commit, 8) }}"
+      directory: "{{ steps.settings.folder }}"
+    retry: { attempts: 3, wait: 20s }
+  - name: task
+    opencode:
+      action: send_message
+      credential: opencode
+      session_id: "{{ steps.session.id }}"
+      text: >-
+        {{ "The CI job " & job.name & " failed on " & steps.settings.branch & " at commit " & value.commit & "." & Char(10) &
+        "1. Fetch, and make the branch " & steps.names.fix_branch & " from that commit." & Char(10) &
+        "2. Find the cause from the log below, make the smallest fix, and run the failing tests." & Char(10) &
+        "3. Commit on that branch. Do NOT push and do not open a pull request: a person approves the patch first." & Char(10) &
+        "Finish with: the cause in one or two sentences, then the patch as git diff " & value.commit & " prints it, in a code block." &
+        Char(10) & Char(10) & "The end of the job's log:" & Char(10) & steps.log.text }}
+    # Not sent again on a failure: a second task would start a second run.
+    retry: { attempts: 1 }
+  - name: finished
+    repeat:
+      steps:
+        - name: waited
+          opencode: { action: wait_for_session, credential: opencode, session_id: "{{ steps.session.id }}" }
+          retry: { attempts: 3, wait: 20s }
+      until: "{{ steps.waited.idle }}"
+      max: 6
+  - where: "{{ steps.finished.met }}"
+  - name: said
+    opencode: { action: list_messages, credential: opencode, session_id: "{{ steps.session.id }}", type: assistant, order: desc, limit: 1 }
+    retry: { attempts: 3, wait: 20s }
+  - name: patch
+    set:
+      text: '{{ Left(Concat(Filter(Coalesce(First(steps.said).content, []), type = "text"), text, Char(10)), 2800) }}'
+  - where: "{{ Not(IsBlank(steps.patch.text)) }}"
+  - name: decide
+    approval:
+      title: "Push OpenCode's fix for {{ job.name }} on {{ value.repository }}?"
+      description: '{{ steps.patch.text & Char(10) & Char(10) & "The failed run: " & value.run_url }}'
+      approve: Push it and open a pull request
+      reject: Do not push
+      comment: true
+      approvers: "{{ steps.settings.approvers }}"
+      via: { app: slack, credential: slack, to: "{{ steps.settings.channel }}" }
+      timeout: 1d
+      on_timeout: continue
+  - name: outcome
+    if:
+      when: "{{ steps.decide.approved }}"
+      then:
+        - name: push
+          opencode:
+            action: send_message
+            credential: opencode
+            session_id: "{{ steps.session.id }}"
+            text: >-
+              {{ "The patch is approved" & If(IsBlank(steps.decide.comment), ".", ", with this note: " & steps.decide.comment) &
+              " Push the branch " & steps.names.fix_branch & " and open a pull request into " & steps.settings.branch &
+              " with gh pr create. Do not merge it. Finish with the pull request's link alone on the last line." }}
+          retry: { attempts: 1 }
+        - name: pushed
+          repeat:
+            steps:
+              - name: waited_again
+                opencode: { action: wait_for_session, credential: opencode, session_id: "{{ steps.session.id }}" }
+                retry: { attempts: 3, wait: 20s }
+            until: "{{ steps.waited_again.idle }}"
+            max: 3
+        - name: link
+          opencode: { action: list_messages, credential: opencode, session_id: "{{ steps.session.id }}", type: assistant, order: desc, limit: 1 }
+          retry: { attempts: 3, wait: 20s }
+        - name: tell
+          slack:
+            action: send
+            credential: slack
+            channel: "{{ steps.settings.channel }}"
+            text: >-
+              {{ "Approved" & If(IsBlank(steps.decide.answered_by), "", " by " & steps.decide.answered_by) & " - OpenCode pushed " & steps.names.fix_branch & ": " &
+              Left(Concat(Filter(Coalesce(First(steps.link).content, []), type = "text"), text, " "), 600) }}
+          retry: { attempts: 3, wait: 15s }
+      else:
+        - name: left
+          slack:
+            action: send
+            credential: slack
+            channel: "{{ steps.settings.channel }}"
+            text: >-
+              {{ If(steps.decide.timed_out, "Not answered in a day", "Rejected") & " - nothing was pushed. The fix is on the branch " &
+              steps.names.fix_branch & " on the OpenCode server (session " & steps.session.id & ")." &
+              If(IsBlank(steps.decide.comment), "", " " & steps.decide.comment) }}
+          retry: { attempts: 3, wait: 15s }

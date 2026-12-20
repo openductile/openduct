@@ -257,4 +257,43 @@ mod tests {
         let wrong = values_of(&table, &["nope".to_owned()], &rows).unwrap_err();
         assert!(wrong.contains("not one of t's"), "{wrong}");
     }
+
+    #[test]
+    fn a_vector_goes_out_as_a_list_and_comes_back_as_the_same_vector() {
+        let vector = Value::from_json(&serde_json::json!([0.5, -0.25, 0.125]));
+        let table = TableData {
+            name: "notes".to_owned(),
+            columns: vec![Column {
+                name: "embedding".to_owned(),
+                kind: ColumnType::Vector(Some(3)),
+            }],
+            next_id: 2,
+            rows: [(
+                1,
+                openduct_flow::tables::Row {
+                    id: 1,
+                    values: std::sync::Arc::new(
+                        [("embedding".to_owned(), vector.clone())].into_iter().collect(),
+                    ),
+                    created: 0,
+                    updated: 0,
+                },
+            )]
+            .into_iter()
+            .collect(),
+            stand_in: false,
+        };
+        let csv = export(&table);
+        assert!(csv.contains("1,\"[0.5,-0.25,0.125]\","), "{csv}");
+        let (headers, rows) = rows(&csv).unwrap();
+        let back = values_of(&table, &headers, &rows).unwrap();
+        assert_eq!(back[0]["embedding"].to_json(), vector.to_json());
+        // A cell of another length is refused, saying so.
+        let (headers, short) = super::rows("embedding\n\"[1, 2]\"\n").unwrap();
+        assert!(
+            values_of(&table, &headers, &short)
+                .unwrap_err()
+                .contains("a vector of 2 numbers, not 3")
+        );
+    }
 }

@@ -45,6 +45,10 @@ pub(crate) struct McpToken {
     #[serde(default)]
     pub tools: Option<Vec<String>>,
     pub per_minute: u32,
+    /// Its scope over the workspace's workflows themselves (beside their tools): none, `read` (list them, try one in a
+    /// test run, read their runs) or `run` (also run one for real).
+    #[serde(default)]
+    pub workflows: Option<String>,
     pub created: u64,
     pub by: String,
     #[serde(default)]
@@ -193,6 +197,7 @@ mod tests {
             per_minute,
             created: 0,
             by: "u".into(),
+            workflows: None,
             revoked: None,
         }
     }

@@ -626,6 +626,46 @@ fn an_email_carries_its_attachments() {
 }
 
 #[test]
+fn a_test_run_takes_text_for_an_attachment_and_a_real_run_does_not() {
+    // A kept case or a sample gives an e-invoice's XML where the mailbox would give the file.
+    let workflow = "name: mail\nsteps:\n\
+         - name: send\n  email:\n    credential: mail\n    to: ada@example.com\n    subject: The invoice\n    \
+           text: Attached.\n    attachments: [value.invoice]\n";
+    let given = json!({ "invoice": "<Invoice/>" });
+    let shown = go(workflow, given.clone(), &DryRun::default());
+    done(&shown);
+    assert_eq!(
+        result(&shown, "send")["email"]["attachments"],
+        json!([{ "name": "text", "type": "text/plain", "size": 10 }])
+    );
+    // A real run attaches files only: text is refused before anything is sent.
+    let (port, heard) = mail_server();
+    let smtp = Credential {
+        kind: "smtp".to_owned(),
+        fields: [
+            ("host", "127.0.0.1".to_owned()),
+            ("port", port.to_string()),
+            ("security", "none".to_owned()),
+            ("from", "shop@example.com".to_owned()),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v))
+        .collect(),
+    };
+    let store = Arc::new(Memory::default());
+    let effects = live(&store).with_secrets(Arc::new(Kept([("mail".to_owned(), smtp)].into())));
+    let refused = go(workflow, given, &effects);
+    let Outcome::Failed { error, .. } = &refused.outcome else {
+        panic!("a real run attaches files only: {}", refused.to_json())
+    };
+    assert!(error.contains("is not a file"), "{error}");
+    assert!(
+        heard.recv_timeout(Duration::from_millis(300)).is_err(),
+        "nothing sent"
+    );
+}
+
+#[test]
 fn an_app_action_whose_answer_is_a_file_keeps_it_for_the_steps_after() {
     let (address, sent) = server();
     let bot = Credential {

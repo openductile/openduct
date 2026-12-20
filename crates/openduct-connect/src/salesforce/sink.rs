@@ -24,7 +24,7 @@ pub(super) enum Mode {
 }
 
 #[derive(Debug)]
-pub struct SalesforceSink {
+pub(crate) struct SalesforceSink {
     pub(super) shown: String,
     pub(super) session: Session,
     pub(super) object: String,

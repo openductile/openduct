@@ -1,0 +1,178 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Salla: written by hand from Salla's Merchant API documentation (read 2026-12-19; each API page carries its API
+# description): Authorization (https://docs.salla.dev/authorization: OAuth 2.0 at accounts.salla.sa/oauth2/auth and
+# /oauth2/token, scope offline_access), Pagination (https://docs.salla.dev/pagination: page and per_page, the
+# pagination record), Responses (https://docs.salla.dev/responses), List Orders (https://docs.salla.dev/orders/list:
+# pages asked one after another, 30 a page at most), Orders Details (https://docs.salla.dev/orders/details), Update
+# Order Status (https://docs.salla.dev/order-status/update-order-status: POST /orders/{order_id}/status), List Order
+# Statuses (https://docs.salla.dev/order-status/list-order-statuses), List Products
+# (https://docs.salla.dev/product/list-product), Product Details (https://docs.salla.dev/product/product-details),
+# List Customers (https://docs.salla.dev/5394121e0), Customer Details (https://docs.salla.dev/customer/details) and
+# Store Information (https://docs.salla.dev/merchants/store-info). A refusal is {status, success: false, error:
+# {code, message, fields}}. Labels and descriptions are our own words.
+format: 2
+app: salla
+name: Salla
+category: ecommerce
+description: "A store on Salla: its orders listed and looked up, an order's status changed, and its products, customers and order statuses read."
+docs: https://docs.salla.dev/orders/list
+hosts: [api.salla.dev, accounts.salla.sa]
+base_url: https://api.salla.dev/admin/v2
+sign_in:
+  - id: salla
+    label: "Sign in with Salla"
+    oauth2:
+      authorize: https://accounts.salla.sa/oauth2/auth
+      token: https://accounts.salla.sa/oauth2/token
+      scopes: [offline_access]
+    headers:
+      Authorization: "Bearer {{ credential.access_token }}"
+# Salla's refusals: {status, success: false, error: {code, message, fields}}.
+error: "status >= 400 && type(value) == map && has(value.error) && type(value.error) == map && has(value.error.message) ? string(value.error.message) : null"
+check: get_store
+default_action: list_orders
+actions:
+  get_store:
+    label: The store
+    description: "The store the credential is connected to: its id, name, plan, status, currency, address on the web and contact details."
+    method: GET
+    path: /store/info
+    result: value.data
+    output: { id: number, username: text, name: text, entity: text, email: text, mobile: text, phone: text, plan: text, status: text, verified: boolean, currency: text, domain: text, created_at: text }
+  list_orders:
+    label: List orders
+    description: >-
+      The store's orders, each with its id, reference, total, date, status (id, name, slug), payment method and
+      whether it can be cancelled; all, those made between two dates, one customer's, or by reference or coupon.
+      Pages are read one after another, 30 orders each (Salla's most), up to 20 pages; give a page for that page
+      alone.
+    method: GET
+    path: /orders
+    inputs:
+      - { name: from_date, label: "Made on or after this date (2026-12-01)" }
+      - { name: to_date, label: "Made on or before this date (2026-12-19)" }
+      - { name: customer_id, label: "Only this customer's orders, by the customer's id", kind: number }
+      - { name: reference_id, label: "Only the order with this reference number", kind: number }
+      - { name: coupon, label: "Only orders that used this discount code" }
+      - { name: unread, label: "Only orders the merchant has not opened yet", kind: boolean }
+      - { name: sort_by, label: "Order by: id, total, updated_at or created_at" }
+      - { name: page, label: "Only this page", kind: number }
+    query:
+      from_date: "{{ input.from_date }}"
+      to_date: "{{ input.to_date }}"
+      customer_id: "{{ input.customer_id }}"
+      reference_id: "{{ input.reference_id }}"
+      coupon: "{{ input.coupon }}"
+      unread: "{{ input.unread }}"
+      sort_by: "{{ input.sort_by }}"
+      per_page: "30"
+      page: "{{ input.page }}"
+    items: value.data
+    next: "has(input.page) && input.page != null ? null : (has(value.pagination) && value.pagination.currentPage < value.pagination.totalPages ? {'page': value.pagination.currentPage + 1} : null)"
+    max_pages: 20
+    output: { id: number, reference_id: number, urls: record, total: record, exchange_rate: record, date: record, source: text, status: record, payment_method: text, is_pending_payment: boolean, can_cancel: boolean, can_reorder: boolean, features: record }
+  get_order:
+    label: Look up an order
+    description: "One order by its id, with its amounts, status, customer, items, shipments and payment. With light, Salla leaves out the shipments, the items, the pick-up branch and the customer's groups."
+    method: GET
+    path: "/orders/{{ input.id }}"
+    inputs:
+      - { name: id, label: "The order's id", required: true }
+      - { name: light, label: "Leave out shipments, items, the pick-up branch and customer groups", kind: boolean }
+    query:
+      format: '{{ If(input.light = true, "light", Blank()) }}'
+    result: value.data
+    output: { id: number, reference_id: number, checkout_id: text, urls: record, date: record, source: text, status: record, payment_method: text, amounts: record, customer: record, items: list, shipping: record, shipments: list }
+  update_order_status:
+    label: Change an order's status
+    description: "An order moved to another status, named by its slug (completed, in_progress, delivering, ...) or by its id, with a note and, when you say, its items put back in stock or the customer told by SMS."
+    write: true
+    method: POST
+    path: "/orders/{{ input.id }}/status"
+    inputs:
+      - { name: id, label: "The order's id", required: true }
+      - { name: status, label: "The new status, by its slug (completed, in_progress, under_review, delivering, delivered, ...)" }
+      - { name: status_id, label: "Or the new status by its id (from List order statuses)", kind: number }
+      - { name: note, label: "A note about the change" }
+      - { name: restore_items, label: "Put the items back in stock, where the status allows it", kind: boolean }
+      - { name: send_status_sms, label: "Tell the customer by SMS", kind: boolean, notifies: true }
+    refuse: "(has(input.status) && input.status != null) || (has(input.status_id) && input.status_id != null) ? null : 'give the new status, by its slug or by its id'"
+    send:
+      slug: "{{ input.status }}"
+      status_id: "{{ input.status_id }}"
+      note: "{{ input.note }}"
+      restore_items: "{{ input.restore_items }}"
+      send_status_sms: "{{ input.send_status_sms }}"
+    result: "{'id': input.id, 'status': status, 'success': value.success, 'message': has(value.data) && has(value.data.message) ? value.data.message : null}"
+    output: { id: text, status: number, success: boolean, message: text }
+  list_order_statuses:
+    label: List order statuses
+    description: "The statuses an order can have in this store, Salla's own and the merchant's, each with its id, name and slug."
+    method: GET
+    path: /orders/statuses
+    items: value.data
+    max_pages: 1
+    output: { id: number, name: text, type: text, slug: text, sort: number, message: text, icon: text, is_active: boolean, original: record, parent: record }
+  list_products:
+    label: List products
+    description: "The store's products, each with its id, name, price, quantity, status, SKU and address; all, those matching a name or SKU, of a status or in a category. Pages are followed, 60 products each, up to 20 pages; give a page for that page alone."
+    method: GET
+    path: /products
+    inputs:
+      - { name: keyword, label: "A name or SKU to match" }
+      - { name: status, label: "Only this status: hidden, sale or out" }
+      - { name: category, label: "Only products in this category" }
+      - { name: created_from, label: "Made from this date" }
+      - { name: created_to, label: "Made to this date" }
+      - { name: page, label: "Only this page", kind: number }
+    query:
+      keyword: "{{ input.keyword }}"
+      status: "{{ input.status }}"
+      category: "{{ input.category }}"
+      created_from: "{{ input.created_from }}"
+      created_to: "{{ input.created_to }}"
+      per_page: "60"
+      page: "{{ input.page }}"
+    items: value.data
+    next: "has(input.page) && input.page != null ? null : (has(value.pagination) && value.pagination.currentPage < value.pagination.totalPages ? {'page': value.pagination.currentPage + 1} : null)"
+    max_pages: 20
+    output: { id: number, name: text, type: text, sku: text, price: record, quantity: number, status: text, is_available: boolean, description: text, url: text, urls: record, categories: list, updated_at: text }
+  get_product:
+    label: Look up a product
+    description: "One product by its id, in full: name, description, price, quantity, status, SKU, images, options and categories."
+    method: GET
+    path: "/products/{{ input.id }}"
+    inputs:
+      - { name: id, label: "The product's id", required: true }
+    result: value.data
+    output: { id: number, name: text, type: text, sku: text, price: record, quantity: number, status: text, is_available: boolean, description: text, url: text, urls: record, images: list, options: list, categories: list, updated_at: text }
+  list_customers:
+    label: List customers
+    description: "The store's customers, each with its id, names, mobile, e-mail, city and country; all, or those whose mobile number, e-mail or name matches a word. Pages are followed, 60 customers each, up to 20 pages; give a page for that page alone."
+    method: GET
+    path: /customers
+    inputs:
+      - { name: keyword, label: "A mobile number, e-mail or name to match" }
+      - { name: date_from, label: "Made from this date" }
+      - { name: date_to, label: "Made to this date" }
+      - { name: page, label: "Only this page", kind: number }
+    query:
+      keyword: "{{ input.keyword }}"
+      date_from: "{{ input.date_from }}"
+      date_to: "{{ input.date_to }}"
+      per_page: "60"
+      page: "{{ input.page }}"
+    items: value.data
+    next: "has(input.page) && input.page != null ? null : (has(value.pagination) && value.pagination.currentPage < value.pagination.totalPages ? {'page': value.pagination.currentPage + 1} : null)"
+    max_pages: 20
+    output: { id: number, first_name: text, last_name: text, mobile: number, mobile_code: text, email: text, urls: record, gender: text, city: text, country: text, country_code: text, currency: text, location: text, updated_at: record, groups: list }
+  get_customer:
+    label: Look up a customer
+    description: "One customer by its id: names, mobile, e-mail, city, country and the groups they are in."
+    method: GET
+    path: "/customers/{{ input.id }}"
+    inputs:
+      - { name: id, label: "The customer's id", required: true }
+    result: value.data
+    output: { id: number, first_name: text, last_name: text, mobile: number, mobile_code: text, email: text, urls: record, gender: text, city: text, country: text, country_code: text, currency: text, location: text, updated_at: record, groups: list }

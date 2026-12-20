@@ -161,10 +161,30 @@ pub fn kept() -> bool {
     KEPT.get().is_some()
 }
 
-/// Hands a finished run over, when traces are kept.
-pub(crate) fn hand_over(workflow: &str, run: &str, details: &Json, record: &RunRecord) {
+/// Hands a finished run over, when traces are kept; `trigger`: the name of the trigger that started it, for a
+/// workflow with several.
+pub(crate) fn hand_over(
+    workflow: &str,
+    run: &str,
+    details: &Json,
+    trigger: Option<&str>,
+    record: &RunRecord,
+) {
     if let (Some(kept), Some(trace)) = (KEPT.get(), &record.trace) {
-        (kept.line)(line_of(&kept.resource, workflow, run, details, trace, record).to_string());
+        let mut line = line_of(&kept.resource, workflow, run, details, trace, record);
+        if let Some(name) = trigger {
+            named_by(&mut line, name);
+        }
+        (kept.line)(line.to_string());
+    }
+}
+
+/// A run's trace given the name of the trigger that started it (`openduct.run.trigger`), beside its kind.
+fn named_by(line: &mut Json, name: &str) {
+    if let Some(Json::Array(attributes)) =
+        line.pointer_mut("/resourceSpans/0/scopeSpans/0/spans/0/attributes")
+    {
+        attributes.push(text("openduct.run.trigger", name));
     }
 }
 
@@ -241,6 +261,9 @@ fn calls_out(kind: &str) -> bool {
             | "extract_file"
             | "convert"
             | "file_details"
+            | "picture"
+            | "read_einvoice"
+            | "suppression"
             | "form"
             | "approval"
     )
@@ -413,6 +436,8 @@ mod tests {
             place: String::new(),
             print: String::new(),
             undo_of: None,
+            failure: None,
+            shape_change: None,
             journaled: false,
         }
     }
@@ -493,6 +518,7 @@ mod tests {
             trace: Some(trace.clone()),
             lineage: crate::lineage::Lineage::default(),
             goal: None,
+            shape_change: None,
         };
         let resource = json!({ "attributes": [text("service.name", "openduct")] });
         let line = line_of(
@@ -526,6 +552,14 @@ mod tests {
                 .unwrap()
                 .contains(&text("openduct.run.id", "0-42"))
         );
+        // Started by one of several triggers: its name beside its kind.
+        let mut named = line.clone();
+        named_by(&mut named, "orders");
+        let attributes = named["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["attributes"]
+            .as_array()
+            .unwrap();
+        assert!(attributes.contains(&text("openduct.run.started_by", "webhook")));
+        assert!(attributes.contains(&text("openduct.run.trigger", "orders")));
 
         // A loop's steps are under the loop; the loop under the run.
         let (call, ask, each) = (&spans[1], &spans[2], &spans[3]);

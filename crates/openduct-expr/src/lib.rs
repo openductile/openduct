@@ -33,9 +33,11 @@ mod encode;
 pub mod formula;
 mod functions;
 mod guard;
+mod paths;
 mod patterns;
 
 pub use guard::{MAX_LENGTH, MAX_NESTING, MAX_STRUCTURE};
+pub use paths::PathRead;
 
 /// What an expression reads: the message's value, its details (key, topic, partition, offset, time), and names worked
 /// out before it (a pipeline's `let`, the `item` of `each`).
@@ -84,6 +86,12 @@ pub trait Expression: Send + Sync + std::fmt::Debug {
     /// names mean anything can refuse another when it is read, rather than answer null for every message. A
     /// language that cannot tell gives none.
     fn names(&self) -> Vec<String> {
+        Vec::new()
+    }
+    /// The field paths it reads from what it is given - `steps.bank.amount`, `value.lines[].qty` for a field of a
+    /// list's items - each with whether it is read only where the expression asks if it is there (see [`paths`]).
+    /// A language that cannot tell gives none.
+    fn paths(&self) -> Vec<PathRead> {
         Vec::new()
     }
 }

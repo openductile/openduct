@@ -1,0 +1,157 @@
+format: 2
+name: A Jira ticket handed to OpenCode, pushed only after the ticket owner's yes
+description: >-
+  Move a Jira ticket to Ready for agent and OpenCode works on it: in the repository's folder on your own server it
+  makes a branch named after the ticket, makes the change and commits it there - and stops. The ticket gets a comment
+  with what it did and a link where the ticket's owner says yes or no. On a yes, OpenCode pushes the branch and opens
+  a pull request, and the ticket moves to In Review with the link; on a no, or no answer in three days, nothing is
+  pushed and the ticket says so. Email addresses, phone numbers and keys in the ticket's text are masked before
+  OpenCode's model reads it. In Jira, add an automation rule - when an issue moves to Ready for agent, send a web
+  request to this workflow's address with its token and the body {"key", "summary", "description", "status",
+  "owner_email"}. Needs: a Jira credential called jira, and an OpenCode credential called opencode (opencode serve on
+  a machine with the repository cloned, and git and the gh command signed in).
+category: Engineering
+trigger:
+  # Left empty here: each workflow made from the template is given a token of its own.
+  webhook: { token: "" }
+# What a test runs on: what the Jira automation rule sends.
+sample:
+  key: SHOP-482
+  summary: Show the delivery date on the order page
+  description: >-
+    Customers ask support when their order arrives. Show the carrier's estimated delivery date on /orders/:id under
+    the status, when the order has one. Asked for by lena@example.com.
+  status: Ready for agent
+  owner_email: priya@example.com
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the repository's folder on the OpenCode server, the branch pull requests go to,
+      # and the status the ticket moves to once its pull request is open (as Jira names it).
+      folder: '{{ "/srv/repos/shop" }}'
+      base: '{{ "main" }}'
+      review_status: '{{ "In Review" }}'
+  # Only tickets in this status: change the words to your own status's name.
+  - where: '{{ status = "Ready for agent" }}'
+  - name: names
+    set:
+      branch: '{{ "jira/" & Lower(value.key) }}'
+  - name: ticket
+    guard:
+      text: '{{ value.summary & Char(10) & Char(10) & Left(Coalesce(value.description, ""), 12000) }}'
+      mask: all
+  - name: session
+    opencode:
+      action: create_session
+      credential: opencode
+      title: "{{ value.key }}: {{ Left(value.summary, 80) }}"
+      directory: "{{ steps.settings.folder }}"
+    retry: { attempts: 3, wait: 20s }
+  # Stop 1: the work, on a branch, not pushed.
+  - name: task
+    opencode:
+      action: send_message
+      credential: opencode
+      session_id: "{{ steps.session.id }}"
+      text: >-
+        {{ "Work on Jira ticket " & value.key & "." & Char(10) &
+        "1. Fetch, and make the branch " & steps.names.branch & " from origin/" & steps.settings.base & "." & Char(10) &
+        "2. Make the change the ticket asks for, and no other. Add or update tests, and run them." & Char(10) &
+        "3. Commit on that branch. Do NOT push and do not open a pull request: the ticket's owner approves first." & Char(10) &
+        "Finish with: what you changed, how you tested it, and what the owner should check - at most ten lines." &
+        Char(10) & Char(10) & "The ticket:" & Char(10) & steps.ticket.text }}
+    # Not sent again on a failure: a second task would start a second run.
+    retry: { attempts: 1 }
+  - name: finished
+    repeat:
+      steps:
+        - name: waited
+          opencode: { action: wait_for_session, credential: opencode, session_id: "{{ steps.session.id }}" }
+          retry: { attempts: 3, wait: 20s }
+      until: "{{ steps.waited.idle }}"
+      max: 12
+  - name: said
+    opencode: { action: list_messages, credential: opencode, session_id: "{{ steps.session.id }}", type: assistant, order: desc, limit: 1 }
+    retry: { attempts: 3, wait: 20s }
+  - name: work
+    set:
+      text: '{{ Left(Concat(Filter(Coalesce(First(steps.said).content, []), type = "text"), text, Char(10)), 3000) }}'
+  # Stop 2: the owner's yes.
+  - name: ask
+    jira:
+      action: comment_on_issue
+      credential: jira
+      issue: "{{ value.key }}"
+      text: >-
+        {{ If(steps.finished.met, "OpenCode has finished its work on the branch " & steps.names.branch & " (not pushed yet).",
+        "OpenCode was still working after an hour; what it has is on the branch " & steps.names.branch & " (not pushed).") &
+        Char(10) & Char(10) & steps.work.text & Char(10) & Char(10) & "Push it and open a pull request? Answer here: " & links.decide }}
+    retry: { attempts: 3, wait: 20s }
+  - name: decide
+    approval:
+      title: "Push OpenCode's work on {{ value.key }} and open a pull request?"
+      description: "{{ steps.work.text }}"
+      approve: Push it
+      reject: Do not push
+      comment: true
+      approvers: ["{{ value.owner_email }}"]
+      timeout: 3d
+      on_timeout: continue
+  # Stop 3: pushed and in review - or left where it is.
+  - name: outcome
+    if:
+      when: "{{ steps.decide.approved }}"
+      then:
+        - name: push
+          opencode:
+            action: send_message
+            credential: opencode
+            session_id: "{{ steps.session.id }}"
+            text: >-
+              {{ "The owner approved" & If(IsBlank(steps.decide.comment), ".", ", with this note: " & steps.decide.comment) &
+              " Push the branch " & steps.names.branch & " and open a pull request into " & steps.settings.base &
+              " with gh pr create, its title starting with " & value.key & ". Do not merge it. Finish with the pull request's link alone on the last line." }}
+          retry: { attempts: 1 }
+        - name: pushed
+          repeat:
+            steps:
+              - name: waited_again
+                opencode: { action: wait_for_session, credential: opencode, session_id: "{{ steps.session.id }}" }
+                retry: { attempts: 3, wait: 20s }
+            until: "{{ steps.waited_again.idle }}"
+            max: 3
+        - name: link
+          opencode: { action: list_messages, credential: opencode, session_id: "{{ steps.session.id }}", type: assistant, order: desc, limit: 1 }
+          retry: { attempts: 3, wait: 20s }
+        - name: tell
+          jira:
+            action: comment_on_issue
+            credential: jira
+            issue: "{{ value.key }}"
+            text: >-
+              {{ "Approved - pushed " & steps.names.branch & ". " &
+              Left(Concat(Filter(Coalesce(First(steps.link).content, []), type = "text"), text, " "), 600) }}
+          retry: { attempts: 3, wait: 20s }
+        - name: moves
+          jira: { action: list_transitions, credential: jira, issue: "{{ value.key }}" }
+          retry: { attempts: 3, wait: 20s }
+        - name: next
+          set:
+            id: '{{ Coalesce(Lookup(If(IsTable(steps.moves), steps.moves, []), Lower(name) = Lower(steps.settings.review_status)).id, "") }}'
+        - name: move
+          if:
+            when: "{{ Not(IsBlank(steps.next.id)) }}"
+            then:
+              - name: moved
+                jira: { action: move_issue, credential: jira, issue: "{{ value.key }}", transition_id: "{{ steps.next.id }}" }
+                retry: { attempts: 3, wait: 20s }
+      else:
+        - name: left
+          jira:
+            action: comment_on_issue
+            credential: jira
+            issue: "{{ value.key }}"
+            text: >-
+              {{ If(steps.decide.timed_out, "Not answered in three days", "Not approved") & " - nothing was pushed. The work stays on the branch " &
+              steps.names.branch & " on the OpenCode server." & If(IsBlank(steps.decide.comment), "", " " & steps.decide.comment) }}
+          retry: { attempts: 3, wait: 20s }

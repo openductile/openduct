@@ -1,0 +1,90 @@
+format: 2
+name: Each AI request on the cheapest OpenRouter model that passes, a stronger one only when it fails
+description: >-
+  Send a request to this workflow's address ({"instructions": "...", "text": "...", "min_length": 20}) - from another
+  workflow's step or from a program of your own - and it is answered by a low-cost model on OpenRouter first. The
+  answer is checked against the rules: it is there, it is long enough, it was not cut off, and it is not a refusal.
+  Only an answer that fails goes to the stronger model, so most requests cost a fraction and the hard ones still
+  get a good answer. The caller is told the answer, which model gave it, why the first one failed if it did, and
+  what both calls cost as OpenRouter reports it. Email addresses and phone numbers in the text are masked before
+  either model reads it. Needs: an OpenRouter credential called openrouter.
+category: AI
+trigger:
+  # Left empty here: each workflow made from the template is given a token of its own, for the caller to send.
+  webhook: { token: "" }
+# What a test runs on: a request as a caller sends it.
+sample:
+  instructions: Answer the customer in two sentences, kindly.
+  text: "Do you ship to Norway, and how long does it take? Write to me at kari@example.com."
+  min_length: 20
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the two models, as OpenRouter names them, and the longest answer in tokens.
+      cheap: '{{ "google/gemini-2.5-flash-lite" }}'
+      strong: '{{ "anthropic/claude-sonnet-4.5" }}'
+      max_tokens: "{{ 600 }}"
+  - where: '{{ Len(Trim(Coalesce(value.text, ""))) > 0 }}'
+  - name: asked
+    guard:
+      text: "{{ Left(value.text, 20000) }}"
+      mask: personal
+  - name: request
+    set:
+      messages: >-
+        {{ [{ role: "system", content: Coalesce(value.instructions, "Answer briefly and plainly.") }, { role: "user", content: steps.asked.text }] }}
+      min_length: "{{ Coalesce(value.min_length, 20) }}"
+  - name: first
+    openrouter:
+      action: chat
+      credential: openrouter
+      model: "{{ steps.settings.cheap }}"
+      messages: "{{ steps.request.messages }}"
+      max_tokens: "{{ steps.settings.max_tokens }}"
+      temperature: 0.2
+    retry: { attempts: 2, wait: 5s }
+    # A model that is down is a failed answer: the stronger one is asked.
+    on_error: continue
+  # The rules a first answer is held to.
+  - name: check
+    set:
+      answer: '{{ Trim(Coalesce(First(steps.first.choices).message.content, "")) }}'
+      cut_off: '{{ First(steps.first.choices).finish_reason = "length" }}'
+      refused: >-
+        {{ regex_match(Lower(Left(Coalesce(First(steps.first.choices).message.content, ""), 80)), "^\s*(i'm sorry|i am sorry|sorry,|i cannot|i can't|as an ai)") }}
+  - name: verdict
+    set:
+      route: >-
+        {{ With({ answer: steps.check.answer },
+        if(is_empty(answer) or length(answer) < steps.request.min_length, "fallback", If(Or(steps.check.cut_off, steps.check.refused), "fallback", "ok"))) }}
+      why: >-
+        {{ If(IsBlank(steps.check.answer), "no answer", If(Len(steps.check.answer) < steps.request.min_length, "too short",
+        If(steps.check.cut_off, "cut off", If(steps.check.refused, "a refusal", "")))) }}
+  - name: second
+    if:
+      when: '{{ steps.verdict.route = "fallback" }}'
+      then:
+        - name: stronger
+          openrouter:
+            action: chat
+            credential: openrouter
+            model: "{{ steps.settings.strong }}"
+            messages: "{{ steps.request.messages }}"
+            max_tokens: "{{ steps.settings.max_tokens }}"
+            temperature: 0.2
+          retry: { attempts: 3, wait: 10s }
+  - name: result
+    set:
+      answer: >-
+        {{ If(steps.verdict.route = "ok", steps.check.answer, Trim(Coalesce(First(steps.stronger.choices).message.content, ""))) }}
+      model: '{{ If(steps.verdict.route = "ok", steps.settings.cheap, steps.settings.strong) }}'
+      cost_usd: "{{ Round(Coalesce(steps.first.usage.cost, 0) + Coalesce(steps.stronger.usage.cost, 0), 6) }}"
+  - name: reply
+    respond:
+      status: 200
+      body:
+        answer: "{{ steps.result.answer }}"
+        model: "{{ steps.result.model }}"
+        fell_back: '{{ steps.verdict.route = "fallback" }}'
+        first_failed_because: "{{ steps.verdict.why }}"
+        cost_usd: "{{ steps.result.cost_usd }}"

@@ -40,12 +40,29 @@ pub(crate) async fn check(state: &State, call: &Call, name: &str) -> Answer {
         Err(answer) => return answer,
     };
     let workspace = access.workspace.id.clone();
-    let Some(credential) = state.vault.get(&workspace, PRODUCTION, name) else {
+    if !state.vault.found(&workspace, PRODUCTION, name) {
         return problem(StatusCode::NOT_FOUND, "no such credential");
-    };
-    let effects = match state.effects_for(&workspace) {
+    }
+    // credential sharing: a check asks the service with it, so only someone who may use it checks it.
+    if state
+        .vault
+        .usable(&workspace, PRODUCTION, name, Some(&access.user.id))
+        .is_none()
+    {
+        return problem(
+            StatusCode::FORBIDDEN,
+            "this is someone's personal credential: only they, and the people they share it with, check it",
+        );
+    }
+    let effects = match state.effects_as(&workspace, Some(&access.user.id)) {
         Ok(e) => e,
         Err(e) => return problem(StatusCode::SERVICE_UNAVAILABLE, &e),
+    };
+    // outside stores of secrets: a field kept in one is read from it, as a run would - so the check says whether
+    // the store answers too.
+    let credential = match effects.credential(name) {
+        Ok(c) => c,
+        Err(e) => return said(Some(false), "failed", &e, None),
     };
     if credential.kind == "ai" {
         let found = match openduct_flow::models_request(&credential) {

@@ -1,0 +1,143 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Razorpay: written by hand from Razorpay's API reference (read 2026-12-19): Create an Order
+# (https://razorpay.com/docs/api/orders/create/), Fetch All Orders (https://razorpay.com/docs/api/orders/fetch-all/:
+# count up to 100, 10 when not given, with skip), Fetch an Order With ID
+# (https://razorpay.com/docs/api/orders/fetch-with-id/), Fetch All Payments
+# (https://razorpay.com/docs/api/payments/fetch-all-payments/), Fetch a Payment With ID
+# (https://razorpay.com/docs/api/payments/fetch-with-id/), Capture a Payment
+# (https://razorpay.com/docs/api/payments/capture/), Create a Normal Refund
+# (https://razorpay.com/docs/api/refunds/create-normal/: the X-Refund-Idempotency header) and Fetch All Settlements
+# (https://razorpay.com/docs/api/settlements/fetch-all/). The key id and secret are HTTP basic; a refusal is
+# {error: {code, description, source, step, reason, metadata, field}}. Labels and descriptions are our own words.
+format: 2
+app: razorpay
+name: Razorpay
+category: payments
+description: "Payments with Razorpay: orders made, looked up and listed, payments listed, looked up and captured, refunds made, and the settlements paid out to your bank."
+docs: https://razorpay.com/docs/api/orders/create/
+hosts: [api.razorpay.com]
+base_url: "https://api.razorpay.com/v1"
+sign_in:
+  - id: razorpay
+    label: A key ID and its secret
+    fields:
+      - { name: key_id, label: "The Key ID (from the Razorpay Dashboard; a test key for test mode, a live key for live)" }
+      - { name: key_secret, label: "The Key Secret", secret: true }
+    basic: { username: "{{ credential.key_id }}", password: "{{ credential.key_secret }}" }
+# Razorpay's refusals: {error: {code, description, source, step, reason, metadata, field}}.
+error: "status >= 400 && type(value) == map && has(value.error) && type(value.error) == map ? (has(value.error.description) ? string(value.error.description) : string(value.error.code)) : null"
+# A refund carries the key in X-Refund-Idempotency: Razorpay does a repeat with the same key and body once.
+idempotency_key:
+  header: X-Refund-Idempotency
+  docs: https://razorpay.com/docs/api/refunds/create-normal/
+  actions: [create_refund]
+check: list_settlements
+default_action: list_payments
+actions:
+  create_order:
+    label: Create an order
+    description: "A new order for a payment to be made against: an amount in the currency's smallest unit (29900 for 299 rupees), the currency, and your own receipt number, which Razorpay takes once only."
+    write: true
+    method: POST
+    path: /orders
+    inputs:
+      - { name: amount, label: "The amount, in the currency's smallest unit (29900 for INR 299.00; at least 100 for INR)", required: true, kind: number }
+      - { name: currency, label: "The currency (INR, USD, ...)", required: true }
+      - { name: receipt, label: "Your receipt number (at most 40 characters; each only once)" }
+      - { name: notes, label: "Notes: up to 15 names with their texts", kind: record }
+    send:
+      amount: "{{ input.amount }}"
+      currency: "{{ input.currency }}"
+      receipt: "{{ input.receipt }}"
+      notes: "{{ input.notes }}"
+    output: { id: text, entity: text, amount: number, amount_paid: number, amount_due: number, currency: text, receipt: text, offer_id: text, status: text, attempts: number, notes: record, created_at: number }
+  get_order:
+    label: Look up an order
+    description: "One order by its id: its amount, what is paid and what is due, its receipt, and its status - created, attempted or paid."
+    method: GET
+    path: "/orders/{{ input.order_id }}"
+    inputs:
+      - { name: order_id, label: "The order's id (order_...)", required: true }
+    output: { id: text, entity: text, amount: number, amount_paid: number, amount_due: number, currency: text, receipt: text, offer_id: text, status: text, attempts: number, notes: record, created_at: number }
+  list_orders:
+    label: List orders
+    description: "Orders, each with its amount, what is paid and due, currency, receipt and status; between two times, by receipt, or only those with an authorised payment. Up to 1,000 (100 a page)."
+    method: GET
+    path: /orders
+    inputs:
+      - { name: from, label: "Made at or after this time, in seconds since 1970", kind: number }
+      - { name: to, label: "Made at or before this time, in seconds since 1970", kind: number }
+      - { name: receipt, label: "Only orders with this receipt number" }
+      - { name: authorized, label: "1 for orders whose payment is authorised, 0 for those whose is not", kind: number }
+    query: { count: "100", from: "{{ input.from }}", to: "{{ input.to }}", receipt: "{{ input.receipt }}", authorized: "{{ input.authorized }}" }
+    items: value.items
+    next: "size(value.items) < 100 ? null : {'skip': (page == null ? 0 : int(page.skip)) + 100}"
+    max_pages: 10
+    output: { id: text, entity: text, amount: number, amount_paid: number, amount_due: number, currency: text, receipt: text, offer_id: text, status: text, attempts: number, notes: record, created_at: number }
+  list_payments:
+    label: List payments
+    description: "Payments, each with its amount, currency, method, status (created, authorized, captured, refunded, failed), order, e-mail and phone; between two times when you give them. Up to 1,000 (100 a page)."
+    method: GET
+    path: /payments
+    inputs:
+      - { name: from, label: "Made at or after this time, in seconds since 1970", kind: number }
+      - { name: to, label: "Made at or before this time, in seconds since 1970", kind: number }
+    query: { count: "100", from: "{{ input.from }}", to: "{{ input.to }}" }
+    items: value.items
+    next: "size(value.items) < 100 ? null : {'skip': (page == null ? 0 : int(page.skip)) + 100}"
+    max_pages: 10
+    output: { id: text, entity: text, amount: number, currency: text, status: text, order_id: text, invoice_id: text, international: boolean, method: text, amount_refunded: number, refund_status: text, captured: boolean, description: text, card_id: text, bank: text, wallet: text, vpa: text, email: text, contact: text, notes: record, fee: number, tax: number, error_code: text, error_description: text, acquirer_data: record, created_at: number }
+  get_payment:
+    label: Look up a payment
+    description: "One payment by its id: its amount, method, status, whether it is captured, what was refunded, the order it paid, and the payer's e-mail and phone."
+    method: GET
+    path: "/payments/{{ input.payment_id }}"
+    inputs:
+      - { name: payment_id, label: "The payment's id (pay_...)", required: true }
+    output: { id: text, entity: text, amount: number, currency: text, status: text, order_id: text, invoice_id: text, international: boolean, method: text, amount_refunded: number, refund_status: text, captured: boolean, description: text, card_id: text, bank: text, wallet: text, vpa: text, email: text, contact: text, notes: record, fee: number, tax: number, error_code: text, error_description: text, acquirer_data: record, created_at: number }
+  capture_payment:
+    label: Capture a payment
+    description: "An authorised payment captured, so the money is taken. The amount and currency must be the ones the payment was authorised for."
+    write: true
+    method: POST
+    path: "/payments/{{ input.payment_id }}/capture"
+    inputs:
+      - { name: payment_id, label: "The payment's id (pay_...)", required: true }
+      - { name: amount, label: "The amount authorised, in the currency's smallest unit", required: true, kind: number }
+      - { name: currency, label: "The currency the payment was made in", required: true }
+    send:
+      amount: "{{ input.amount }}"
+      currency: "{{ input.currency }}"
+    output: { id: text, entity: text, amount: number, currency: text, status: text, order_id: text, method: text, amount_refunded: number, refund_status: text, captured: boolean, email: text, contact: text, fee: number, tax: number, created_at: number }
+  create_refund:
+    label: Refund a payment
+    description: "A captured payment refunded, whole or in part. Razorpay answers with the refund: its id, amount and status - pending, processed or failed."
+    write: true
+    method: POST
+    path: "/payments/{{ input.payment_id }}/refund"
+    inputs:
+      - { name: payment_id, label: "The payment's id (pay_...)", required: true }
+      - { name: amount, label: "How much, in the currency's smallest unit (the whole payment when empty)", kind: number }
+      - { name: speed, label: "normal or optimum (your Dashboard's setting when empty)" }
+      - { name: notes, label: "Notes: up to 15 names with their texts", kind: record }
+      - { name: receipt, label: "Your own reference for this refund (each only once for a payment)" }
+    send:
+      amount: "{{ input.amount }}"
+      speed: "{{ input.speed }}"
+      notes: "{{ input.notes }}"
+      receipt: "{{ input.receipt }}"
+    output: { id: text, entity: text, amount: number, base_amount: number, currency: text, payment_id: text, notes: record, receipt: text, acquirer_data: record, created_at: number, batch_id: text, status: text, speed_requested: text, speed_processed: text }
+  list_settlements:
+    label: List settlements
+    description: "The settlements paid out to your bank account, each with its amount, currency, status (created, processed, failed), the bank's reference (utr) and time. Up to 1,000 (100 a page)."
+    method: GET
+    path: /settlements
+    inputs:
+      - { name: from, label: "Made at or after this time, in seconds since 1970", kind: number }
+      - { name: to, label: "Made at or before this time, in seconds since 1970", kind: number }
+    query: { count: "100", from: "{{ input.from }}", to: "{{ input.to }}" }
+    items: value.items
+    next: "size(value.items) < 100 ? null : {'skip': (page == null ? 0 : int(page.skip)) + 100}"
+    max_pages: 10
+    output: { id: text, entity: text, amount: number, currency: text, status: text, fees: number, tax: number, utr: text, created_at: number }

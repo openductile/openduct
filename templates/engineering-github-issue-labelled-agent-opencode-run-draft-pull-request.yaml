@@ -1,0 +1,125 @@
+format: 2
+name: A GitHub issue labelled agent becomes an OpenCode run and a draft pull request
+description: >-
+  Put the label agent on a GitHub issue and OpenCode starts on it: a session is opened in the repository's folder on
+  your OpenCode server, with the issue as its task and a branch named after the issue (agent/214-round-prices-once).
+  OpenCode makes the change, pushes the branch and opens a draft pull request that closes the issue; when it is done,
+  the issue gets a comment with the pull request's link, what OpenCode says it did and what the run cost - so a
+  person reviews a draft, and nothing reaches the main branch by itself. Email addresses, phone numbers and keys in
+  the issue's text are masked before OpenCode's model reads it. Point the repository's webhook (Issues, as JSON) at
+  this workflow's address with its token. Needs: an OpenCode credential called opencode (opencode serve on a machine
+  that has the repository cloned, with git and the gh command signed in), and a GitHub credential called github.
+category: Engineering
+trigger:
+  # Left empty here: each workflow made from the template is given a token of its own (add it to the address).
+  webhook: { token: "" }
+# What a test runs on: GitHub's event for a label put on an issue.
+sample:
+  action: labeled
+  label: { name: agent }
+  issue:
+    number: 214
+    title: "Round prices once, at checkout"
+    body: >-
+      Prices are rounded in cart/line.js and again in checkout/total.js, so some totals are a cent off. Round only
+      in checkout. Reported by dana@example.com.
+    state: open
+    html_url: https://github.com/your-company/shop/issues/214
+    user: { login: ana-dev }
+  repository:
+    name: shop
+    full_name: your-company/shop
+    owner: { login: your-company }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the label that starts a run, the repository's folder on the OpenCode server, and
+      # the branch pull requests go to.
+      label: '{{ "agent" }}'
+      folder: '{{ "/srv/repos/shop" }}'
+      base: '{{ "main" }}'
+  # Only that label, on an open issue (a pull request has labels too, and is left alone).
+  - where: >-
+      {{ And(value.action = "labeled", value.label.name = steps.settings.label, value.issue.state = "open",
+      IsBlank(value.issue.pull_request)) }}
+  # The branch: agent/<number>-<the title's first 40 letters, in small letters with dashes>.
+  - name: names
+    set:
+      branch: >-
+        {{ regex_replace(concat("agent/", issue.number, "-", lower(regex_replace(left(issue.title, 40), "[^A-Za-z0-9]+", "-"))), "-+$", "") }}
+  - name: issue_text
+    guard:
+      text: '{{ issue.title & Char(10) & Char(10) & Left(Coalesce(issue.body, ""), 12000) }}'
+      mask: all
+  - name: session
+    opencode:
+      action: create_session
+      credential: opencode
+      title: "Issue #{{ issue.number }}: {{ Left(issue.title, 80) }}"
+      directory: "{{ steps.settings.folder }}"
+    retry: { attempts: 3, wait: 20s }
+  - name: task
+    opencode:
+      action: send_message
+      credential: opencode
+      session_id: "{{ steps.session.id }}"
+      text: >-
+        {{ "Work on GitHub issue #" & issue.number & " of " & repository.full_name & "." & Char(10) &
+        "1. Fetch, then make the branch " & steps.names.branch & " from origin/" & steps.settings.base & "." & Char(10) &
+        "2. Make the change the issue asks for, and no other. Add or update tests, and run them." & Char(10) &
+        "3. Commit, push the branch, and open a DRAFT pull request into " & steps.settings.base &
+        " with gh pr create --draft, its text ending with: Closes #" & issue.number & Char(10) &
+        "4. Never push to " & steps.settings.base & ", never merge, never force-push." & Char(10) &
+        "Finish with three lines: what you changed, how you tested it, and anything a reviewer should check." &
+        Char(10) & Char(10) & "The issue:" & Char(10) & steps.issue_text.text }}
+    # Not sent again on a failure: a second task would start a second run.
+    retry: { attempts: 1 }
+  # Each wait is up to five minutes; an hour at most.
+  - name: finished
+    repeat:
+      steps:
+        - name: waited
+          opencode: { action: wait_for_session, credential: opencode, session_id: "{{ steps.session.id }}" }
+          retry: { attempts: 3, wait: 20s }
+      until: "{{ steps.waited.idle }}"
+      max: 12
+  - name: said
+    opencode:
+      action: list_messages
+      credential: opencode
+      session_id: "{{ steps.session.id }}"
+      type: assistant
+      order: desc
+      limit: 1
+    retry: { attempts: 3, wait: 20s }
+  - name: run
+    opencode: { action: get_session, credential: opencode, session_id: "{{ steps.session.id }}" }
+    retry: { attempts: 3, wait: 20s }
+  - name: pulls
+    github:
+      action: list_pull_requests
+      credential: github
+      owner: "{{ repository.owner.login }}"
+      repo: "{{ repository.name }}"
+      state: open
+    retry: { attempts: 3, wait: 20s }
+  - name: result
+    set:
+      pull: "{{ Lookup(If(IsTable(steps.pulls), steps.pulls, []), head.ref = steps.names.branch) }}"
+      words: >-
+        {{ Left(Concat(Filter(Coalesce(First(steps.said).content, []), type = "text"), text, Char(10)), 3000) }}
+      cost: "{{ Coalesce(steps.run.cost, 0) }}"
+  - name: comment
+    github:
+      action: comment_on_issue
+      credential: github
+      owner: "{{ repository.owner.login }}"
+      repo: "{{ repository.name }}"
+      number: "{{ issue.number }}"
+      body: >-
+        {{ If(Not(steps.finished.met), "OpenCode was still working on this after an hour (session " & steps.session.id & "). Nothing was merged.",
+        If(IsBlank(steps.result.pull), "OpenCode finished without opening a pull request on " & steps.names.branch & ".",
+        "Draft pull request for review: " & steps.result.pull.html_url)) &
+        If(IsBlank(steps.result.words), "", Char(10) & Char(10) & "What OpenCode says:" & Char(10) & steps.result.words) &
+        Char(10) & Char(10) & "Run cost: $" & fixed(steps.result.cost, 2) & " - session " & steps.session.id }}
+    retry: { attempts: 3, wait: 20s }

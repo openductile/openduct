@@ -97,6 +97,10 @@ values by name; only the names in `write:` may be written.
 |---|---|---|
 | `write` | required | The properties a message may write, each a name with its own settings (below). |
 
+`limits` keeps what is written within bounds: a field's range or allowed values, and how many messages a second,
+minute or hour ([limits](../connectors.md#limits-on-what-reaches-a-device)). A message outside them goes to
+`on_error.topic`.
+
 Each entry in `write`:
 
 | Setting | Default | Meaning |

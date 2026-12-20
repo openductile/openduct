@@ -54,14 +54,15 @@ export function listOf(value: unknown): unknown[] {
   return value === undefined || value === null || value === "" ? [] : [value];
 }
 
-/** The settings a form starts with, keeping the time zone (an interval has none: it runs on the clock). */
+/** The settings a form starts with, keeping the time zone (an interval has none: it runs on the clock) and the give or take. */
 export function startForm(form: ScheduleForm, from: ScheduleSettings): ScheduleSettings {
-  const zone = typeof from.timezone === "string" && from.timezone ? { timezone: from.timezone } : {};
+  const spread = withSpread(from);
+  const zone = typeof from.timezone === "string" && from.timezone ? { timezone: from.timezone, ...spread } : spread;
   const at = listOf(from.at).filter((t) => typeof t === "string" && t.includes(":") && !t.startsWith(":"));
   const times = at.length > 0 ? at : ["09:00"];
   switch (form) {
     case "interval":
-      return { every: "1h" };
+      return { every: "1h", ...spread };
     case "hour":
       return { every: "hour", at: ":00", ...zone };
     case "day":
@@ -76,13 +77,23 @@ export function startForm(form: ScheduleForm, from: ScheduleSettings): ScheduleS
   }
 }
 
+/** The give or take of the settings, to keep: none when it has none. */
+export function withSpread(s: ScheduleSettings): ScheduleSettings {
+  return typeof s.spread === "string" && s.spread.trim() ? { spread: s.spread } : {};
+}
+
 /** A list of one written as the one. */
 export function oneOrList<T>(items: T[]): T | T[] {
   return items.length === 1 ? items[0]! : items;
 }
 
-/** What starts the workflow, in a few words: `weekdays at 09:00 (Europe/Berlin)`. */
+/** What starts the workflow, in a few words: `weekdays at 09:00 (Europe/Berlin)`, and `, up to 10m later` with a give or take. */
 export function scheduleLine(s: ScheduleSettings): string {
+  const spread = withSpread(s).spread;
+  return spread ? `${timesLine(s)}, up to ${String(spread)} later` : timesLine(s);
+}
+
+function timesLine(s: ScheduleSettings): string {
   const at = listOf(s.at).map(String).join(", ");
   const zone = typeof s.timezone === "string" && s.timezone ? ` (${s.timezone})` : "";
   switch (formOf(s)) {

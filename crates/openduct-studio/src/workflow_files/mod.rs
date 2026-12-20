@@ -278,6 +278,12 @@ fn walk(value: &Value, key: Option<&str>, needs: &mut Needs, depth: usize) {
                         needs.tables.insert(table.to_owned());
                     }
                 }
+                // a run's file shared by link through a store
+                Some("share_file") => {
+                    if let Some(store) = fields.get("via").and_then(literal) {
+                        needs.credentials.insert(store.to_owned());
+                    }
+                }
                 Some("run_workflow" | "openduct" | "failed") => {
                     if let Some(workflow) = fields.get("workflow").and_then(literal) {
                         needs.workflows.insert(workflow.to_owned());
@@ -298,8 +304,9 @@ fn walk(value: &Value, key: Option<&str>, needs: &mut Needs, depth: usize) {
     }
 }
 
-/// The fields of a step (or a trigger) that name a credential: its own, and a retrieval step's two AI ones.
-const CREDENTIAL_FIELDS: &[&str] = &["credential", "embed_with", "answer_with"];
+/// The fields of a step (or a trigger) that name a credential: its own, a retrieval step's two AI ones, and the store a
+/// file is shared by link through (`via`, as a name: a messenger's `via` is a record, whose `credential` is renamed).
+const CREDENTIAL_FIELDS: &[&str] = &["credential", "embed_with", "answer_with", "via"];
 
 /// `definition` with each credential it names `from` - wherever a step or a trigger is, and only a name written as it
 /// is (one a formula works out in the run is not known here) - named `to`: how many it named so.

@@ -83,6 +83,10 @@ up for CAN FD. Remote frames are not written.
 | `ids` | any | The ids this pipeline may write. A message with another id is not written, and goes to `on_error.topic`. |
 | `timeout` | `5s` | How long writing may wait while the interface's queue is full (nothing on the bus acknowledging frames, say). Longer, and the pipeline stops. |
 
+`limits` keeps what is written within bounds: a field's range or allowed values, and how many messages a second,
+minute or hour ([limits](../connectors.md#limits-on-what-reaches-a-device)). A message outside them goes to
+`on_error.topic`.
+
 ```yaml
 name: setpoints-to-bus
 from:

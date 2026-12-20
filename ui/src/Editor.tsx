@@ -7,6 +7,8 @@ import { StepTools, StepText, duplicate } from "./StepWindowTools"; // a step sw
 import { StepOutputMore } from "./StepOutputMore"; // a failed step's fixes, its fields to use, its last runs
 import { CredentialsReload } from "./StepCredential"; // credentials made in a step's window
 import { Sym } from "./Sym";
+import { FailureKind } from "./FailureKind"; // a failed step's request: not sent, answered, may have arrived
+import { Aside } from "./CatchErr"; // CatchErr: its records, run again or resolved one by one
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { TriggerSettings } from "./Trigger";
 // forms-and-resume
@@ -17,7 +19,6 @@ import {
   type Definition,
   type Metrics,
   type Run,
-  type SetAside,
   type StepRun,
   type WorkflowRecord,
 } from "./api";
@@ -28,6 +29,7 @@ import { InputPane, writable, type Box } from "./flow/Input";
 import { Popup } from "./flow/Popup";
 import { Icon } from "./flow/Icon";
 import { triggerSummary } from "./flow/look";
+import { startedBy, triggersOf } from "./triggers"; // several triggers
 import { insertAt, keyOf, moveAt, removeAt, replaceAt, stepAt, type StepPath } from "./flow/paths";
 import { navigation, placeOf } from "./flow/StepTools";
 import { CredentialsContext, StepCard, fresh, names, registerApps } from "./Steps";
@@ -35,13 +37,15 @@ import { InStepWindow } from "./Grow";
 import { Promote } from "./Promote"; // developer CI/CD
 import { WorkflowDocument } from "./WorkflowDocument"; // the workflow as a PDF document
 import { AgentCalls } from "./StepsAgent"; // AI agents
-import { FilesIn } from "./StepsFiles"; // files
+import { FilesIn, SharedLink } from "./StepsFiles"; // files
 import { GoalLine, GoalStat } from "./Goal"; // a workflow's goal
 import { withCases } from "./Cases"; // kept cases
 import { CostLine, CostStat } from "./Cost"; // what runs cost
 import { RunReplay } from "./Replay"; // a kept run replayed, and kept as a case
+import { PlannedLine } from "./Schedule"; // a scheduled run's give or take
 import { Versions } from "./VersionsView"; // named versions, compared and restored
 import { UsesView } from "./Uses"; // what uses what
+import { CallersPanel } from "./Callers"; // contract: its callers, and what a change would break
 import { NoteButtons, NoteWindow, type Opened } from "./flow/CanvasNotes"; // notes and groups on the canvas
 import { TestNote } from "./TestNote"; // test runs
 import { LookButton, LookList, lookKey } from "./LookFirst";
@@ -84,6 +88,8 @@ export function Editor(props: {
     if (t) setGiven(t.input);
   };
   const [flash, setFlash] = useState("");
+  // Of several triggers, the one Preview and Run start from: the first unless one is chosen.
+  const [tryFrom, setTryFrom] = useState("");
   const flashTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   // The box last written in, in a step's window: where a field picked from its input goes.
   const box = useRef<Box | null>(null);
@@ -179,7 +185,9 @@ export function Editor(props: {
   const setSteps = (next: typeof steps) => edit({ ...definition, steps: next });
 
   const selected = selection?.kind === "step" ? stepAt(steps, selection.at) : undefined;
-  const starts = triggerSummary(definition.trigger);
+  // Its trigger in words; of several, how many and the first's kind.
+  const several = triggersOf(definition);
+  const starts = several.length > 1 ? { kind: triggerSummary(several[0]?.trigger).kind, line: `any of ${several.length} triggers` } : triggerSummary(definition.trigger);
   // A step's or the trigger's window: whether its changes are saved, Save itself, and Done.
   const windowFoot = (
     <>
@@ -292,9 +300,10 @@ export function Editor(props: {
             </button>
           ))}
         </nav>
-        {tab === "build" && <TryBar id={record.id} definition={definition} onRun={tried} />}
+        {tab === "build" && <TryBar id={record.id} definition={definition} onRun={tried} from={tryFrom} onFrom={setTryFrom} />}
         {actions}
       </div>
+      {record.refused && <p className="error banner">Not run: {record.refused}.</p> /* policies */}
       {lookOpen && (look.length > 0 || lookedAt.length > 0) && (
         <LookList
           key={lookOpen.n}
@@ -325,7 +334,13 @@ export function Editor(props: {
             <Popup label="Starts when" title={<h3>Starts when</h3>} onClose={() => setSelection(null)} footer={windowFoot}>
               <CredentialsContext.Provider value={credentials}>
                 <CredentialsReload.Provider value={reloadCredentials}>
-                  <TriggerSettings definition={definition} record={record} onChange={edit} />
+                  <TriggerSettings
+                    definition={definition}
+                    record={record}
+                    onChange={edit}
+                    index={selection.index}
+                    onPick={(index) => setSelection({ kind: "trigger", index })}
+                  />
                 </CredentialsReload.Provider>
               </CredentialsContext.Provider>
             </Popup>
@@ -392,7 +407,7 @@ export function Editor(props: {
               {panes.output && <section className="popup-output">
                 <div className="output-head">
                   <h4 className="pane-tag">Output</h4>
-                  <TryHere id={record.id} definition={definition} onRun={tried} />
+                  <TryHere id={record.id} definition={definition} onRun={tried} from={tryFrom} />
                 </div>
                 <StepOutput run={run} name={selected.name} steps={steps} at={selection.at} onOpen={(at) => setSelection({ kind: "step", at })} />
                 <StepWindowContext credentials={credentials} reload={reloadCredentials}>
@@ -433,6 +448,7 @@ export function Editor(props: {
               }}
             />
           )}
+          {tab === "uses" && <CallersPanel id={record.id} draft={dirty ? definition : null} />}
           {tab === "versions" && (
             <Versions
               id={record.id}
@@ -507,14 +523,16 @@ type Tried = { run: Run; input: unknown; trigger?: Record<string, unknown> } | n
  * trigger that checks an app. Preview shows each change and makes none; Run makes them. The same two for every
  * workflow, whatever its trigger and steps: what to read and change is the steps' own, never a button here.
  */
-function useTry(id: string, definition: Definition, onRun: (tried: Tried) => void) {
+function useTry(id: string, definition: Definition, onRun: (tried: Tried) => void, from?: string) {
   const [busy, setBusy] = useState<"" | "preview" | "run">("");
   const [note, setNote] = useState<{ kind: "ok" | "error" | "failed"; text: string } | null>(null);
   const go = async (how: "preview" | "run") => {
     setBusy(how);
     setNote(null);
     try {
-      const tried = how === "run" ? await api.run(id, definition) : await api.preview(id, definition);
+      // Of several triggers, the one chosen - while it is still one of them.
+      const named = triggersOf(definition).some((t) => t.name === from) ? from : undefined;
+      const tried = how === "run" ? await api.run(id, definition, named) : await api.preview(id, definition, named);
       onRun(tried);
       const run = tried.run;
       const what = run.status === "done" ? "It ran through" : run.status === "skipped" ? "It stopped at a condition" : `It failed at ${run.steps.at(-1)?.name ?? "a step"}`;
@@ -546,8 +564,8 @@ function TryButtons(props: { busy: "" | "preview" | "run"; go: (how: "preview" |
 }
 
 /** Preview or Run from a step's own window: the whole workflow, this step's output shown. */
-function TryHere(props: { id: string; definition: Definition; onRun: (tried: Tried) => void }) {
-  const { busy, note, go } = useTry(props.id, props.definition, props.onRun);
+function TryHere(props: { id: string; definition: Definition; onRun: (tried: Tried) => void; from?: string }) {
+  const { busy, note, go } = useTry(props.id, props.definition, props.onRun, props.from);
   return (
     <span className="try-here">
       <TryButtons busy={busy} go={go} />
@@ -556,11 +574,22 @@ function TryHere(props: { id: string; definition: Definition; onRun: (tried: Tri
   );
 }
 
-export function TryBar(props: { id: string; definition: Definition; onRun: (tried: Tried) => void }) {
-  const { busy, note, setNote, go } = useTry(props.id, props.definition, props.onRun);
+export function TryBar(props: { id: string; definition: Definition; onRun: (tried: Tried) => void; from?: string; onFrom?: (name: string) => void }) {
+  const { busy, note, setNote, go } = useTry(props.id, props.definition, props.onRun, props.from);
+  const named = triggersOf(props.definition).filter((t) => t.name);
   return (
     <div className="try">
       <div className="try-bar" role="toolbar" aria-label="Try it">
+        {/* several triggers: which one Preview and Run start from */}
+        {named.length > 1 && (
+          <select className="try-from" aria-label="Start from" title="The trigger Preview and Run start from" value={props.from && named.some((t) => t.name === props.from) ? props.from : (named[0]?.name ?? "")} onChange={(e) => props.onFrom?.(e.target.value)}>
+            {named.map((t) => (
+              <option key={t.name} value={t.name}>
+                {t.name}
+              </option>
+            ))}
+          </select>
+        )}
         <TryButtons busy={busy} go={go} />
       </div>
       {busy && <p className="try-note">Working…</p>}
@@ -595,11 +624,18 @@ export function RunView({ run, workflow }: { run: Run; workflow?: string }) {
       <p>
         <span className={`status ${run.status}`}>{run.status}</span> in {run.ms} ms
         {run.error && <span className="error"> - {run.error}</span>}
+        {run.error && <FailureKind failure={run} />}
         {run.data && <RunData data={run.data} />}
         {run.trace && (
           <span className="muted run-trace" title="The OpenTelemetry trace this run is in: look it up by this id in your tracing backend">
             {" "}
             - trace <code>{run.trace}</code>
+          </span>
+        )}
+        {typeof run.trigger?.idempotency_key === "string" && (
+          <span className="muted" title="Its call's key: a repeat of the call, with this key, is answered as it was and starts no run">
+            {" "}
+            - key <code>{run.trigger.idempotency_key}</code>
           </span>
         )}
       </p>
@@ -609,6 +645,7 @@ export function RunView({ run, workflow }: { run: Run; workflow?: string }) {
         </p>
       )}
       <CostLine cost={run.cost} />
+      <PlannedLine trigger={run.trigger} />
       {workflow && <RunReplay workflow={workflow} run={run} />}
       {run.hidden && <p className="hint">This workflow hides its runs&apos; values: its steps, how they ended and how long they took are shown, never what they read or gave.</p>}
       {run.kept === "steps" && <p className="hint">Only its steps were kept: how each ended and how long it took. The workflow&apos;s settings keep no values of such runs.</p>}
@@ -621,9 +658,11 @@ export function RunView({ run, workflow }: { run: Run; workflow?: string }) {
                 <strong>{s.name}</strong> <span className="hint">{s.kind}</span>
                 {s.attempts > 1 && <span className="hint"> - {s.attempts} tries</span>}
                 {s.error && <span className="error"> - {s.error}</span>}
+                {s.error && <FailureKind failure={s} />}
               </summary>
               {isAi(s) ? <AiResult step={s} /> : <pre>{JSON.stringify(s.result, null, 2)}</pre>}
               <FilesIn value={s.result} /> {/* files */}
+              {s.kind === "share_file" && <SharedLink result={s.result} />}
               <TestNote step={s} /> {/* test runs */}
               {s.logs && s.logs.length > 0 && (
                 <>
@@ -691,7 +730,7 @@ function RunRow(props: { run: Run; workflow: string; open: boolean; onToggle: ()
           <span className={`status ${r.status}`}>{r.status}</span> {r.error && <span className="hint">{r.error}</span>}
           {!r.error && <GoalLine goal={r.goal} />}
         </td>
-        <td>{String(r.trigger?.trigger ?? "")}</td>
+        <td>{startedBy(r.trigger)}</td>
         <td>{r.ms} ms</td>
       </tr>
       {props.open && (
@@ -702,50 +741,6 @@ function RunRow(props: { run: Run; workflow: string; open: boolean; onToggle: ()
         </tr>
       )}
     </>
-  );
-}
-
-function Aside({ id }: { id: string }) {
-  const [events, setEvents] = useState<SetAside[] | null>(null);
-  const [note, setNote] = useState("");
-  const load = () => api.failed(id).then(setEvents).catch((e: Error) => setNote(e.message));
-  useEffect(() => {
-    load();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [id]);
-  const again = async (from: "failed_step" | "start") => {
-    const { queued } = await api.runFailed(id, from);
-    setNote(`${queued} queued to run again${from === "start" ? " from the start" : " from the step each failed at"}: see Runs.`);
-    load();
-  };
-  if (!events) return <p className="hint">{note}</p>;
-  return (
-    <div>
-      <p className="hint">
-        CatchErr holds each record whose run failed, with the reason. Fix the cause - the workflow, or what it calls - then
-        run them again. Run again goes on from the step each run failed at: the steps that had ended are not done twice.
-        From the start runs every step again.
-      </p>
-      {note && <p className="ok">{note}</p>}
-      {events.length === 0 ? (
-        <div className="empty">Nothing in CatchErr: no run has failed.</div>
-      ) : (
-        <>
-          <button onClick={() => again("failed_step")}>Run all {events.length} again</button>{" "}
-          <button className="link" onClick={() => again("start")}>
-            Run all {events.length} again from the start
-          </button>
-          <ul className="aside">
-            {events.map((e, i) => (
-              <li key={i}>
-                <p className="error">{e.error}</p>
-                <pre>{JSON.stringify(e.event, null, 2)}</pre>
-              </li>
-            ))}
-          </ul>
-        </>
-      )}
-    </div>
   );
 }
 

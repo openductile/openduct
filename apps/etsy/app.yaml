@@ -1,0 +1,150 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Etsy: written by hand from Etsy's API description (OpenAPI, "Etsy Open API v3" 3.0.0, at
+# https://www.etsy.com/openapi/generated/oas/3.0.0.json) and its guides Authentication and Webhooks
+# (https://developers.etsy.com/documentation/essentials/authentication, .../essentials/webhooks), read 2026-12-19:
+# the server https://openapi.etsy.com; an x-api-key header on every call, `keystring:shared_secret`; an OAuth 2.0
+# authorization code grant with PKCE (https://www.etsy.com/oauth/connect, token at
+# https://api.etsy.com/v3/public/oauth/token, client_id the keystring; a token lasts an hour, its refresh token 90
+# days) and the scopes each operation names; getMe, getShop, getListingsByShop and getShopReceipts ({count,
+# results}, limit up to 100 and offset), getListing, getShopReceipt, createDraftListing (a form) and
+# createReceiptShipment (JSON, answered with the receipt); refusals as {error}. Labels are our own words.
+format: 2
+app: etsy
+name: Etsy
+category: industry
+description: "An Etsy shop: its listings read and drafted, its orders listed and looked up with what was bought and where it goes, and tracking added to an order."
+docs: https://developers.etsy.com/documentation/reference/
+hosts: [openapi.etsy.com, api.etsy.com]
+base_url: https://openapi.etsy.com
+sign_in:
+  - id: etsy
+    label: Sign in with Etsy
+    oauth2:
+      authorize: https://www.etsy.com/oauth/connect
+      token: https://api.etsy.com/v3/public/oauth/token
+      scopes: [shops_r, listings_r, listings_w, transactions_r, transactions_w]
+    # Etsy wants the app's keystring and shared secret on every call: they are the credential's client id and secret.
+    headers:
+      Authorization: "Bearer {{ credential.access_token }}"
+      x-api-key: "{{ credential.client_id }}:{{ credential.client_secret }}"
+error: "status >= 400 && type(value) == map && has(value.error) ? string(value.error) : null"
+check: get_me
+actions:
+  get_me:
+    label: Look up who is signed in
+    description: The id of the Etsy member who signed in and the id of their shop - the shop id the other actions ask for.
+    method: GET
+    path: /v3/application/users/me
+    output: { user_id: number, shop_id: number }
+  get_shop:
+    label: Look up a shop
+    description: "A shop by its id: its name, title, announcement, currency, address on Etsy, how many listings are active, and its reviews' count and average."
+    method: GET
+    path: "/v3/application/shops/{{ input.shop_id }}"
+    inputs:
+      - { name: shop_id, label: "The shop's id", required: true, kind: number }
+    output: { shop_id: number, user_id: number, shop_name: text, title: text, announcement: text, currency_code: text, is_vacation: boolean, url: text, listing_active_count: number, transaction_sold_count: number, num_favorers: number, review_count: number, review_average: number }
+  list_shop_listings:
+    label: List a shop's listings
+    description: A shop's listings of one state (active unless you say), every page, each with its title, price, quantity and address on Etsy.
+    method: GET
+    path: "/v3/application/shops/{{ input.shop_id }}/listings"
+    inputs:
+      - { name: shop_id, label: "The shop's id", required: true, kind: number }
+      - { name: state, label: "Only active (when empty), inactive, sold_out, draft or expired listings" }
+    query:
+      state: "{{ input.state }}"
+      limit: "100"
+    items: "has(value.results) ? value.results : []"
+    next: "!has(value.results) || size(value.results) < 100 ? null : {'offset': string((page == null ? 0 : int(page.offset)) + 100)}"
+    max_pages: 10
+    output: &listing { listing_id: number, shop_id: number, user_id: number, title: text, description: text, state: text, quantity: number, url: text, price: record, tags: list, materials: list, who_made: text, when_made: text, taxonomy_id: number, listing_type: text, num_favorers: number, created_timestamp: number, updated_timestamp: number }
+  get_listing:
+    label: Look up a listing
+    description: "A listing by its id: its title, description, state, price, quantity, tags, who made it and when."
+    method: GET
+    path: "/v3/application/listings/{{ input.listing_id }}"
+    inputs:
+      - { name: listing_id, label: "The listing's id", required: true, kind: number }
+    output: *listing
+  create_listing:
+    label: Draft a listing
+    description: A draft listing of a physical product, with its title, description, price, quantity, who made it, when, and its category.
+    write: true
+    method: POST
+    path: "/v3/application/shops/{{ input.shop_id }}/listings"
+    body: form
+    inputs:
+      - { name: shop_id, label: "The shop's id", required: true, kind: number }
+      - { name: title, label: "Its title", required: true }
+      - { name: description, label: "Its description", required: true }
+      - { name: price, label: "Its price, in the shop's currency", required: true, kind: number }
+      - { name: quantity, label: "How many there are", required: true, kind: number }
+      - { name: who_made, label: "Who made it: i_did, someone_else or collective", required: true }
+      - { name: when_made, label: "When it was made: made_to_order, 2020_2026, 2010_2019, ...", required: true }
+      - { name: taxonomy_id, label: "Its category's id (Etsy's seller taxonomy)", required: true, kind: number }
+      - { name: shipping_profile_id, label: "The shipping profile's id (a physical listing needs one before it goes live)", kind: number }
+      - { name: return_policy_id, label: "The return policy's id", kind: number }
+    send:
+      title: "{{ input.title }}"
+      description: "{{ input.description }}"
+      price: "{{ input.price }}"
+      quantity: "{{ input.quantity }}"
+      who_made: "{{ input.who_made }}"
+      when_made: "{{ input.when_made }}"
+      taxonomy_id: "{{ input.taxonomy_id }}"
+      shipping_profile_id: "{{ input.shipping_profile_id }}"
+      return_policy_id: "{{ input.return_policy_id }}"
+    output: *listing
+  list_orders:
+    label: List a shop's orders
+    description: >-
+      A shop's orders (Etsy calls them receipts), newest first, every page - only paid or unpaid, shipped or not,
+      or made in a time span, if you say - each with the buyer, the address, the totals and what was bought.
+    method: GET
+    path: "/v3/application/shops/{{ input.shop_id }}/receipts"
+    inputs:
+      - { name: shop_id, label: "The shop's id", required: true, kind: number }
+      - { name: was_paid, label: "Only paid orders (true) or unpaid ones (false)", kind: boolean }
+      - { name: was_shipped, label: "Only shipped orders (true) or those not shipped (false)", kind: boolean }
+      - { name: min_created, label: "Only orders made from this time on (seconds since 1970)", kind: number }
+      - { name: max_created, label: "Only orders made up to this time (seconds since 1970)", kind: number }
+    query:
+      was_paid: "{{ input.was_paid }}"
+      was_shipped: "{{ input.was_shipped }}"
+      min_created: "{{ input.min_created }}"
+      max_created: "{{ input.max_created }}"
+      limit: "100"
+    items: "has(value.results) ? value.results : []"
+    next: "!has(value.results) || size(value.results) < 100 ? null : {'offset': string((page == null ? 0 : int(page.offset)) + 100)}"
+    max_pages: 10
+    output: &receipt { receipt_id: number, status: text, is_paid: boolean, is_shipped: boolean, buyer_user_id: number, buyer_email: text, name: text, first_line: text, second_line: text, city: text, state: text, zip: text, country_iso: text, formatted_address: text, message_from_buyer: text, is_gift: boolean, gift_message: text, grandtotal: record, subtotal: record, total_shipping_cost: record, total_tax_cost: record, discount_amt: record, created_timestamp: number, updated_timestamp: number, shipments: list, transactions: list, refunds: list }
+  get_order:
+    label: Look up an order
+    description: "An order (receipt) by its id: the buyer, the address, whether it is paid and shipped, the totals, and what was bought."
+    method: GET
+    path: "/v3/application/shops/{{ input.shop_id }}/receipts/{{ input.receipt_id }}"
+    inputs:
+      - { name: shop_id, label: "The shop's id", required: true, kind: number }
+      - { name: receipt_id, label: "The order's (receipt's) id", required: true, kind: number }
+    output: *receipt
+  add_shipment_tracking:
+    label: Add tracking to an order
+    description: A tracking code and carrier recorded on an order - Etsy then emails the buyer that it has shipped. It gives the order back.
+    write: true
+    method: POST
+    path: "/v3/application/shops/{{ input.shop_id }}/receipts/{{ input.receipt_id }}/tracking"
+    inputs:
+      - { name: shop_id, label: "The shop's id", required: true, kind: number }
+      - { name: receipt_id, label: "The order's (receipt's) id", required: true, kind: number }
+      - { name: tracking_code, label: "The tracking code" }
+      - { name: carrier_name, label: "The carrier's name (other, when Etsy does not know it)" }
+      - { name: note_to_buyer, label: "A note to the buyer, in the email" }
+      - { name: send_bcc, label: "Send the seller the email too", kind: boolean }
+    send:
+      tracking_code: "{{ input.tracking_code }}"
+      carrier_name: "{{ input.carrier_name }}"
+      note_to_buyer: "{{ input.note_to_buyer }}"
+      send_bcc: "{{ input.send_bcc }}"
+    output: *receipt

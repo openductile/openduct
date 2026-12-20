@@ -58,6 +58,7 @@ pub(crate) async fn answer(state: &State, taken: Taken, stream: &HookStream) -> 
         workflow,
         value,
         mut details,
+        ..
     } = taken;
     // Listened for before the run can start, so its first words are heard.
     let reply_id = crate::model::new_id();
@@ -81,9 +82,10 @@ pub(crate) async fn answer(state: &State, taken: Taken, stream: &HookStream) -> 
     let shared = std::sync::Arc::clone(&state.shared);
     let waited = run.clone();
     let deadline = Instant::now() + hold;
+    let stopping = state.stopping.subscribe();
     tokio::spawn(follow(
         Some(listening),
-        async move { kept(&shared, &runs, from, &waited, deadline).await },
+        async move { kept(&shared, &runs, from, &waited, deadline, stopping).await },
         sender,
     ));
     if stream.events {

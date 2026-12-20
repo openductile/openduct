@@ -23,14 +23,17 @@ const MAX_BETWEEN: Duration = Duration::from_secs(3600);
 pub struct Repeat {
     /// The steps of each try, run one after another.
     pub steps: Vec<Step>,
-    /// After each try: whether it is good - the steps' results of that try read as `steps.<name>`.
-    pub until: Compiled,
+    /// After each try: whether it is good - the steps' results of that try read as `steps.<name>`. None for rounds
+    /// that do not say: they end once their approval is not asked for a change ([`super::rounds`]).
+    pub until: Option<Compiled>,
     /// The most tries, 1 to [`MAX_TRIES`].
     pub max: u32,
     /// The wait before each try after the first.
     pub wait: Duration,
     /// No try starts once this long has passed since the first began; one going is not cut short.
     pub within: Option<Duration>,
+    /// A `rounds` step: the name of the approval each round asks, among its steps.
+    pub rounds: Option<String>,
 }
 
 impl Reader {
@@ -57,7 +60,7 @@ impl Reader {
                     "{at}.until: a condition on what a try gave, as steps.check.body.status == 'done'"
                 ));
             }
-            Some(given) => self.expression(given, &format!("{at}.until"))?,
+            Some(given) => Some(self.expression(given, &format!("{at}.until"))?),
         };
         let max = match s.get("max") {
             None | Some(Json::Null) => TRIES,
@@ -91,6 +94,7 @@ impl Reader {
             max,
             wait,
             within,
+            rounds: None,
         })))
     }
 }
@@ -102,7 +106,7 @@ fn waits_none(steps: &[Step], at: &str) -> Result<(), String> {
         if matches!(step.kind, Kind::Pause(_)) {
             return Err(format!(
                 "{at}: {} waits (a form, an approval, a call, a time longer than an hour) - a repeat's tries do not \
-                 wait for a person: put it before or after the repeat",
+                 wait for a person: put it before or after the repeat, or ask in rounds",
                 step.name
             ));
         }
@@ -116,17 +120,18 @@ fn waits_none(steps: &[Step], at: &str) -> Result<(), String> {
 /// Refused, for a `repeat` step: trying it again as a whole, and going on when it fails - it tries its steps again
 /// itself, and each of its steps says for itself whether a failure stops it.
 pub(super) fn tried_itself(fields: &Map<String, Json>, kind: &Kind, at: &str) -> Result<(), String> {
-    if !matches!(kind, Kind::Repeat(_)) {
+    let Kind::Repeat(r) = kind else {
         return Ok(());
-    }
+    };
+    let what = if r.rounds.is_some() { "rounds" } else { "a repeat" };
     if fields.contains_key("retry") {
         return Err(format!(
-            "{at}.retry: a repeat step tries its steps again itself - raise its max, or give the steps in it retry"
+            "{at}.retry: {what} step goes round again itself - raise its max, or give the steps in it retry"
         ));
     }
     if fields.contains_key("on_error") {
         return Err(format!(
-            "{at}.on_error: a repeat step fails when a step of a try fails - give that step on_error: continue, and \
+            "{at}.on_error: {what} step fails when a step of a try fails - give that step on_error: continue, and \
              until can read its error"
         ));
     }
@@ -209,7 +214,7 @@ mod tests {
         )
         .unwrap_err();
         assert!(
-            e.contains("(again).retry: a repeat step tries its steps again itself"),
+            e.contains("(again).retry: a repeat step goes round again itself"),
             "{e}"
         );
     }

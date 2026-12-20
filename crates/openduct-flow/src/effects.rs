@@ -24,17 +24,25 @@ use openduct_connect::postgres::sql::{Database, Refusal, query};
 use crate::apps::Credential;
 use crate::run::{Effects, HttpRequest, SqlRequest, WRITES};
 
+mod guarded; // the send guard: held requests, checked e-mails, production accounts refused
+mod sending; // what became of each request: not sent, answered, or may have arrived
 mod stream; // chat trigger: an answer read as it comes
 mod unpack; // an answer packed with gzip, deflate or br
 
 /// The largest answer an HTTP step reads - once unpacked, for one that came packed.
 pub const MAX_ANSWER: usize = 10 * 1024 * 1024;
-type Pending<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, String>> + Send + 'a>>;
+pub(crate) type Pending<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, String>> + Send + 'a>>;
 
 /// Where a run's credentials come from: the studio's, kept encrypted.
 pub trait Secrets: Send + Sync + std::fmt::Debug {
     /// The credential called `name`, its secrets in it.
     fn get(&self, name: &str) -> Option<Credential>;
+    /// The credential called `name`, or why it cannot be had (a value kept in an outside store that cannot be read).
+    fn read(&self, name: &str) -> Result<Credential, String> {
+        self.get(name)
+            .ok_or_else(|| format!("there is no credential called {name:?}: add it under Credentials"))
+    }
     /// The install's own registration with app `app`'s vendor (OAuth client id and secret), if an admin gave one.
     fn registration(&self, app: &str) -> Option<Credential> {
         let _ = app;
@@ -44,6 +52,12 @@ pub trait Secrets: Send + Sync + std::fmt::Debug {
     fn keep<'a>(&'a self, name: &'a str, fields: BTreeMap<String, String>) -> Pending<'a> {
         let _ = (name, fields);
         Box::pin(async { Err("credentials cannot be changed here".to_owned()) })
+    }
+    /// Whether the credential called `name` is marked as a production account (the send guard refuses it in a
+    /// development or test workspace).
+    fn production(&self, name: &str) -> bool {
+        let _ = name;
+        false
     }
 }
 
@@ -64,6 +78,11 @@ pub trait Files: Send + Sync + std::fmt::Debug {
 pub trait Workflows: Send + Sync + std::fmt::Debug {
     /// The definition of workflow `id`, as JSON.
     fn definition<'a>(&'a self, id: &'a str) -> Pending<'a>;
+    /// The version of workflow `id` its definition is, its number: null where versions are not kept.
+    fn version<'a>(&'a self, id: &'a str) -> Pending<'a> {
+        let _ = id;
+        Box::pin(async { Ok(Value::Null) })
+    }
 }
 
 /// Where a run's scripts run: each in a process of its own, with limits (the studio's).
@@ -99,6 +118,8 @@ pub struct Live {
     tables: Option<Arc<dyn crate::tables::Tables>>, // data tables
     /// The price list, and each workflow's spend for the day: money caps.
     ledger: Option<Arc<dyn crate::budget::Ledger>>,
+    /// The workspace's send ledger and suppression list: this process's own when none is given.
+    sends: Option<Arc<dyn crate::sending::Sends>>,
     variables: Option<Arc<dyn Variables>>,
     /// What the topics a run names are named on the broker: a workspace's own, kept apart from every other's.
     topic_prefix: String,
@@ -113,6 +134,8 @@ pub struct Live {
     workspace: String,
     /// Where its runs' files are kept.
     file_store: Option<Arc<dyn crate::files::FileStore>>,
+    /// Where its runs' files are shared by link: none while the installation's admin has not turned links on.
+    links: Option<Arc<dyn crate::files::share::Links>>,
     /// The folders its storage steps may reach, and whether servers on this machine's network may be.
     storage: crate::storage::Places,
     /// The browser the installation's admin gave.
@@ -124,6 +147,12 @@ pub struct Live {
     shell: crate::shell::Local,
     /// Clients for the HTTP steps whose requests go another way (a certificate unchecked, a proxy), by that way.
     ways: std::sync::Mutex<Vec<(crate::http_step::way::Way, reqwest::Client)>>,
+    /// Why nothing reaches outside, when nothing may: a restore's test copy. Every request a step makes is refused
+    /// with these words, and the steps that reach by other means (storage, the web, a browser, a desktop, commands
+    /// and this machine's interpreters) only say what they would do, as in a test run.
+    outbound_blocked: Option<Arc<str>>,
+    /// The workspace's send guard, read at each send ([`crate::send_guard`]).
+    guard: Option<Arc<dyn crate::send_guard::Source>>,
 }
 
 /// The most clients kept for HTTP steps' other ways; past it, the oldest is let go.
@@ -172,12 +201,14 @@ impl Live {
             studio: None, // the openduct step
             tables: None, // data tables
             ledger: None,
+            sends: None,
             variables: None,
             topic_prefix: String::new(),
             shared: None,
             memory: None,     // AI agents
             waits: None,      // forms-and-resume
             file_store: None, // files
+            links: None,      // a run's file shared by link
             storage: crate::storage::Places {
                 roots: Arc::default(),
                 allow_private,
@@ -195,7 +226,25 @@ impl Live {
                 allow_private,
                 ..Default::default()
             },
+            outbound_blocked: None,
+            guard: None, // the send guard
         })
+    }
+
+    /// These effects, reaching nothing outside: every request a step makes (HTTP - apps, models, messengers -,
+    /// e-mail, databases) refused with `why`, and the steps that reach by other means only saying what they would do.
+    /// Topics, tables, files and the studio's own API stay: they are the installation's own.
+    #[must_use]
+    pub fn with_outbound_blocked(mut self, why: &str) -> Self {
+        self.outbound_blocked = Some(Arc::from(why));
+        self
+    }
+
+    /// The refusal of a request, when nothing may reach outside.
+    fn blocked(&self) -> Result<(), String> {
+        self.outbound_blocked
+            .as_deref()
+            .map_or(Ok(()), |why| Err(why.to_owned()))
     }
 
     // AI agents: where agents' memories are kept.
@@ -224,6 +273,13 @@ impl Live {
     #[must_use]
     pub fn with_file_store(mut self, store: Arc<dyn crate::files::FileStore>) -> Self {
         self.file_store = Some(store);
+        self
+    }
+
+    /// These effects, with their runs' files shared by link through `links` (the studio's, when links are on).
+    #[must_use]
+    pub fn with_links(mut self, links: Option<Arc<dyn crate::files::share::Links>>) -> Self {
+        self.links = links;
         self
     }
 
@@ -308,6 +364,13 @@ impl Live {
         self
     }
 
+    /// Its workspace's send ledger and suppression list ([`crate::sending`]).
+    #[must_use]
+    pub fn with_sends(mut self, sends: Arc<dyn crate::sending::Sends>) -> Self {
+        self.sends = Some(sends);
+        self
+    }
+
     /// These effects, with the price list and each workflow's spend for the day read from `ledger`: what the caps on
     /// what its models cost are held by ([`crate::budget`]).
     #[must_use]
@@ -338,6 +401,9 @@ impl Live {
     }
 
     async fn send(&self, r: HttpRequest) -> Result<Value, String> {
+        if let Some(held) = self.raw_held(&r) {
+            return Ok(held); // the send guard: a messaging service reached past its app's check
+        }
         // files: the request is sent by send_raw; its answer read as before.
         let raw = self.send_raw(r).await?;
         let (status, headers, body) = raw;
@@ -347,11 +413,45 @@ impl Live {
         ))
     }
 
-    /// Sends a request; answers its status, its headers and its body's bytes as they came.
+    /// Sends a request; answers its status, its headers and its body's bytes as they came. What became of it - not
+    /// sent, answered, or sent whole with no answer that settles it - is said for its step ([`crate::delivery`]).
     async fn send_raw(
         &self,
         r: HttpRequest,
     ) -> Result<(u16, serde_json::Map<String, Json>, Vec<u8>), String> {
+        let (method, read) = (r.method.clone(), r.read);
+        let said = |delivery| sending::said(&method, read, delivery);
+        let (request, whole, unpacks) = match self.prepared(r) {
+            Ok(prepared) => prepared,
+            Err(e) => {
+                said(crate::delivery::Delivery::NotSent);
+                return Err(e);
+            }
+        };
+        let answer = match request.send().await {
+            Ok(answer) => answer,
+            Err(e) => {
+                said(sending::failed(&e, &whole));
+                return Err(sending::describe(&e));
+            }
+        };
+        let status = answer.status().as_u16();
+        match read_answer(answer, unpacks).await {
+            Ok((headers, body)) => {
+                said(crate::delivery::Delivery::answered(status));
+                Ok((status, headers, body))
+            }
+            Err(e) => {
+                said(crate::delivery::Delivery::cut_short(status));
+                Err(e)
+            }
+        }
+    }
+
+    /// A request as it is sent, how it is known to have left whole, and whether its answer is unpacked.
+    fn prepared(&self, r: HttpRequest) -> Result<(reqwest::RequestBuilder, sending::Whole, bool), String> {
+        self.blocked()?;
+        self.refuse_held(&r)?; // the send guard, for every way a request leaves
         let mut url = reqwest::Url::parse(&r.url).map_err(|e| format!("{:?} is not a URL: {e}", r.url))?;
         if !r.query.is_empty() {
             url.query_pairs_mut()
@@ -386,6 +486,7 @@ impl Live {
         if unpacks {
             request = request.header(reqwest::header::ACCEPT_ENCODING, unpack::ACCEPTED);
         }
+        let mut whole = sending::Whole::default();
         if let Some((kind, bytes)) = r.body {
             // A Content-Type the request gives itself (an app's `application/x-amz-json-1.0`) is the body's: one is
             // sent, not two.
@@ -397,38 +498,11 @@ impl Live {
                 request = request.header(reqwest::header::CONTENT_TYPE, kind);
             }
             crate::usage::sent(bytes.len());
-            request = request.body(bytes);
+            let (body, handed) = sending::body(bytes);
+            whole = handed;
+            request = request.body(body);
         }
-        let mut answer = request.send().await.map_err(|e| describe(&e))?;
-        let status = answer.status().as_u16();
-        let mut headers = serde_json::Map::new();
-        for (name, value) in answer.headers() {
-            if let Ok(v) = value.to_str() {
-                // Every challenge kept, one after another: a service may offer several ways to sign in, each in a
-                // header of its own, and the one answered (a digest) need not be the last.
-                let v = match headers.get(name.as_str()) {
-                    Some(Json::String(before)) if name == reqwest::header::WWW_AUTHENTICATE => {
-                        format!("{before}, {v}")
-                    }
-                    _ => v.to_owned(),
-                };
-                headers.insert(name.as_str().to_owned(), Json::String(v));
-            }
-        }
-        let mut body = Vec::new();
-        while let Some(chunk) = answer.chunk().await.map_err(|e| describe(&e))? {
-            if body.len() + chunk.len() > MAX_ANSWER {
-                return Err(format!("an answer of more than {MAX_ANSWER} bytes"));
-            }
-            body.extend_from_slice(&chunk);
-        }
-        crate::usage::received(body.len()); // as it came over the network
-        let body = if unpacks {
-            unpack::unpacked(&mut headers, body, MAX_ANSWER)?
-        } else {
-            body
-        };
-        Ok((status, headers, body))
+        Ok((request, whole, unpacks))
     }
 
     /// The client for an HTTP step's requests that go `way`: made once, kept for the next.
@@ -468,6 +542,41 @@ impl Live {
         }
         outcome
     }
+}
+
+/// An answer's headers and its body: as it came, or unpacked when `unpacks`.
+async fn read_answer(
+    mut answer: reqwest::Response,
+    unpacks: bool,
+) -> Result<(serde_json::Map<String, Json>, Vec<u8>), String> {
+    let mut headers = serde_json::Map::new();
+    for (name, value) in answer.headers() {
+        if let Ok(v) = value.to_str() {
+            // Every challenge kept, one after another: a service may offer several ways to sign in, each in a header
+            // of its own, and the one answered (a digest) need not be the last.
+            let v = match headers.get(name.as_str()) {
+                Some(Json::String(before)) if name == reqwest::header::WWW_AUTHENTICATE => {
+                    format!("{before}, {v}")
+                }
+                _ => v.to_owned(),
+            };
+            headers.insert(name.as_str().to_owned(), Json::String(v));
+        }
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = answer.chunk().await.map_err(|e| sending::describe(&e))? {
+        if body.len() + chunk.len() > MAX_ANSWER {
+            return Err(format!("an answer of more than {MAX_ANSWER} bytes"));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    crate::usage::received(body.len()); // as it came over the network
+    let body = if unpacks {
+        unpack::unpacked(&mut headers, body, MAX_ANSWER)?
+    } else {
+        body
+    };
+    Ok((headers, body))
 }
 
 async fn write_to(
@@ -514,6 +623,7 @@ impl Live {
     /// A `postgres` step's SQL, on the database its credential names: refused, unless allowed, when the database's
     /// name leads to this machine's own network.
     async fn run_sql(&self, r: SqlRequest) -> Result<Value, String> {
+        self.blocked()?;
         let field = |name: &str| {
             r.credential
                 .fields
@@ -564,28 +674,48 @@ impl Effects for Live {
         self.waits.clone()
     }
 
-    // computer use
+    // computer use. Reaching nothing outside, each of these steps says what it would do, as in a test run: a test
+    // copy's steps reach nothing, by the same means a test run's do.
     fn computer(&self) -> crate::computer::Reach<'_> {
+        if self.outbound_blocked.is_some() {
+            return crate::computer::Reach::Shown;
+        }
         crate::computer::Reach::Live(&self.desktops, &self.workspace)
     }
 
     // storage
     fn storage(&self) -> crate::storage::Reach<'_> {
+        if self.outbound_blocked.is_some() {
+            return crate::storage::Reach::Shown;
+        }
         crate::storage::Reach::Live(&self.storage)
     }
 
     // browser
     fn browser(&self) -> crate::browser::Reach<'_> {
+        if self.outbound_blocked.is_some() {
+            return crate::browser::Reach::Shown;
+        }
         crate::browser::Reach::Live(&self.browser)
     }
 
     // web
     fn web(&self) -> crate::web::Reach<'_> {
+        if self.outbound_blocked.is_some() {
+            return crate::web::Reach::Shown;
+        }
         crate::web::Reach::Live(&self.web)
     }
 
-    // command and SSH
+    fn devices(&self) -> crate::devices::Reach {
+        crate::devices::Reach::of(self.outbound_blocked.is_none(), self.allow_private) // devices
+    }
+
+    // command and SSH; and steps on this machine's interpreters, which may reach other systems.
     fn shell(&self) -> crate::shell::Reach<'_> {
+        if self.outbound_blocked.is_some() {
+            return crate::shell::Reach::Shown;
+        }
         crate::shell::Reach::Live(&self.shell)
     }
 
@@ -602,10 +732,27 @@ impl Effects for Live {
     }
 
     fn database<'a>(&'a self, request: crate::databases::DatabaseRequest) -> Pending<'a> {
+        if let Err(why) = self.blocked() {
+            return Box::pin(async move { Err(why) });
+        }
         Box::pin(crate::databases::run_live(request, self.allow_private)) // sql databases
     }
 
+    fn mail_servers<'a>(&'a self, domain: &'a str) -> Pending<'a> {
+        if let Err(why) = self.blocked() {
+            return Box::pin(async move { Err(why) });
+        }
+        Box::pin(crate::data::email_check::look_up(domain))
+    }
+
     fn email<'a>(&'a self, request: crate::run::EmailRequest) -> Pending<'a> {
+        if let Err(why) = self.blocked() {
+            return Box::pin(async move { Err(why) });
+        }
+        let request = match self.mail_checked(request) {
+            Ok(request) => request,
+            Err(held) => return Box::pin(async move { Ok(held) }), // the send guard
+        };
         Box::pin(crate::email::send(request, self.allow_private))
     }
 
@@ -622,6 +769,13 @@ impl Effects for Live {
         match &self.workflows {
             Some(w) => w.definition(id),
             None => Box::pin(async move { Err(format!("there is no workflow {id} this run can reach")) }),
+        }
+    }
+
+    fn workflow_version<'a>(&'a self, id: &'a str) -> Pending<'a> {
+        match &self.workflows {
+            Some(w) => w.version(id),
+            None => Box::pin(async { Ok(Value::Null) }),
         }
     }
 
@@ -660,10 +814,20 @@ impl Effects for Live {
     }
 
     fn credential(&self, name: &str) -> Result<Credential, String> {
-        self.secrets
-            .as_ref()
-            .and_then(|s| s.get(name))
-            .ok_or_else(|| format!("there is no credential called {name:?}: add it under Credentials"))
+        // Read through `read`, which may fetch a value kept in an outside store of secrets - or say why it cannot.
+        let found = match self.secrets.as_ref() {
+            Some(s) => s.read(name)?,
+            None => {
+                return Err(format!(
+                    "there is no credential called {name:?}: add it under Credentials"
+                ));
+            }
+        };
+        self.checked_credential(name, found) // the send guard: a production account
+    }
+
+    fn send_guard(&self) -> Option<Arc<crate::send_guard::Guard>> {
+        self.guard_now()
     }
 
     fn registration(&self, app: &str) -> Option<Credential> {
@@ -672,6 +836,14 @@ impl Effects for Live {
 
     fn ledger(&self) -> Option<&dyn crate::budget::Ledger> {
         self.ledger.as_deref()
+    }
+
+    fn sends(&self) -> Option<Arc<dyn crate::sending::Sends>> {
+        Some(
+            self.sends
+                .clone()
+                .unwrap_or_else(crate::sending::store::in_memory),
+        )
     }
 
     // data tables
@@ -722,6 +894,12 @@ impl Effects for Live {
         request: HttpRequest,
     ) -> std::pin::Pin<Box<dyn Future<Output = Result<crate::files::RawAnswer, String>> + Send + 'a>> {
         Box::pin(async move {
+            if let Some(held) = self.raw_held(&request) {
+                return Ok(crate::files::RawAnswer {
+                    answer: held,
+                    body: None,
+                }); // the send guard
+            }
             let (status, headers, body) = self.send_raw(request).await?;
             Ok(crate::files::RawAnswer {
                 answer: Value::from_json(&json!({ "status": status, "headers": headers })),
@@ -751,20 +929,26 @@ impl Effects for Live {
             None => Box::pin(async { Err("no files are kept here".to_owned()) }),
         }
     }
-}
 
-fn describe(e: &reqwest::Error) -> String {
-    let mut text = e.to_string();
-    let mut source = std::error::Error::source(e);
-    while let Some(s) = source {
-        text = format!("{text}: {s}");
-        source = s.source();
-    }
-    if e.is_timeout() {
-        format!("no answer in time ({text})")
-    } else {
-        text
+    // a run's file shared by link: refused while the installation keeps nothing of its runs' values.
+    fn share_file<'a>(
+        &'a self,
+        link: crate::files::share::NewLink,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<Option<crate::files::share::Made>, String>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            if !crate::keep_values::keeps() {
+                return Err(crate::files::share::KEEP_NOTHING.to_owned());
+            }
+            match &self.links {
+                Some(links) => links.make(link).await.map(Some),
+                None => Err(crate::files::share::OFF.to_owned()),
+            }
+        })
     }
 }
 
 pub use openduct_connect::reach::{literal_ip, private};
+
+#[cfg(test)]
+mod tests;

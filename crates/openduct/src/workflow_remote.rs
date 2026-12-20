@@ -81,6 +81,11 @@ pub(crate) enum RemoteCommand {
         /// Say what would change, and change nothing.
         #[arg(long)]
         dry_run: bool,
+        /// Save every workflow as a draft, switched off: a new one, or one that is off, gets a new version and stays
+        /// off; one that runs now is refused (its new version would run at once), and so is a file that says
+        /// `on: true`. Turning a workflow on is left to a person, in the studio.
+        #[arg(long, conflicts_with_all = ["activate", "prune"])]
+        draft: bool,
     },
     /// Save an earlier version of a workflow again as its newest: the one before, or --to.
     Rollback {
@@ -126,7 +131,13 @@ pub(crate) async fn command(command: RemoteCommand) -> Result<(), String> {
             prune,
             exit_code,
         } => {
-            let body = pushed(&dir, &studio, activate, prune, true).await?;
+            let asked = Asked {
+                activate,
+                prune,
+                dry_run: true,
+                draft: false,
+            };
+            let body = pushed(&dir, &studio, asked).await?;
             if exit_code && body.pointer("/summary/changes").and_then(Value::as_bool) == Some(true) {
                 return Err(ending(3, String::new()));
             }
@@ -138,7 +149,16 @@ pub(crate) async fn command(command: RemoteCommand) -> Result<(), String> {
             activate,
             prune,
             dry_run,
-        } => pushed(&dir, &studio, activate, prune, dry_run).await.map(drop),
+            draft,
+        } => {
+            let asked = Asked {
+                activate,
+                prune,
+                dry_run,
+                draft,
+            };
+            pushed(&dir, &studio, asked).await.map(drop)
+        }
         RemoteCommand::Rollback { name, to, studio } => {
             let client = Client::new(&studio)?;
             let body = client
@@ -206,6 +226,20 @@ fn refused(studio: &StudioArgs, f: &Failure) -> String {
     if studio.json && !f.body.is_null() {
         println!("{}", f.body);
     }
+    let said = refusal_said(f);
+    if f.body.get("applied").is_some() && f.status == 503 {
+        print_plan(&f.body);
+    }
+    let code = match f.status {
+        422 => 2,
+        503 if f.body.get("applied").is_some() => 4,
+        _ => 1,
+    };
+    ending(code, said)
+}
+
+/// What the studio refused, in lines for people: why, then each problem and each thing the workspace lacks.
+pub(crate) fn refusal_said(f: &Failure) -> String {
     let detailed = f.body.get("problems").is_some() || f.body.get("missing").is_some();
     let mut lines = vec![if detailed {
         "the studio refused the workflows: nothing was changed".to_owned()
@@ -250,15 +284,22 @@ fn refused(studio: &StudioArgs, f: &Failure) -> String {
             lacks.join(", ")
         ));
     }
-    if f.body.get("applied").is_some() && f.status == 503 {
-        print_plan(&f.body);
-    }
-    let code = match f.status {
-        422 => 2,
-        503 if f.body.get("applied").is_some() => 4,
-        _ => 1,
+    lines.join("\n")
+}
+
+/// A workflow file, read and checked as a push sends it; `name` is the file's name in its folder.
+pub(crate) fn read_file(path: &Path, name: &str) -> Result<WorkflowFile, String> {
+    let read = match std::fs::metadata(path) {
+        Ok(m) if m.len() > MAX_FILE as u64 => Err(format!("{name}: larger than {MAX_FILE} bytes")),
+        _ => std::fs::read_to_string(path)
+            .map_err(|e| format!("{name}: cannot read it: {e}"))
+            .and_then(|text| workflow_files::read(name, &text)),
     };
-    ending(code, lines.join("\n"))
+    read.and_then(|f| {
+        openduct_flow::Workflow::from_json(&f.definition, None)
+            .map(|_| f)
+            .map_err(|e| format!("{name}: {e}"))
+    })
 }
 
 /// The workflow files of a folder, read; every file that is wrong said at once.
@@ -279,18 +320,7 @@ pub(crate) fn read_folder(dir: &Path) -> Result<Vec<WorkflowFile>, String> {
     }
     let (mut files, mut wrong) = (Vec::new(), Vec::new());
     for name in names {
-        let path = dir.join(&name);
-        let read = match std::fs::metadata(&path) {
-            Ok(m) if m.len() > MAX_FILE as u64 => Err(format!("{name}: larger than {MAX_FILE} bytes")),
-            _ => std::fs::read_to_string(&path)
-                .map_err(|e| format!("{name}: cannot read it: {e}"))
-                .and_then(|text| workflow_files::read(&name, &text)),
-        };
-        match read.and_then(|f| {
-            openduct_flow::Workflow::from_json(&f.definition, None)
-                .map(|_| f)
-                .map_err(|e| format!("{name}: {e}"))
-        }) {
+        match read_file(&dir.join(&name), &name) {
             Ok(f) => files.push(f),
             Err(e) => wrong.push(format!("  {e}")),
         }
@@ -308,31 +338,47 @@ pub(crate) fn read_folder(dir: &Path) -> Result<Vec<WorkflowFile>, String> {
     Ok(files)
 }
 
-async fn pushed(
-    dir: &Path,
-    studio: &StudioArgs,
-    activate: bool,
-    prune: bool,
-    dry_run: bool,
-) -> Result<Value, String> {
-    let files = read_folder(dir)?;
+/// What a push asks the studio to do with the files it sends.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Asked {
+    pub activate: bool,
+    pub prune: bool,
+    pub dry_run: bool,
+    /// Drafts only: nothing turned on or off, and a workflow that runs refused.
+    pub draft: bool,
+}
+
+/// Workflow files sent to the studio as one push: its answer, or its refusal (nothing changed unless it says).
+pub(crate) async fn push_files(
+    client: &Client,
+    files: &[WorkflowFile],
+    asked: Asked,
+) -> Result<Value, Failure> {
     let workflows: Vec<Value> = files
         .iter()
         .map(|f| json!({ "file": f.file, "definition": f.definition, "on": f.on }))
         .collect();
-    let asked = json!({ "workflows": workflows, "activate": activate, "prune": prune, "dry_run": dry_run });
-    let size = asked.to_string().len();
+    let body = json!({
+        "workflows": workflows, "activate": asked.activate, "prune": asked.prune, "dry_run": asked.dry_run,
+        "draft": asked.draft,
+    });
+    let size = body.to_string().len();
     if size > MAX_PUSH {
-        return Err(ending(
-            2,
-            format!(
-                "the folder's workflows come to {size} bytes: a push carries at most {MAX_PUSH}; push it in parts"
+        return Err(Failure {
+            status: 422,
+            body: Value::Null,
+            message: format!(
+                "the workflows come to {size} bytes: a push carries at most {MAX_PUSH}; push them in parts"
             ),
-        ));
+        });
     }
+    client.post("/api/cicd/push", &body).await
+}
+
+async fn pushed(dir: &Path, studio: &StudioArgs, asked: Asked) -> Result<Value, String> {
+    let files = read_folder(dir)?;
     let client = Client::new(studio)?;
-    let body = client
-        .post("/api/cicd/push", &asked)
+    let body = push_files(&client, &files, asked)
         .await
         .map_err(|f| refused(studio, &f))?;
     if studio.json {
@@ -345,6 +391,14 @@ async fn pushed(
 
 /// A plan or its outcome, for people: a line a workflow, its changes under it, then the counts.
 fn print_plan(body: &Value) {
+    for line in plan_said(body) {
+        println!("{line}");
+    }
+}
+
+/// A plan or its outcome, in lines.
+pub(crate) fn plan_said(body: &Value) -> Vec<String> {
+    let mut said = Vec::new();
     let dry = body.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
     for w in body
         .get("workflows")
@@ -378,7 +432,7 @@ fn print_plan(body: &Value) {
             "turn_off" => format!("- {name}: turned off (not in the folder)"),
             _ => format!("= {name}{file}: unchanged{running}"),
         };
-        println!("{line}");
+        said.push(line);
         if w.get("action").and_then(Value::as_str) == Some("create") {
             continue;
         }
@@ -389,7 +443,7 @@ fn print_plan(body: &Value) {
             .into_iter()
             .flatten()
         {
-            println!("    {}: changed", s.as_str().unwrap_or_default());
+            said.push(format!("    {}: changed", s.as_str().unwrap_or_default()));
         }
         for s in changes
             .get("steps")
@@ -399,8 +453,8 @@ fn print_plan(body: &Value) {
         {
             let step = s.get("step").and_then(Value::as_str).unwrap_or("?");
             match s.get("change").and_then(Value::as_str).unwrap_or_default() {
-                "added" => println!("    + step {step}"),
-                "removed" => println!("    - step {step}"),
+                "added" => said.push(format!("    + step {step}")),
+                "removed" => said.push(format!("    - step {step}")),
                 _ => {
                     let fields: Vec<&str> = s
                         .get("fields")
@@ -409,12 +463,12 @@ fn print_plan(body: &Value) {
                         .flatten()
                         .filter_map(Value::as_str)
                         .collect();
-                    println!("    ~ step {step}: {}", fields.join(", "));
+                    said.push(format!("    ~ step {step}: {}", fields.join(", ")));
                 }
             }
         }
         if changes.get("reordered").and_then(Value::as_bool) == Some(true) {
-            println!("    steps in another order");
+            said.push("    steps in another order".to_owned());
         }
     }
     let s = at(body, "summary");
@@ -424,14 +478,14 @@ fn print_plan(body: &Value) {
     } else {
         ""
     };
-    println!(
+    said.push(format!(
         "{} new, {} changed, {} unchanged, {} turned on, {} turned off{outcome}",
         n("create"),
         n("update"),
         n("unchanged"),
         n("turn_on"),
         n("turn_off")
-    );
+    ));
     // What a workflow lacks only in steps its own settings switch off: pushed, and said.
     for warning in body
         .get("warnings")
@@ -440,7 +494,7 @@ fn print_plan(body: &Value) {
         .flatten()
         .filter_map(Value::as_str)
     {
-        println!("warning: {warning}");
+        said.push(format!("warning: {warning}"));
     }
     if let Some(not) = body
         .get("not_applied")
@@ -448,8 +502,9 @@ fn print_plan(body: &Value) {
         .filter(|n| !n.is_empty())
     {
         let names: Vec<&str> = not.iter().filter_map(Value::as_str).collect();
-        println!("not saved: {}", names.join(", "));
+        said.push(format!("not saved: {}", names.join(", ")));
     }
+    said
 }
 
 async fn pull(dir: &Path, studio: &StudioArgs, prune: bool) -> Result<(), String> {

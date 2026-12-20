@@ -72,6 +72,9 @@ pub(crate) struct ColumnDef {
     pub name: String,
     #[serde(rename = "type")]
     pub kind: String,
+    /// A vector column's length, when it says one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dimensions: Option<u16>,
 }
 
 impl TableDef {
@@ -80,7 +83,8 @@ impl TableDef {
             .iter()
             .map(|c| Column {
                 name: c.name.clone(),
-                kind: ColumnType::parse(&c.kind).unwrap_or(ColumnType::Json),
+                kind: ColumnType::with_dimensions(&c.kind, c.dimensions.map(u64::from))
+                    .unwrap_or(ColumnType::Json),
             })
             .collect()
     }
@@ -602,6 +606,22 @@ impl Store {
         outcome
     }
 
+    /// Does `work` in the turn called `name`, held across the cluster: a record read and written again by one node at
+    /// a time (an e-mail's once key, an address on the suppression list). Given up, not written, past its time.
+    pub(crate) async fn in_turn<T>(
+        &self,
+        name: &str,
+        work: impl Future<Output = Result<T, String>>,
+    ) -> Result<T, String> {
+        let held = self.take(name).await?;
+        let outcome = match held.in_time() {
+            Ok(()) => work.await,
+            Err(e) => Err(e),
+        };
+        self.give_back(name, &held).await;
+        outcome
+    }
+
     /// Takes the turn called `name`: on this node first, then in the topic, waiting for it at most [`WAIT`].
     async fn take(&self, name: &str) -> Result<Held, String> {
         let local = {
@@ -680,6 +700,8 @@ fn busy(name: &str) -> String {
         "the workflow's state"
     } else if name.starts_with("spend/") {
         "the workflow's spend today"
+    } else if name.starts_with("send/") {
+        "the e-mail's once key"
     } else {
         "the table"
     };

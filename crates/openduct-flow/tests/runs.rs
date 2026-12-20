@@ -224,10 +224,16 @@ fn every_example_on_the_runs_page_is_read_as_it_is_written() {
         std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/studio/runs.md")).unwrap();
     let mut blocks = 0;
     for block in page.split("```yaml\n").skip(1) {
-        let yaml = block.split("```").next().unwrap();
+        // A block in a list item is indented as the item is: read as written there.
+        let written = block.split("```").next().unwrap();
+        let indent = written.len() - written.trim_start_matches(' ').len();
+        let yaml: String = written
+            .lines()
+            .map(|l| format!("{}\n", l.get(indent..).unwrap_or_default()))
+            .collect();
         let first = yaml.lines().find(|l| !l.starts_with('#')).unwrap_or_default();
-        let workflow = if first.starts_with("name:") {
-            yaml.to_owned()
+        let workflow = if first.starts_with("name:") || first.starts_with("format:") {
+            yaml.clone()
         } else if first.starts_with("- ") {
             let indented: String = yaml.lines().map(|l| format!("  {l}\n")).collect();
             format!("format: 2\nname: From the page\nsteps:\n{indented}")
@@ -237,5 +243,5 @@ fn every_example_on_the_runs_page_is_read_as_it_is_written() {
         Workflow::parse(&workflow).unwrap_or_else(|e| panic!("{e}\n{workflow}"));
         blocks += 1;
     }
-    assert_eq!(blocks, 4);
+    assert_eq!(blocks, 9, "every example on the page was read");
 }

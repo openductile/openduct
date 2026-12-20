@@ -330,7 +330,7 @@ impl SerialSource {
 // ------------------------------------------------------------------------------------------------------ sink
 
 #[derive(Debug)]
-pub struct SerialSink {
+pub(crate) struct SerialSink {
     line: Line,
     framing: Framing,
     encoding: Encoding,

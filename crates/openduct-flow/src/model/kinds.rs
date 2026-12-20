@@ -14,8 +14,42 @@ fn settings<'a>(body: &'a Json, at: &str) -> Result<&'a Map<String, Json>, Strin
 }
 
 impl Reader {
+    /// A step of a module of its own: `openduct` (the studio's own API), `read_einvoice` (an e-invoice read), `intake`
+    /// (a conversation that fills in fields), `suppression` (the suppression list kept).
+    pub(super) fn extra_step(&self, kind: &str, body: &Json, at: &str) -> Result<Kind, String> {
+        // One function called on one device on Device Connect.
+        if kind == "device_connect" {
+            let step =
+                crate::devices::step::read(body, at, |v, a| self.template(v, a), |v, a| self.tree(v, a))?;
+            return Ok(Kind::Extra(Box::new(crate::extra_steps::ExtraStep::Device(
+                Box::new(step),
+            ))));
+        }
+        if kind == "intake" {
+            let step = crate::intake::read(body, at, |v, a| self.template(v, a))?;
+            return Ok(Kind::Extra(Box::new(crate::extra_steps::ExtraStep::Intake(
+                Box::new(step),
+            ))));
+        }
+        // The workspace's suppression list kept from delivery events, or by hand.
+        if kind == "suppression" {
+            let step =
+                crate::sending::events::read(body, at, |v, a| self.template(v, a), |v, a| self.tree(v, a))?;
+            return Ok(Kind::Extra(Box::new(crate::extra_steps::ExtraStep::Suppression(
+                Box::new(step),
+            ))));
+        }
+        if kind == "read_einvoice" {
+            let step = crate::einvoice::read_step(body, at, |v, a| self.expression(v, a))?;
+            return Ok(Kind::Extra(Box::new(crate::extra_steps::ExtraStep::EInvoice(
+                Box::new(step),
+            ))));
+        }
+        self.own_api(body, at)
+    }
+
     /// An `openduct` step: the studio's own API.
-    pub(super) fn own_api(&self, body: &Json, at: &str) -> Result<Kind, String> {
+    fn own_api(&self, body: &Json, at: &str) -> Result<Kind, String> {
         let readers = crate::own_api::Readers {
             template: |v: &Json, at: &str| self.template(v, at),
             tree: |v: &Json, at: &str| self.tree(v, at),
@@ -109,25 +143,38 @@ impl Reader {
             "attachments", // files
         ];
         let s = settings(body, at)?;
-        if let Some(k) = s.keys().find(|k| !FIELDS.contains(&k.as_str())) {
+        let known = |k: &str| FIELDS.contains(&k) || crate::sending::EMAIL_SETTINGS.contains(&k);
+        if let Some(k) = s.keys().find(|k| !known(k)) {
             return Err(format!(
-                "{at}.{k}: not a setting of email ({})",
-                FIELDS.join(", ")
+                "{at}.{k}: not a setting of email ({}, {})",
+                FIELDS.join(", "),
+                crate::sending::EMAIL_SETTINGS.join(", ")
             ));
         }
         let credential = text(s.get("credential"))
             .filter(|c| !c.trim().is_empty())
-            .ok_or_else(|| format!("{at}.credential: the mail server's credential"))?
+            .ok_or_else(|| format!("{at}.credential: the mail server's credential, or the provider's"))?
             .to_owned();
+        // A provider, a key sent once, a provider's template (which may hold its subject and its words).
+        let readers = crate::sending::Readers {
+            template: |v: &Json, a: &str| self.template(v, a),
+            tree: |v: &Json, a: &str| self.tree(v, a),
+        };
+        let sending = crate::sending::read(s, at, true, &readers)?;
         let template = |name: &str| {
             s.get(name)
                 .map(|v| self.template(v, &format!("{at}.{name}")))
                 .transpose()
         };
         let to = template("to")?.ok_or_else(|| format!("{at}.to: who it goes to"))?;
-        let subject = template("subject")?.ok_or_else(|| format!("{at}.subject: its subject"))?;
+        let templated = sending.template.is_some();
+        let subject = match template("subject")? {
+            Some(subject) => subject,
+            None if templated => crate::Template::text(""),
+            None => return Err(format!("{at}.subject: its subject")),
+        };
         let (body, html) = (template("text")?, template("html")?);
-        if body.is_none() && html.is_none() {
+        if body.is_none() && html.is_none() && !templated {
             return Err(format!("{at}: text, html or both"));
         }
         Ok(Kind::Email(Email {
@@ -140,7 +187,18 @@ impl Reader {
             text: body,
             html,
             attachments: self.attachments(s.get("attachments"), at)?, // files
+            sending: Box::new(sending),
         }))
+    }
+
+    /// The sending settings of an app's step whose action sends e-mail: `once`, `once_for`, `on_suppressed`.
+    pub(super) fn app_sending(
+        &self,
+        action: &crate::app_files::Action,
+        s: &Map<String, Json>,
+        at: &str,
+    ) -> Result<Option<Box<crate::sending::Settings>>, String> {
+        crate::sending::of_app(action, s, at, |v, a| self.template(v, a), |v, a| self.tree(v, a))
     }
 
     pub(super) fn script(&self, kind: &str, body: &Json, at: &str) -> Result<Kind, String> {
@@ -205,13 +263,60 @@ impl Reader {
     }
 }
 
-pub(crate) const KINDS: &[&str] = &[
+/// What a workflow says at its top, besides what it says of its runs ([`crate::runs::SETTINGS`]): the reader takes
+/// these and refuses any other.
+pub const SETTINGS: &[&str] = &[
+    "name",
+    "id",
+    "language",
+    "format",
+    "trigger",
+    "triggers",
+    "steps",
+    "description",
+    "category",
+    "runs_at_once",
+    "expect_run_every",
+    "sample",
+    "timeout",
+    "looked_at", // reminders before it goes live, looked at and set aside
+    "tool",      // MCP
+    "contract",  // what it takes and answers, for every way in
+    "notes",
+    "groups", // notes and groups on the canvas
+];
+
+/// The kinds of trigger: the reader takes these, and an app's own trigger under the app's id, and refuses any other.
+pub const TRIGGERS: &[&str] = &[
+    "manual",
+    "webhook",
+    "schedule",
+    "topic",
+    "form",
+    "failed",
+    "chat",
+    "postgres",
+    "mysql",
+    "sqlserver",
+    "storage",
+    "redis",
+    "feed",
+    "mailbox",
+    "device_connect",
+];
+
+/// The triggers that may be written as their name alone (`trigger: webhook`), with no settings.
+pub const TRIGGER_NAMES: &[&str] = &["manual", "webhook", "failed"];
+
+/// The kinds of step the reader knows besides the apps' (an app's step is its id): a step holds exactly one.
+pub const KINDS: &[&str] = &[
     "set",
     "where",
     "if",
     "for_each",
     "parallel", // steps that go at the same time
     "repeat",   // steps tried until good
+    "rounds",   // rounds of changes: make, ask, again
     "http",
     "lookup",
     "postgres",
@@ -249,25 +354,55 @@ pub(crate) const KINDS: &[&str] = &[
     "extract_file",
     "convert",
     "file_details",
-    "computer",  // computer use
-    "mysql",     // sql databases
-    "sqlserver", // sql databases
+    "share_file", // a run's file shared by link
+    "picture",    // pictures
+    "computer",   // computer use
+    "mysql",      // sql databases
+    "sqlserver",  // sql databases
     "mongodb",
     "ldap",
     // storage
     "storage",
     "compress",
     "redis",
-    "browser",      // browser
-    "web",          // web
-    "mailbox",      // messaging
-    "command",      // command and SSH
-    "ssh",          // command and SSH
-    "jwt",          // data steps
-    "markdown",     // data steps
-    "compare",      // data steps
-    "only_new",     // data steps
-    "run_data",     // a run's own data
-    "chat_message", // chat during a run
-    "openduct",     // the studio's own API
+    "browser",        // browser
+    "web",            // web
+    "mailbox",        // messaging
+    "command",        // command and SSH
+    "ssh",            // command and SSH
+    "jwt",            // data steps
+    "markdown",       // data steps
+    "compare",        // data steps
+    "only_new",       // data steps
+    "match",          // data steps
+    "invoice_check",  // data steps
+    "email_check",    // data steps
+    "price",          // data steps: a cart priced by rules, and quotes kept
+    "run_data",       // a run's own data
+    "chat_message",   // chat during a run
+    "openduct",       // the studio's own API
+    "read_einvoice",  // files: an e-invoice read
+    "intake",         // a conversation that fills in fields
+    "suppression",    // the suppression list kept
+    "device_connect", // a device's function called
 ];
+
+/// The kinds of step read by [`Reader::extra_step`]: each lives in a module of its own.
+pub(super) const EXTRA: &[&str] = &[
+    "openduct",
+    "read_einvoice",
+    "intake",
+    "suppression",
+    "device_connect",
+];
+
+/// The JSON-schema type of an app's input kind.
+pub(super) fn json_type(kind: &str) -> &'static str {
+    match kind {
+        "number" => "number",
+        "boolean" => "boolean",
+        "list" => "array",
+        "record" => "object",
+        _ => "string",
+    }
+}

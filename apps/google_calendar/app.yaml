@@ -1,5 +1,12 @@
 # Copyright 2026 Ductile AI, Inc
 # SPDX-License-Identifier: Apache-2.0
+# Booking safely (add_event's key, timezone and meet; get_event by key): from Google's Events reference, "Events:
+# insert", "Events: get" and the Events resource, read 2026-12-19: an event's id may be given when it is made -
+# lowercase a to v and digits, 5 to 1,024 long, one of a kind in its calendar (Google says a clash is not always
+# seen when the event is made) - sendUpdates is all, externalOnly or none and is externalOnly when not sent,
+# start.timeZone and end.timeZone are IANA names, a Meet link is asked for with conferenceData.createRequest
+# (requestId, conferenceSolutionKey.type hangoutsMeet) and conferenceDataVersion=1 and comes as hangoutLink, and get
+# gives a deleted event too, with status cancelled.
 format: 2
 app: google_calendar
 name: Google Calendar
@@ -33,6 +40,12 @@ actions:
     next: "value.nextPageToken == null ? null : {'pageToken': value.nextPageToken}"
   add_event:
     label: Add an event
+    description: >-
+      An event with its title, times and description, and the people asked to it; they get Google's invitation only
+      when asked to. Give the same key for the same booking: the event's id is made from it, so a second try -
+      another run, an answer given twice - adds no second event and sends no second invitation; Google refuses it,
+      and Look up an event with that key gives the one already there. With a time zone the event says which clock
+      its times are on; with meet it gets a Google Meet link.
     write: true
     method: POST
     path: "/calendars/{{ input.calendar_id }}/events"
@@ -42,13 +55,30 @@ actions:
       - { name: start, label: "Starts (such as 2026-11-20T10:00:00-05:00)", required: true }
       - { name: end, label: "Ends (such as 2026-11-20T11:00:00-05:00)", required: true }
       - { name: description, label: What it is about }
-      - { name: attendees, label: "Who is asked: a list of emails (as JSON)", kind: list }
+      - { name: attendees, label: "Who is asked: a list of emails (as JSON)", kind: list, recipient: attendees }
+      - { name: tell_guests, label: "E-mail an invitation to everyone listed (nobody is told when off)", kind: boolean, notifies: true }
+      - { name: key, label: "A key of your own for this booking (an order number, a request's id): the same key never adds a second event" }
+      - { name: timezone, label: "The time zone its times are in (such as Europe/London); the times may then be written without an offset" }
+      - { name: meet, label: "Add a Google Meet link", kind: boolean }
+    # Left to itself Google e-mails guests outside Google Calendar (externalOnly): none is sent unless asked.
+    query:
+      sendUpdates: '{{ If(Coalesce(input.tell_guests, false), "all", "none") }}'
+      conferenceDataVersion: '{{ If(input.meet = true, "1", Blank()) }}'
     send:
+      # The id Google takes is lowercase a to v and digits: a digest of the key in hex is that, whatever the key holds.
+      id: &event_id '{{ If(IsBlank(input.key), Blank(), Lower(hash(input.key))) }}'
       summary: "{{ input.title }}"
       description: "{{ input.description }}"
-      start: { dateTime: "{{ input.start }}" }
-      end: { dateTime: "{{ input.end }}" }
+      start: { dateTime: "{{ input.start }}", timeZone: "{{ input.timezone }}" }
+      end: { dateTime: "{{ input.end }}", timeZone: "{{ input.timezone }}" }
       attendees: "{{ If((input.attendees = Blank()), Blank(), If(IsBlank(input.attendees), Blank(), ForAll(input.attendees As e, { email: e }))) }}"
+      # Google makes one Meet for one request id: the key's when there is one, so a second try asks for no second.
+      conferenceData: '{{ If(input.meet = true, { createRequest: { requestId: If(IsBlank(input.key), uuid(), Left(Lower(hash(input.key)), 32)), conferenceSolutionKey: { type: "hangoutsMeet" } } }, Blank()) }}'
+    error: >-
+      status == 409 && has(input.key) && input.key != null && input.key != ''
+        ? 'an event with this key is already on the calendar: nothing was added and nobody was told again (Look up an event with the same key gives it)'
+        : (type(value) == map && has(value.error) && has(value.error.message) ? value.error.message : null)
+    output: { id: text, status: text, htmlLink: text, hangoutLink: text, summary: text, start: record, end: record, attendees: list }
   add_all_day_event:
     label: Add an all-day event
     description: >-
@@ -74,12 +104,20 @@ actions:
     output: { id: text, status: text, htmlLink: text, summary: text, start: record, end: record }
   get_event:
     label: Look up an event
-    description: One event of a calendar by its id - its title, times, description, attendees, colour and private properties.
+    description: >-
+      One event of a calendar by its id, or by the key it was added with - its title, times, description,
+      attendees, link, colour and private properties. An event deleted since is still given, with the status
+      cancelled.
     method: GET
-    path: "/calendars/{{ input.calendar_id }}/events/{{ input.event_id }}"
+    path: '/calendars/{{ input.calendar_id }}/events/{{ If(IsBlank(input.event_id), Lower(hash(input.key)), input.event_id) }}'
     inputs:
       - { name: calendar_id, label: "Which calendar: primary for your own, or its id", required: true }
-      - { name: event_id, label: "The event's id", required: true }
+      - { name: event_id, label: "The event's id" }
+      - { name: key, label: "Or the key it was added with" }
+    refuse: >-
+      (!has(input.event_id) || input.event_id == null || input.event_id == '') && (!has(input.key) || input.key == null || input.key == '')
+        ? 'give the id of the event, or the key it was added with' : null
+    output: { id: text, status: text, htmlLink: text, hangoutLink: text, summary: text, description: text, start: record, end: record, attendees: list }
   update_event:
     label: Change an event
     description: >-
@@ -97,6 +135,8 @@ actions:
       - { name: description, label: "Its new description" }
       - { name: color_id, label: "Its colour: 1 to 11 (10 green, 11 red, 5 yellow)" }
       - { name: properties, label: "Private properties to set (a record of texts)", kind: record }
+      - { name: tell_guests, label: "Tell its guests", kind: boolean, notifies: true }
+    query: { sendUpdates: '{{ If(Coalesce(input.tell_guests, false), "all", "none") }}' }
     send:
       summary: "{{ input.title }}"
       description: "{{ input.description }}"
@@ -113,7 +153,7 @@ actions:
     inputs:
       - { name: calendar_id, label: "Which calendar: primary for your own, or its id", required: true }
       - { name: event_id, label: "The event's id", required: true }
-      - { name: tell_guests, label: "Tell its guests", kind: boolean }
+      - { name: tell_guests, label: "Tell its guests", kind: boolean, notifies: true }
     query: { sendUpdates: '{{ If(Coalesce(input.tell_guests, false), "all", "none") }}' }
     # Google answers 204, with nothing.
     result: "{'deleted': status < 300}"

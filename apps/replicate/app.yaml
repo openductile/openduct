@@ -1,0 +1,237 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Replicate: written by hand from Replicate's HTTP API description (https://api.replicate.com/openapi.json, "Replicate
+# HTTP API" 1.0.0-a1) and its pages https://replicate.com/docs/reference/http,
+# https://replicate.com/docs/topics/predictions/create-a-prediction and
+# https://replicate.com/docs/topics/webhooks/verify-webhook, read 2026-12-13: a bearer API token; POST /predictions
+# {version, input, webhook, webhook_events_filter} with the Prefer (wait=1..60) and Cancel-After headers, answered 201
+# or 202 with the prediction; GET /predictions/{id} (status starting, processing, succeeded, failed, canceled, aborted;
+# output files as https addresses on replicate.delivery and its subdomains, read with the token; checked "every 1-2
+# seconds"); POST /predictions/{id}/cancel; GET /models (next, previous, results); GET /search?query&limit;
+# GET /models/{owner}/{name} and /versions/{id} (openapi_schema, its Input); GET /webhooks/default/secret {key};
+# GET /account. Webhooks are signed as Standard Webhooks are: webhook-id, webhook-timestamp, webhook-signature
+# ("v1,<base64>" entries), HMAC-SHA256 over "<id>.<timestamp>.<body>" with the whsec_ secret. Refusals are
+# {detail, title, status}. Labels and descriptions are OpenDuct's own words.
+format: 2
+app: replicate
+name: Replicate
+category: ai
+description: "Any model on Replicate run by its name and its input - video, images, audio, text - waited on until done or cancelled, its files downloaded into the run; models found and the inputs each takes; a run started when a prediction finishes."
+docs: https://replicate.com/docs/reference/http
+hosts: [api.replicate.com, replicate.delivery, "*.replicate.delivery"]
+base_url: https://api.replicate.com/v1
+sign_in:
+  - id: replicate
+    label: An API token
+    fields:
+      - { name: api_token, label: "The API token (replicate.com: Account settings - API tokens)", secret: true }
+      - { name: webhook_secret, label: "The webhook signing secret, whsec_... (Get the webhook signing secret gives it), for the trigger", secret: true, optional: true }
+    headers:
+      Authorization: "Bearer {{ credential.api_token }}"
+check: get_account
+# Replicate refuses with {detail, title, status}.
+error: >-
+  status < 400 || type(value) != map ? null
+  : (has(value.detail) && value.detail != null
+    ? (has(value.title) && value.title != null && string(value.title) != '' ? string(value.title) + ': ' : '') + (type(value.detail) == string ? value.detail : string(value.detail))
+    : (has(value.title) ? string(value.title) : null))
+actions:
+  create_prediction:
+    label: Run a model
+    description: >-
+      Starts a model on Replicate with its input and gives the prediction at once - its id and status (starting).
+      Wait for a prediction follows it until it is done; a webhook address tells a waiting step or the Prediction
+      finished trigger instead, with no run held while the model works.
+    write: true
+    method: POST
+    path: /predictions
+    inputs:
+      - name: model
+        label: "The model: owner/name for an official model (google/veo-3.1), owner/name:version, or a version id"
+        required: true
+      - name: input
+        label: "The model's input, as its schema names it ({prompt, aspect_ratio, duration ...}; Get a model shows it)"
+        kind: record
+        required: true
+        description: "Pictures and other files go as https addresses, or as data: addresses of up to 256 KB."
+      - { name: webhook, label: "An https address Replicate calls when it is done (a waiting step's links.<step>, or the trigger's address)" }
+      - { name: webhook_events, label: "Which calls, with commas: start, output, logs, completed (completed alone when empty)" }
+      - { name: wait_seconds, label: "Hold the request open up to this many seconds, 1 to 60, for a quick model", kind: number }
+      - { name: cancel_after, label: "Cancel it if it is not done within this long, such as 15m (5s to 24h)" }
+    headers:
+      Prefer: '{{ If(IsBlank(input.wait_seconds), Blank(), "wait=" & input.wait_seconds) }}'
+      Cancel-After: "{{ input.cancel_after }}"
+    send:
+      version: "{{ input.model }}"
+      input: "{{ input.input }}"
+      webhook: "{{ input.webhook }}"
+      webhook_events_filter: '{{ If(IsBlank(input.webhook), Blank(), ForAll(Split(Coalesce(input.webhook_events, "completed"), ",") As e, TrimEnds(e))) }}'
+    keep_empty: [input]
+    result: &prediction >-
+      {'id': value.id, 'model': has(value.model) ? value.model : null, 'version': has(value.version) ? value.version : null,
+      'status': value.status, 'output': has(value.output) ? value.output : null, 'error': has(value.error) ? value.error : null,
+      'files': !has(value.output) || value.output == null ? []
+        : (type(value.output) == string ? (value.output.startsWith('https://') ? [value.output] : [])
+        : (type(value.output) == list ? value.output.filter(o, type(o) == string && o.startsWith('https://')) : [])),
+      'created_at': has(value.created_at) ? value.created_at : null, 'completed_at': has(value.completed_at) ? value.completed_at : null,
+      'predict_time': has(value.metrics) && value.metrics != null && has(value.metrics.predict_time) ? value.metrics.predict_time : null,
+      'web': has(value.urls) && value.urls != null && has(value.urls.web) ? value.urls.web : null}
+    output: &prediction_out { id: text, model: text, version: text, status: text, output: record, error: text, files: list, created_at: text, completed_at: text, predict_time: number, web: text }
+  get_prediction:
+    label: Get a prediction
+    description: "A prediction's status now - starting, processing, succeeded, failed, canceled or aborted - with its output and the addresses of its files once it has succeeded (kept by Replicate for an hour)."
+    method: GET
+    path: "/predictions/{{ input.id }}"
+    inputs:
+      - { name: id, label: "The prediction's id (from Run a model)", required: true }
+    result: *prediction
+    output: *prediction_out
+  wait_for_prediction:
+    label: Wait for a prediction
+    description: >-
+      Follows a prediction until it is done - succeeded, failed, canceled or aborted - reading it every 2 seconds, as
+      Replicate suggests, for at most 10 minutes; one that fails fails the step in Replicate's words. For a model that
+      takes longer, give Run a model a webhook address and wait for that call instead.
+    method: GET
+    path: "/predictions/{{ input.id }}"
+    inputs:
+      - { name: id, label: "The prediction's id (from Run a model)", required: true }
+    result: *prediction
+    then:
+      - method: GET
+        path: "/predictions/{{ input.previous.id }}"
+        until: "value.status in ['succeeded', 'failed', 'canceled', 'aborted']"
+        every: 2
+        tries: 300
+        error: "value.status == 'failed' ? (has(value.error) && value.error != null ? string(value.error) : 'the prediction failed') : null"
+        result: *prediction
+    output: *prediction_out
+  cancel_prediction:
+    label: Cancel a prediction
+    description: "Stops a prediction that is starting or processing; gives it, its status canceled."
+    write: true
+    method: POST
+    path: "/predictions/{{ input.id }}/cancel"
+    inputs:
+      - { name: id, label: "The prediction's id", required: true }
+    body: none
+    result: *prediction
+    output: *prediction_out
+  download_file:
+    label: Download a file
+    description: "One file a prediction made (one of its files, or its output when that is an address), as a file of the run to save, attach or post. Replicate keeps them for an hour."
+    method: GET
+    path: /
+    by:
+      replicate: { url: "{{ input.url }}" }
+    response: file
+    inputs:
+      - { name: url, label: "The file's address (on replicate.delivery)", required: true }
+    output: { file: text, name: text, type: text, size: number }
+  list_models:
+    label: List public models
+    description: "Public models on Replicate, the newest first unless asked otherwise, each with its owner, name, description, run count and latest version's id; up to 500."
+    method: GET
+    path: /models
+    inputs:
+      - { name: sort_by, label: "Sorted by: latest_version_created_at (the default) or model_created_at" }
+      - { name: sort_direction, label: "desc (the default) or asc" }
+    query:
+      sort_by: "{{ input.sort_by }}"
+      sort_direction: "{{ input.sort_direction }}"
+    items: >-
+      value.results.map(m, {'model': m.owner + '/' + m.name, 'owner': m.owner, 'name': m.name,
+      'description': has(m.description) ? m.description : null, 'url': has(m.url) ? m.url : null,
+      'visibility': has(m.visibility) ? m.visibility : null, 'run_count': has(m.run_count) ? m.run_count : null,
+      'is_official': has(m.is_official) ? m.is_official : null,
+      'latest_version': has(m.latest_version) && m.latest_version != null ? m.latest_version.id : null})
+    next: value.next
+    max_pages: 20
+    output: { model: text, owner: text, name: text, description: text, url: text, visibility: text, run_count: number, is_official: boolean, latest_version: text }
+  search_models:
+    label: Find models
+    description: "Models whose name, description or tags match some words (Replicate's search), the best first, each with its tags and a description of what it does."
+    method: GET
+    path: /search
+    inputs:
+      - { name: query, label: "The words, such as text to video", required: true }
+      - { name: limit, label: "At most this many, 1 to 50 (20 when empty)", kind: number }
+    query:
+      query: "{{ input.query }}"
+      limit: "{{ input.limit }}"
+    items: >-
+      value.models.map(f, {'model': f.model.owner + '/' + f.model.name, 'description': has(f.model.description) ? f.model.description : null,
+      'run_count': has(f.model.run_count) ? f.model.run_count : null,
+      'is_official': has(f.model.is_official) ? f.model.is_official : null,
+      'tags': has(f.metadata.tags) && f.metadata.tags != null ? f.metadata.tags : [],
+      'about': has(f.metadata.generated_description) ? f.metadata.generated_description : null,
+      'url': has(f.model.url) ? f.model.url : null})
+    output: { model: text, description: text, run_count: number, is_official: boolean, tags: list, about: text, url: text }
+  get_model:
+    label: Get a model
+    description: "A model by owner/name: what it is, its latest version, and the input it takes - each setting's type, default, choices and description - and the output it gives, from its schema."
+    method: GET
+    path: "/models/{{ input.model }}"
+    inputs:
+      - { name: model, label: "The model, owner/name (google/veo-3.1)", required: true }
+    result: >-
+      {'model': value.owner + '/' + value.name, 'description': has(value.description) ? value.description : null,
+      'is_official': has(value.is_official) ? value.is_official : null,
+      'latest_version': has(value.latest_version) && value.latest_version != null ? value.latest_version.id : null,
+      'input': has(value.latest_version) && value.latest_version != null && has(value.latest_version.openapi_schema.components.schemas.Input) ? value.latest_version.openapi_schema.components.schemas.Input : null,
+      'output': has(value.latest_version) && value.latest_version != null && has(value.latest_version.openapi_schema.components.schemas.Output) ? value.latest_version.openapi_schema.components.schemas.Output : null,
+      'example': has(value.default_example) && value.default_example != null ? value.default_example.input : null}
+    output: { model: text, description: text, is_official: boolean, latest_version: text, input: record, output: record, example: record }
+  get_model_version:
+    label: Get a model's version
+    description: "One version of a model: when it was made, and the input and output its schema gives."
+    method: GET
+    path: "/models/{{ input.model }}/versions/{{ input.version }}"
+    inputs:
+      - { name: model, label: "The model, owner/name", required: true }
+      - { name: version, label: "The version's id", required: true }
+    result: >-
+      {'id': value.id, 'created_at': value.created_at,
+      'input': has(value.openapi_schema.components.schemas.Input) ? value.openapi_schema.components.schemas.Input : null,
+      'output': has(value.openapi_schema.components.schemas.Output) ? value.openapi_schema.components.schemas.Output : null}
+    output: { id: text, created_at: text, input: record, output: record }
+  get_webhook_secret:
+    label: Get the webhook signing secret
+    description: "The secret Replicate signs its webhook calls with (whsec_...): what the credential's webhook signing secret holds for the trigger."
+    method: GET
+    path: /webhooks/default/secret
+    result: "{'key': value.key}"
+    output: { key: text }
+  get_account:
+    label: Get the account
+    description: "The account the token belongs to: its type, user name and name."
+    method: GET
+    path: /account
+    result: "{'type': value.type, 'username': value.username, 'name': has(value.name) ? value.name : null}"
+    output: { type: text, username: text, name: text }
+triggers:
+  prediction_finished:
+    label: A prediction finished
+    description: "Each prediction that reaches its end - succeeded, failed or canceled - when Run a model gave this trigger's address as its webhook; a run gets the prediction, its files' addresses among it."
+    inputs:
+      - { name: statuses, label: "Only these, with commas: succeeded, failed, canceled (all when empty)" }
+    webhook:
+      setup: >-
+        Give this address as the webhook of each prediction (Run a model's webhook address, with completed events), and
+        put the signing secret - what Get the webhook signing secret gives, whsec_... - in the Replicate credential's
+        webhook signing secret.
+      signature:
+        header: webhook-signature
+        time_header: webhook-timestamp
+        signed: "{header.webhook-id}.{time}.{body}"
+        encoding: base64
+        prefix: "v1,"
+        separator: " "
+        secret_encoding: base64
+        secret_prefix: whsec_
+      secret: webhook_secret
+      id: "value.id + '|' + value.status"
+      only: >-
+        has(value.status) && value.status in ['succeeded', 'failed', 'canceled', 'aborted']
+        && (input.statuses == null || input.statuses == '' || input.statuses.split(',').map(s, s.trim()).exists(s, s == value.status))
+      event: *prediction

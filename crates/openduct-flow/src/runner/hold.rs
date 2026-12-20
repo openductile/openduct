@@ -84,18 +84,26 @@ impl Runner {
     /// A claimed time while runs are held, when it is a schedule's or a poll's: a schedule's time written in the
     /// history as not run, a poll's let go. `None`: it is taken as always (a renewal goes on).
     pub(super) fn held_back(&mut self, item: Item) -> Option<Item> {
-        if !item.claimed || !self.hold.is_on() || crate::app_files::hook::renews(&self.workflow.trigger) {
+        // The trigger whose time it is: of several, the one its details name.
+        let trigger = self.workflow.started_by(&item.event.details).map(|t| &t.trigger);
+        if !item.claimed || !self.hold.is_on() || trigger.is_some_and(crate::app_files::hook::renews) {
             return Some(item);
         }
-        let scheduled = matches!(self.workflow.trigger, Trigger::Every(_) | Trigger::Calendar(_));
+        // A try of a record in CatchErr: put back, to be tried once runs go on (runner/catcherr.rs).
+        if let Some(of) = crate::catcherr::try_record(&item.event.details) {
+            let back = self.put_try_back(of);
+            self.go(async move { (item.partition, item.offset, item.key, back.await) });
+            return None;
+        }
+        let scheduled = matches!(trigger, Some(Trigger::Every(_) | Trigger::Calendar(_)));
         let (shared, topics) = (
             std::sync::Arc::clone(&self.shared),
             std::sync::Arc::clone(&self.topics),
         );
-        self.running.spawn(async move {
+        let run = self.run_id(item.partition, item.offset);
+        self.go(async move {
             let mut kept = Ok(());
             if scheduled {
-                let run = format!("{}-{}", item.partition, item.offset);
                 let due = slot_of(&item.event).map_or_else(String::new, iso);
                 let details: serde_json::Value =
                     serde_json::from_str(&item.event.details.to_json()).unwrap_or_default();

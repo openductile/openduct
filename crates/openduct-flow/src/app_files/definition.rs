@@ -58,6 +58,9 @@ struct AppFile {
     // app triggers
     #[serde(default)]
     triggers: BTreeMap<String, Json>,
+    /// The header its service takes a request's key in: see [`super::keys`].
+    #[serde(default)]
+    idempotency_key: Option<Json>,
 }
 
 #[derive(Deserialize)]
@@ -113,6 +116,9 @@ struct ActionFile {
     tries: Option<u32>,
     #[serde(default)]
     error: Option<String>,
+    /// What the step is refused with before anything is sent: an expression over its inputs (see [`super::refuse`]).
+    #[serde(default)]
+    refuse: Option<String>,
     #[serde(default)]
     by: BTreeMap<String, Json>,
     // app generator: what the step's result holds, and the tool of the app's MCP server it calls instead.
@@ -126,6 +132,12 @@ struct ActionFile {
     /// `file`: the answer is a file the run keeps (a voice note, a recording, a document).
     #[serde(default)]
     response: Option<String>,
+    /// `email`: it sends e-mail, to its inputs marked as recipients ([`crate::sending`]).
+    #[serde(default)]
+    sends: Option<String>,
+    /// Rows by column names: the header read first, the record put in its order ([`super::header_row`]).
+    #[serde(default)]
+    header_row: Option<Json>,
 }
 
 #[derive(Deserialize)]
@@ -139,6 +151,12 @@ struct InputFile {
     description: String,
     #[serde(default)]
     kind: Option<String>,
+    /// The send guard: whom it names - `phone`, `email`, `chat` or `attendees` (see [`crate::send_guard`]).
+    #[serde(default)]
+    recipient: Option<String>,
+    /// The send guard: true has the service tell the people the action names (a calendar's invitations).
+    #[serde(default)]
+    notifies: bool,
 }
 
 #[derive(Deserialize)]
@@ -156,6 +174,8 @@ struct OverrideFile {
     result: Option<String>,
     #[serde(default)]
     error: Option<String>,
+    #[serde(default)]
+    refuse: Option<String>,
 }
 
 /// An app: what it is, how a credential of it signs in, and what it can do.
@@ -185,6 +205,8 @@ pub struct AppDef {
     pub error: Option<Compiled>,
     /// What starts a workflow from the app: polls and webhooks (see [`super::triggers`]).
     pub triggers: Vec<(String, super::triggers::TriggerDef)>,
+    /// The header its service honours a request's key in, where its documentation says so ([`super::keys`]).
+    pub idempotency: Option<super::keys::KeyHeader>,
     /// Where it was read from, for messages.
     pub source: String,
 }
@@ -260,6 +282,9 @@ pub struct OAuth2 {
     pub extra: Vec<(String, String)>,
     /// How the client id and secret go to the token address: in the form (`body`) or as HTTP basic (`basic`).
     pub client_basic: bool,
+    /// The name the vendor gives the client's id where a person signs in and in the token address's form:
+    /// `client_id`, as OAuth 2.0 says, or the vendor's own (TikTok's `client_key`).
+    pub client_id_name: String,
     /// Values the vendor's callback gives beside the code, kept in the credential: (field, the callback's name).
     pub callback_fields: Vec<(String, String)>,
     /// A request made once connected (with the new token), and what of its answer is kept: (field, expression).
@@ -333,6 +358,9 @@ pub struct Action {
     /// A request that follows another, asked again until its result says the work is done.
     pub wait: Option<Wait>,
     pub error: Option<Compiled>,
+    /// The words the step is refused with before anything is sent, worked out of its inputs (a file larger than the
+    /// service takes), or null.
+    pub refuse: Option<Compiled>,
     /// What differs for a credential of one sign-in or another.
     pub by: Vec<(String, Override)>,
     /// What the step's result holds - for a list, each record - field by field, with its kind.
@@ -349,6 +377,10 @@ pub struct Action {
     pub xml: Option<bool>,
     /// Fields of a JSON body sent as an empty record when they come empty, each by its names from the top.
     pub keep_empty: Vec<Vec<String>>,
+    /// It sends e-mail to the inputs marked as recipients: sent once with `once`, never to a suppressed address.
+    pub sends_email: bool,
+    /// A row given as a record of column names, put in the order its header row has ([`super::header_row`]).
+    pub header_row: Option<Box<super::header_row::HeaderRow>>,
 }
 
 impl Action {
@@ -361,6 +393,7 @@ impl Action {
             && !self.file
             && self.wait.is_none()
             && self.then.is_empty()
+            && self.header_row.is_none()
             && self.inputs.iter().all(|i| !i.required)
     }
 }
@@ -414,6 +447,10 @@ pub struct Input {
     pub required: bool,
     pub description: String,
     pub kind: String,
+    /// The person it names, for the send guard: a phone number, an e-mail address, a chat, a calendar's attendees.
+    pub recipient: Option<crate::send_guard::Kind>,
+    /// It has the service tell the people named (a calendar's invitations): the send guard turns it off.
+    pub notifies: bool,
 }
 
 /// What an action does differently for one sign-in.
@@ -425,6 +462,7 @@ pub struct Override {
     pub headers: Vec<(String, Template)>,
     pub result: Option<Compiled>,
     pub error: Option<Compiled>,
+    pub refuse: Option<Compiled>,
 }
 
 pub(super) fn named(name: &str) -> bool {
@@ -612,7 +650,9 @@ impl AppDef {
                 "check: {c} is not an action that reads and needs nothing given"
             )));
         }
+        let idempotency = super::keys::KeyHeader::read(file.idempotency_key.as_ref(), &at(""), &actions)?;
         Ok(Self {
+            idempotency,
             id: file.app,
             name: file.name,
             category: file.category,
@@ -736,12 +776,24 @@ fn inputs_from(files: Vec<InputFile>, at: &str) -> Result<Vec<Input>, String> {
                 i.name
             ));
         }
+        let recipient = match i.recipient.as_deref() {
+            None => None,
+            Some(r) => Some(crate::send_guard::Kind::read(r).ok_or_else(|| {
+                format!(
+                    "{at}.inputs.{}: recipient is {}",
+                    i.name,
+                    crate::send_guard::recipients::KINDS
+                )
+            })?),
+        };
         inputs.push(Input {
             name: i.name,
             label: i.label,
             required: i.required,
             description: i.description,
             kind,
+            recipient,
+            notifies: i.notifies,
         });
     }
     Ok(inputs)
@@ -775,6 +827,37 @@ fn action(a: ActionFile, at: &str, sign_ins: &[String], format: Format) -> Resul
         ));
     }
     let inputs = inputs_from(a.inputs, at)?;
+    if a.header_row.is_some() && (a.items.is_some() || !a.then.is_empty() || a.mcp.is_some()) {
+        return Err(format!(
+            "{at}.header_row: for an action of one request, not a list's pages or then:"
+        ));
+    }
+    let header_row = super::header_row::read(
+        a.header_row.as_ref(),
+        at,
+        (&a.label, a.write),
+        &inputs,
+        sign_ins,
+        format,
+    )?;
+    let sends_email = match a.sends.as_deref() {
+        None => false,
+        Some("email")
+            if a.write
+                && inputs
+                    .iter()
+                    .any(|i| i.recipient == Some(crate::send_guard::Kind::Email)) =>
+        {
+            true
+        }
+        Some("email") => {
+            return Err(format!(
+                "{at}.sends: an action that sends e-mail is a write, with its recipients' inputs marked \
+                 recipient: email"
+            ));
+        }
+        Some(other) => return Err(format!("{at}.sends: email, not {other:?}")),
+    };
     let max_pages = a.max_pages.unwrap_or(PAGES);
     if max_pages == 0 || max_pages > MOST_PAGES {
         return Err(format!("{at}.max_pages: 1 to {MOST_PAGES}"));
@@ -831,6 +914,7 @@ fn action(a: ActionFile, at: &str, sign_ins: &[String], format: Format) -> Resul
                 headers: templates(&o.headers, &format!("{here}.headers"), format)?,
                 result: expression(o.result.as_ref(), &format!("{here}.result"))?,
                 error: expression(o.error.as_ref(), &format!("{here}.error"))?,
+                refuse: expression(o.refuse.as_ref(), &format!("{here}.refuse"))?,
             },
         ));
     }
@@ -868,6 +952,7 @@ fn action(a: ActionFile, at: &str, sign_ins: &[String], format: Format) -> Resul
         timeout: std::time::Duration::from_secs(timeout),
         wait,
         error: expression(a.error.as_ref(), &format!("{at}.error"))?,
+        refuse: expression(a.refuse.as_ref(), &format!("{at}.refuse"))?,
         by,
         output: super::quality::output_of(a.output.as_ref(), at)?, // app generator
         mcp: a.mcp,
@@ -875,6 +960,8 @@ fn action(a: ActionFile, at: &str, sign_ins: &[String], format: Format) -> Resul
         file,
         xml,
         keep_empty: Vec::new(),
+        sends_email,
+        header_row: header_row.map(Box::new),
     };
     super::reads::action(&action, at)?;
     let keep_empty = super::body::keep_empty(&a.keep_empty, &action, &format!("{at}.keep_empty"))?;

@@ -1,0 +1,47 @@
+format: 2
+name: "Order piece: send the confirmation"
+description: >-
+  One piece of "An order in pieces: paid, stocked and confirmed, in one run", which calls it with "Run a workflow":
+  the customer's order confirmation, sent with Resend once the payment is taken and the stock written - each line,
+  the total and the payment's reference. Its tries are its own (three, a minute apart at most), and each try, and each
+  Run again of the order, carries the same idempotency key, made from the order number: Resend sends the e-mail once
+  and answers a repeat within 24 hours with the first. It answers with the e-mail's id. Nothing is sent to a model.
+  Needs: a Resend credential called resend, and an address on a domain your Resend account has confirmed.
+category: E-commerce
+trigger: manual
+# What a test runs on: what the order workflow gives it.
+sample:
+  order: A-1042
+  email: buyer@greenleaf-cafe.example
+  name: Greenleaf Cafe
+  total: 100.8
+  currency: eur
+  payment: pi_3QfB0c2eZvKYlo2C
+  lines:
+    - { sku: POT-TERRA-20, name: "Terracotta pot, 20 cm", qty: 12, price: 6.5 }
+    - { sku: SAUCER-20, name: "Saucer, 20 cm", qty: 12, price: 1.9 }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: who it comes from (an address on a domain confirmed in Resend).
+      from: '{{ "Orders <orders@pots.example>" }}'
+  - name: sent
+    resend:
+      action: create_email
+      credential: resend
+      # The same for every try of this order, so the customer gets one e-mail.
+      idempotency_key: '{{ "order-" & value.order & "-confirmation" }}'
+      from: "{{ steps.settings.from }}"
+      to: "{{ value.email }}"
+      subject: '{{ "Your order " & value.order & " is confirmed" }}'
+      text: >-
+        {{ "Hello " & value.name & "," & Char(10) & Char(10) & "Thank you for your order " & value.order & ". It is paid and
+        on its way to being packed:" & Char(10) & Char(10) &
+        Concat(value.lines, qty & " x " & name & " - " & Text(qty * price, "#,##0.00"), Char(10)) & Char(10) & Char(10) &
+        "Total: " & Text(value.total, "#,##0.00") & " " & Upper(value.currency) & Char(10) & "Payment reference: " & value.payment }}
+    retry: { attempts: 3, wait: 20s }
+  # What the order workflow reads as steps.confirmation.result.
+  - name: confirmation
+    set:
+      order: "{{ value.order }}"
+      email_id: "{{ steps.sent.id }}"

@@ -1,0 +1,120 @@
+format: 2
+name: Requests from email, Slack and a web form, kept in one list
+description: >-
+  People ask for help three ways - an email to the support inbox, a message in a Slack channel, a form on a web page -
+  and each request is put into one shape, whichever way it came: who sent it, how to answer them, what it is about and
+  what they wrote, and the way it came. Each gets a request id and the time it came in, is kept in the requests table,
+  and is handed on to the requests.new topic, where the workflows that answer, sort or count requests read it - one
+  list for all three. The workflow has three triggers, one for each way in; its runs say which started them
+  (trigger.name: mail, slack or web_form), and the first step maps each to the one shape. Needs: a Gmail credential
+  called gmail; a Slack credential called slack, with its app's signing secret, and the workflow's Slack address as the
+  app's Request URL (Event Subscriptions, the bot event message.channels); and a data table called requests with the
+  columns request_id, received_at (datetime), came_by, sender, reply_to, subject and text.
+category: Support
+triggers:
+  # An email to the inbox: asked for every two minutes.
+  - name: mail
+    gmail: { when: new_email, credential: gmail, q: "in:inbox -category:promotions -category:social", every: 2m }
+    # What a test of it runs on: an email as this trigger gives it.
+    sample:
+      id: 18c9a7d2e4b1f003
+      thread_id: 18c9a7d2e4b1f003
+      from: Lena Fischer <lena.fischer@example.com>
+      to: support@example.com
+      subject: The invoice address on order 4417 is wrong
+      date: "Mon, 14 Dec 2026 09:12:00 +0100"
+      snippet: Hello, the invoice for order 4417 went to our old address. Could you send it again to Hafenstrasse 12?
+      labels: [INBOX, UNREAD]
+  # A message in a channel the Slack app is in: Slack sends it as it is posted.
+  - name: slack
+    slack: { when: message, credential: slack }
+    # What a test of it runs on: a message as Slack sends it.
+    sample:
+      type: message
+      channel: C024BE91L
+      channel_type: channel
+      user: U024BE7LH
+      text: The booking page shows no free times for next week - is something broken?
+      ts: "1797240000.000200"
+  # A form on a web page: its page is the form's address.
+  - name: web_form
+    form:
+      title: Ask for help
+      description: Say what you need. An answer comes by email.
+      fields:
+        - { name: name, label: Your name, type: text, required: true, max_length: 100 }
+        - { name: email, label: Your email, type: email, required: true }
+        - { name: topic, label: What it is about, type: dropdown, required: true, options: [An order, A booking, An invoice, Something else] }
+        - { name: message, label: Your message, type: long_text, required: true, max_length: 5000 }
+      thanks: Thank you - your request is in, and an answer comes by email.
+      rate_limit: 5
+    # What a test of it runs on: an answer to the form.
+    sample:
+      name: Omar Haddad
+      email: omar.haddad@example.com
+      topic: A booking
+      message: I booked a table for six on Friday and need to make it eight. Is that possible?
+steps:
+  # Each way in, mapped to one shape: who sent it, how to answer them, what it is about, and what they wrote.
+  - name: came
+    switch:
+      cases:
+        - label: email
+          when: '{{ trigger.name = "mail" }}'
+          steps:
+            - name: by_mail
+              set:
+                sender: "{{ value.from }}"
+                reply_to: '{{ Trim(regex_replace(value.from, "^.*<|>.*$", "")) }}'
+                subject: "{{ value.subject }}"
+                text: "{{ value.snippet }}"
+        - label: slack
+          when: '{{ trigger.name = "slack" }}'
+          steps:
+            # Messages from people only: not a bot's, not an edit or a join.
+            - where: '{{ And(IsBlank(value.bot_id), IsBlank(value.subtype), Len(Trim(value.text)) > 0) }}'
+            - name: by_slack
+              set:
+                sender: "{{ value.user }}"
+                reply_to: "{{ value.channel }}"
+                subject: '{{ Left(value.text, 80) }}'
+                text: "{{ value.text }}"
+      default:
+        - name: by_form
+          set:
+            sender: "{{ value.name }}"
+            reply_to: "{{ value.email }}"
+            subject: "{{ value.topic }}"
+            text: "{{ value.message }}"
+  - name: one
+    merge:
+      of: ["{{ steps.by_mail }}", "{{ steps.by_slack }}", "{{ steps.by_form }}"]
+      mode: choose
+  # The request: its id and when it came in, with the way it came.
+  - name: request
+    set:
+      request_id: '{{ "REQ-" & Upper(Left(Substitute(uuid(), "-", ""), 10)) }}'
+      received_at: "{{ Now() }}"
+      came_by: "{{ trigger.name }}"
+      sender: "{{ steps.one.sender }}"
+      reply_to: "{{ steps.one.reply_to }}"
+      subject: "{{ steps.one.subject }}"
+      text: '{{ Left(steps.one.text, 5000) }}'
+  - name: kept
+    table:
+      name: requests
+      action: insert
+      row:
+        request_id: "{{ steps.request.request_id }}"
+        received_at: "{{ steps.request.received_at }}"
+        came_by: "{{ steps.request.came_by }}"
+        sender: "{{ steps.request.sender }}"
+        reply_to: "{{ steps.request.reply_to }}"
+        subject: "{{ steps.request.subject }}"
+        text: "{{ steps.request.text }}"
+  # Handed on: the workflows that answer, sort or count requests read the requests.new topic.
+  - name: handed_on
+    topic:
+      name: requests.new
+      key: "{{ steps.request.request_id }}"
+      value: "{{ steps.request }}"

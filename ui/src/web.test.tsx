@@ -43,6 +43,9 @@ describe("web", () => {
     );
     expect(summaryOf("web", { web: { action: "crawl", url: "https://docs.example/", depth: 2 } })).toBe("crawl docs.example/ (depth 2, 10 pages)");
     expect(summaryOf("web", { web: { action: "fetch", from: "steps.get.body" } })).toBe("fetch the page in steps.get.body");
+    expect(summaryOf("web", { web: { action: "tables", url: "https://example.com/rates" } })).toBe("a table of example.com/rates");
+    expect(summaryOf("web", { web: { action: "tables", url: "https://example.com/rates", table: 2 } })).toBe("table 2 of example.com/rates");
+    expect(summaryOf("web", { web: { action: "tables", url: "https://example.com/rates", table: "all" } })).toBe("the tables of example.com/rates");
     expect(triggerSummary({ feed: { url: "https://example.com/feed.xml" } }).line).toBe("a new item in the feed example.com/feed.xml");
   });
 
@@ -54,6 +57,12 @@ describe("web", () => {
     });
     expect(webFor("select", { action: "fetch", url: "u", format: "text" })).toEqual({ action: "select", url: "u", fields: { title: "h1" } });
     expect(webFor("sitemap", { action: "fetch", from: "value.html" })).toEqual({ action: "sitemap", url: "" });
+    expect(webFor("tables", { action: "fetch", url: "u", format: "text", within: "#rates", links: false })).toEqual({
+      action: "tables",
+      url: "u",
+      within: "#rates",
+      links: false,
+    });
   });
 
   it("the form changes the action, the fields picked and how a crawl goes", () => {

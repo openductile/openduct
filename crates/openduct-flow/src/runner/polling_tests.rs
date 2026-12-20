@@ -113,7 +113,7 @@ fn started_by_gmail() -> Workflow {
 #[tokio::test]
 async fn the_newest_email_is_read_in_full_and_shaped_as_a_poll_shapes_it() {
     let gmail = Gmail::with(vec![mail("m3", "Shipped"), mail("m2", "Ordered")]);
-    let Newest::Found { value, details } = newest(&started_by_gmail(), &gmail).await.unwrap() else {
+    let Newest::Found { value, details } = newest(&started_by_gmail(), None, &gmail).await.unwrap() else {
         panic!("the newest email was not found")
     };
     // One list, the newest page only, and the newest email read in full: nothing else asked, nothing written.
@@ -155,7 +155,10 @@ async fn the_newest_email_is_read_in_full_and_shaped_as_a_poll_shapes_it() {
 #[tokio::test]
 async fn an_empty_list_finds_nothing_and_another_trigger_is_not_polled() {
     let empty = Gmail::with(Vec::new());
-    assert_eq!(newest(&started_by_gmail(), &empty).await, Ok(Newest::Nothing));
+    assert_eq!(
+        newest(&started_by_gmail(), None, &empty).await,
+        Ok(Newest::Nothing)
+    );
     assert_eq!(empty.asked.lock().unwrap().len(), 1, "nothing to read in full");
 
     let untouched = Gmail::with(vec![mail("m1", "Hello")]);
@@ -166,7 +169,7 @@ async fn an_empty_list_finds_nothing_and_another_trigger_is_not_polled() {
     ] {
         let other = Workflow::parse(&format!("name: Other\ntrigger: {trigger}\n")).unwrap();
         assert_eq!(
-            newest(&other, &untouched).await,
+            newest(&other, None, &untouched).await,
             Ok(Newest::NotPolled),
             "{trigger}"
         );
@@ -178,7 +181,7 @@ async fn an_empty_list_finds_nothing_and_another_trigger_is_not_polled() {
 async fn a_credential_of_another_app_is_refused_before_anything_is_asked() {
     let mut gmail = Gmail::with(vec![mail("m1", "Hello")]);
     gmail.kind = "slack";
-    let refused = newest(&started_by_gmail(), &gmail).await.unwrap_err();
+    let refused = newest(&started_by_gmail(), None, &gmail).await.unwrap_err();
     assert!(
         refused.starts_with("mail is a slack credential: Gmail takes gmail"),
         "{refused}"
@@ -197,10 +200,10 @@ fn started_by(trigger: &str) -> Workflow {
 #[test]
 fn a_trigger_looks_elsewhere_when_its_search_or_account_changes_not_its_pace() {
     use super::watching;
-    let at = |t: &str| watching(&started_by(t).trigger);
+    let at = |t: &str| watching(&started_by(t).triggers[0].trigger);
     let inbox = at("gmail: { when: new_email, credential: mail, q: \"in:inbox\", every: 1m }");
     assert_eq!(inbox.len(), 64, "a hash");
-    assert_eq!(inbox, watching(&started_by_gmail().trigger));
+    assert_eq!(inbox, watching(&started_by_gmail().triggers[0].trigger));
     // How often it asks, and how many it takes, change nothing of what it looks at.
     assert_eq!(
         inbox,
@@ -227,7 +230,7 @@ fn a_trigger_looks_elsewhere_when_its_search_or_account_changes_not_its_pace() {
         at("feed: { url: \"https://other.example/rss\", every: 10m }")
     );
     // A trigger that is not polled looks at nothing.
-    assert_eq!(watching(&started_by("manual: {}").trigger), "");
+    assert_eq!(watching(&started_by("manual: {}").triggers[0].trigger), "");
 }
 
 #[test]
@@ -261,7 +264,7 @@ fn what_was_seen_elsewhere_makes_the_next_poll_a_first_one_at_the_same_time() {
 #[test]
 fn the_record_of_what_was_seen_says_what_the_trigger_looked_at() {
     use crate::app_files::poll::Seen;
-    let record = super::seen_record(&Seen::default(), "label");
+    let record = super::seen_record(&Seen::default(), None, "label");
     let kept: Json = serde_json::from_slice(record.value.as_deref().unwrap()).unwrap();
     assert_eq!(kept["seen"]["watching"], "label");
     let read: Seen = serde_json::from_value(kept["seen"].clone()).unwrap();
@@ -269,4 +272,39 @@ fn the_record_of_what_was_seen_says_what_the_trigger_looked_at() {
     // An older record, with no such field, reads as "".
     let older: Seen = serde_json::from_value(json!({ "cursor": null, "items": [], "slot": 5 })).unwrap();
     assert_eq!(older.watching, "");
+}
+
+#[test]
+fn each_of_several_triggers_keeps_what_its_polls_saw_under_its_own_name() {
+    use crate::app_files::poll::Seen;
+    let one = super::seen_record(&Seen::default(), None, "label");
+    let named = super::seen_record(&Seen::default(), Some("mail"), "label");
+    assert_eq!(
+        one.key.as_deref(),
+        Some(&b"poll/seen"[..]),
+        "a workflow's one trigger: as always"
+    );
+    assert_eq!(named.key.as_deref(), Some(&b"poll/seen/mail"[..]));
+    let record = |key: &'static [u8]| kafka_protocol::records::Record {
+        transactional: false,
+        control: false,
+        delete_horizon: false,
+        partition_leader_epoch: 0,
+        producer_id: -1,
+        producer_epoch: -1,
+        timestamp_type: kafka_protocol::records::TimestampType::Creation,
+        offset: 0,
+        sequence: 0,
+        timestamp: 0,
+        key: Some(bytes::Bytes::from_static(key)),
+        value: None,
+        headers: Default::default(),
+    };
+    assert!(super::is_seen(&record(b"poll/seen")));
+    assert!(super::is_seen(&record(b"poll/seen/mail")));
+    assert!(
+        !super::is_seen(&record(b"poll/seenery")),
+        "only the key, or the key and a name"
+    );
+    assert!(!super::is_seen(&record(b"schedule/1000")));
 }

@@ -1,0 +1,123 @@
+format: 2
+name: A document dropped in a Drive folder made into a slide deck in Gamma, with a PowerPoint copy
+description: >-
+  Drop a plan, a proposal, a report or meeting notes into a Google Drive folder - a Google Doc, a Word document, a
+  PDF or a text file - and Gamma turns it into a presentation of about ten slides in your theme, in the tone and for
+  the audience you set once. The PowerPoint copy is saved in a Drive folder of your choice, and you get an e-mail with
+  both: the deck in Gamma to edit and present from, and the .pptx to send or open in PowerPoint, Keynote or Google
+  Slides. A file Gamma cannot draft from - an image, a spreadsheet, an empty document, a scan with no text - is passed
+  by, and a draft that fails says why. The document's text goes to Gamma, which drafts the deck; no other model reads
+  it. Needs: a Google Drive credential called google_drive, a Gamma credential called gamma (an API key; drafts spend
+  Gamma credits), and a Gmail sign-in called gmail.
+category: AI
+trigger:
+  google_drive: { when: new_file, credential: google_drive, folder_id: 1AbCdEfDecksInbox000000000 }
+# What a test runs on: a file as the trigger gives it.
+sample:
+  id: 1x2y3zDocExample0000000000
+  name: Spring launch plan.docx
+  mimeType: application/vnd.openxmlformats-officedocument.wordprocessingml.document
+  webViewLink: https://drive.google.com/file/d/1x2y3zDocExample0000000000/view
+steps:
+  - name: settings
+    set:
+      # Change these to your own: about how many slides, the tone and audience, your Gamma theme (List themes gives
+      # its id; empty for Gamma's), the Drive folder the PowerPoint goes in (its id), and who gets the e-mail.
+      slides: '{{ 10 }}'
+      instructions: '{{ "For our team and partners. Clear and friendly; one idea per slide; keep the document''s numbers exactly as they are." }}'
+      theme_id: '{{ "" }}'
+      out_folder_id: '{{ "1AbCdEfDecksDone0000000000" }}'
+      to: '{{ "you@example.com" }}'
+  - name: kind
+    set:
+      google_doc: '{{ value.mimeType = "application/vnd.google-apps.document" }}'
+      readable: >-
+        {{ Or(value.mimeType = "application/vnd.google-apps.document",
+              value.mimeType in ["application/vnd.openxmlformats-officedocument.wordprocessingml.document", "application/pdf",
+                                 "text/plain", "text/markdown", "application/rtf", "text/rtf"]) }}
+      title: '{{ Trim(regex_replace(value.name, "\.[A-Za-z0-9]{1,5}$", "")) }}'
+  - where: "{{ steps.kind.readable }}"
+  - name: fetched
+    if:
+      when: "{{ steps.kind.google_doc }}"
+      then:
+        - name: exported
+          google_drive: { action: export_file, credential: google_drive, file_id: "{{ value.id }}", type: text/plain }
+          retry: { attempts: 3, wait: 30s }
+      else:
+        - name: downloaded
+          google_drive: { action: download_file, credential: google_drive, file_id: "{{ value.id }}" }
+          retry: { attempts: 3, wait: 30s }
+  - name: document
+    extract_file:
+      file: "{{ Coalesce(steps.exported, steps.downloaded) }}"
+    # A protected PDF, or one that is a scan: no text, so the next step passes the file by.
+    on_error: continue
+  - where: "{{ Len(Trim(Coalesce(steps.document.text, \"\"))) > 200 }}"
+  - name: deck
+    gamma:
+      action: create_generation
+      credential: gamma
+      format: presentation
+      title: "{{ steps.kind.title }}"
+      prompt: '{{ "Make a presentation from this document." & Char(10) & Char(10) & Left(steps.document.text, 40000) }}'
+      num_cards: "{{ steps.settings.slides }}"
+      instructions: "{{ steps.settings.instructions }}"
+      theme_id: '{{ If(IsBlank(steps.settings.theme_id), Blank(), steps.settings.theme_id) }}'
+      export_as: pptx
+    retry: { attempts: 3, wait: 30s }
+  # A deck takes a minute or two: look every 30 seconds, for up to ten minutes.
+  - name: checks
+    for_each:
+      items: "{{ Sequence(20) }}"
+      steps:
+        - name: pause
+          wait: 30s
+        - name: draft
+          gamma: { action: get_generation, credential: gamma, generation_id: "{{ steps.deck.generationId }}" }
+          retry: { attempts: 3, wait: 15s }
+        - name: finished
+          if:
+            when: '{{ steps.draft.status in ["completed", "failed"] }}'
+            then:
+              - stop: {}
+  - name: final
+    gamma: { action: get_generation, credential: gamma, generation_id: "{{ steps.deck.generationId }}" }
+    retry: { attempts: 3, wait: 15s }
+  - name: made
+    if:
+      when: '{{ And(steps.final.status = "completed", Not(IsBlank(steps.final.exportUrl))) }}'
+      then:
+        - name: pptx
+          http:
+            url: "{{ steps.final.exportUrl }}"
+            response: file
+            timeout: 2m
+            fail_on_status: true
+            # What a test reads instead of the PowerPoint.
+            sample: "PowerPoint file"
+          retry: { attempts: 3, wait: 30s }
+        - name: saved
+          google_drive:
+            action: upload_file
+            credential: google_drive
+            file: "{{ steps.pptx.body }}"
+            name: '{{ regex_replace(steps.kind.title, "[/\\:*?<>|]+", " ") & ".pptx" }}'
+            folder_id: "{{ steps.settings.out_folder_id }}"
+          retry: { attempts: 3, wait: 30s }
+  - name: email
+    gmail:
+      action: send_email
+      credential: gmail
+      to: "{{ steps.settings.to }}"
+      subject: >-
+        {{ If(steps.final.status = "completed", "Slides ready: ", "Slides not drafted: ") & steps.kind.title }}
+      text: >-
+        {{ If(steps.final.status = "completed",
+             "Gamma drafted a deck from """ & value.name & """, ready to check and edit:" & Char(10) & Coalesce(steps.final.gamma.gammaUrl, "(in your Gamma workspace)") &
+             If(IsBlank(steps.saved.webViewLink), "", Char(10) & Char(10) & "The PowerPoint copy, in Drive:" & Char(10) & steps.saved.webViewLink) &
+             If(IsBlank(steps.final.result.summary), "", Char(10) & Char(10) & steps.final.result.summary),
+             If(steps.final.status = "failed",
+               "Gamma could not draft a deck from """ & value.name & """: " & Coalesce(steps.final.error.message, "no reason given") & ".",
+               "Gamma is still drafting the deck from """ & value.name & """; it will be in your Gamma workspace shortly, without the PowerPoint copy in Drive.")) }}
+    retry: { attempts: 3, wait: 30s }

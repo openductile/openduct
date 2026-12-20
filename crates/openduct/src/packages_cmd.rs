@@ -67,17 +67,19 @@ fn named_paths(value: &str, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// What a step may never read: the data folder, and every file or folder this program was given by a setting that
-/// names one (TLS keys and certificates, token, password and credentials files, the cluster secret, the log
-/// folder, the folders storage steps reach) - on the command line or as an OPENDUCT_* variable.
-pub(crate) fn private_paths(data_dir: &Path) -> Vec<PathBuf> {
+/// What a step may never read: the workspace and the data folder (`kept`), and every file or folder this program was
+/// given by a setting that names one (TLS keys and certificates, token, password and credentials files, the cluster
+/// secret, the log folder, the folders storage steps reach) - on the command line or as an OPENDUCT_* variable.
+pub(crate) fn private_paths(kept: &[PathBuf]) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    // The data folder even before the broker makes it.
-    out.extend(
-        std::fs::canonicalize(data_dir)
-            .or_else(|_| std::path::absolute(data_dir))
-            .ok(),
-    );
+    // The folders even before they are made.
+    for path in kept {
+        out.extend(
+            std::fs::canonicalize(path)
+                .or_else(|_| std::path::absolute(path))
+                .ok(),
+        );
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     for (i, arg) in args.iter().enumerate() {
         let Some(flag) = arg.strip_prefix("--") else {
@@ -190,24 +192,29 @@ pub(crate) enum PackagesCommand {
 
 #[derive(Debug, Clone, Args)]
 pub(crate) struct Place {
-    /// OpenDuct's data folder: environments are kept in its `packages` folder.
-    #[arg(long, env = "OPENDUCT_DATA_DIR", default_value = "openduct-data")]
-    data_dir: PathBuf,
+    /// The installation: environments are kept in its log's `packages` folder.
+    #[command(flatten)]
+    place: crate::workspace::Where,
     #[command(flatten)]
     runtimes: RuntimeArgs,
 }
 
 impl Place {
+    fn layout(&self) -> Result<crate::workspace::Layout, String> {
+        crate::workspace::resolve(&self.place, crate::workspace::Purpose::Use)
+    }
+
     async fn runtimes(&self) -> Result<Arc<Runtimes>, String> {
         self.runtimes.check()?;
+        let layout = self.layout()?;
         let settings = self
             .runtimes
-            .settings(Some(&self.data_dir), private_paths(&self.data_dir))?;
+            .settings(Some(&layout.data), private_paths(&layout.private()))?;
         Ok(Arc::new(Runtimes::discover(settings).await))
     }
 
-    fn root(&self) -> PathBuf {
-        self.data_dir.join("packages")
+    fn root(&self) -> Result<PathBuf, String> {
+        Ok(self.layout()?.packages())
     }
 }
 
@@ -266,7 +273,7 @@ pub(crate) async fn command(command: PackagesCommand) -> Result<(), String> {
             let runtimes = place.runtimes().await?;
             let all = runtimes.all_installed();
             if all.is_empty() {
-                println!("no packages are installed in {}", place.root().display());
+                println!("no packages are installed in {}", place.root()?.display());
             }
             for env in all {
                 let text = |k: &str| {
@@ -305,7 +312,7 @@ pub(crate) async fn command(command: PackagesCommand) -> Result<(), String> {
             if id.is_empty() || !id.chars().all(|c| c.is_ascii_hexdigit()) {
                 return Err("an environment's id, as `openduct packages list` shows it".to_owned());
             }
-            let root = place.root();
+            let root = place.root()?;
             let mut gone = false;
             for path in [root.join("python").join(&id), root.join("node").join(&id)] {
                 gone |= std::fs::remove_dir_all(&path).is_ok();

@@ -1,0 +1,150 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Guru: written by hand from Guru's developer documentation (developer.getguru.com; each operation's page with
+# its OpenAPI definition), read 2026-12-19: Overview (basic authentication: a user's email address with a user
+# token, or a collection's id with a read-only collection token; the root https://api.getguru.com/api/v1/),
+# Pagination (a Link header with rel="next-page" naming the next page's whole address; none on the last page),
+# Listing Cards and Search for cards (GET /search/query: searchTerms, q in Guru Query Language, maxResults up
+# to 50, sortField, sortOrder; a list of cards), Get card (GET /cards/{cardId}/extended), Create card (POST
+# /cards/extended: content and preferredPhrase required; shareStatus TEAM to share it, PRIVATE when left out),
+# Update card (PUT /cards/{cardId}/extended: content and title required again; tags left out are removed;
+# shareStatus left out makes it private), List collections (GET /collections), List folders (GET /folders: up
+# to 110 a page; search, collection) and Get folder (GET /folders/{folderId}). Boards are folders now: the
+# reference has no board operations. It shows no body for a refusal. Labels and descriptions are our own words.
+format: 2
+app: guru
+name: Guru
+category: productivity
+description: "Knowledge cards in Guru: cards searched, read, added and changed, and folders and collections listed."
+docs: https://developer.getguru.com/reference/authentication
+hosts: [api.getguru.com]
+base_url: https://api.getguru.com/api/v1
+sign_in:
+  - id: guru
+    label: An email address and API token
+    fields:
+      - { name: email, label: "The email address of the Guru user the token is for (a collection's id, with a collection token)" }
+      - { name: api_token, label: "The API token (Guru: Settings, API Access)", secret: true }
+    basic: { username: "{{ credential.email }}", password: "{{ credential.api_token }}" }
+# The reference shows no body for a refusal: what the answer holds, if it holds any words.
+error: >-
+  status < 400 || type(value) != map ? null
+  : (has(value.description) ? string(value.description)
+  : (has(value.message) ? string(value.message)
+  : (has(value.error) ? string(value.error) : null)))
+check: list_collections
+actions:
+  search_cards:
+    label: Search cards
+    description: >-
+      Knowledge cards whose title or content hold the search words, or that fit a filter in Guru Query
+      Language, each with its title, content, collection, owner, whether it is trusted and when it was last
+      verified and changed.
+    method: GET
+    path: /search/query
+    inputs:
+      - { name: query, label: "Search words" }
+      - { name: filter, label: "A filter in Guru Query Language, such as lastModified < 7_days_ago" }
+      - { name: sort_field, label: "Sort by: lastModified (the default), dateCreated, title, popularity, viewCount, lastVerified, ..." }
+      - { name: sort_order, label: "ASC or DESC" }
+    query:
+      searchTerms: "{{ input.query }}"
+      q: "{{ input.filter }}"
+      sortField: "{{ input.sort_field }}"
+      sortOrder: "{{ input.sort_order }}"
+      maxResults: "50"
+    items: "type(value) == list ? value : []"
+    # The documentation writes the address with a space inside the brackets; it is asked without them.
+    next: &next "'next-page' in links ? links['next-page'].trim() : null"
+    max_pages: 5
+    output: &card { id: text, preferredPhrase: text, content: text, slug: text, collection: record, boards: list, tags: list, owner: record, shareStatus: text, verificationState: text, verificationInterval: number, verifiers: list, lastVerified: text, lastVerifiedBy: record, nextVerificationDate: text, dateCreated: text, lastModified: text, lastModifiedBy: record, version: number, archived: boolean }
+  get_card:
+    label: Look up a card
+    description: One card by its id, with its title, content, collection, folders, tags, owner, verifiers, whether it is trusted and when it is next due for verification.
+    method: GET
+    path: "/cards/{{ input.card_id }}/extended"
+    inputs:
+      - { name: card_id, label: "The card's id", required: true }
+    output: *card
+  create_card:
+    label: Add a card
+    description: A new knowledge card with a title and content, in a collection and in folders if you say, shared with the team unless you say otherwise.
+    write: true
+    method: POST
+    path: /cards/extended
+    inputs:
+      - { name: title, label: "The card's title", required: true }
+      - { name: content, label: "The card's content (HTML)", required: true }
+      - { name: collection_id, label: "The collection it goes in (its id)" }
+      - { name: folder_ids, label: "The folders it goes in (their ids)", kind: list }
+      - { name: share_status, label: "Who sees it: TEAM (the default), PRIVATE (only you) or PUBLIC" }
+      - { name: tags, label: "Tags, each a record with the tag's id", kind: list }
+      - { name: verification_interval, label: "Verify it every this many days", kind: number }
+    send:
+      preferredPhrase: "{{ input.title }}"
+      content: "{{ input.content }}"
+      collection: { id: "{{ input.collection_id }}" }
+      folderIds: "{{ input.folder_ids }}"
+      shareStatus: '{{ If(IsBlank(input.share_status), "TEAM", input.share_status) }}'
+      tags: "{{ input.tags }}"
+      verificationInterval: "{{ input.verification_interval }}"
+    output: *card
+  update_card:
+    label: Change a card
+    description: >-
+      A card written again: Guru wants the title and the content each time, sets who sees it from what you
+      say, and removes every tag you do not give again. Look the card up first and give back what should stay.
+    write: true
+    method: PUT
+    path: "/cards/{{ input.card_id }}/extended"
+    inputs:
+      - { name: card_id, label: "The card's id", required: true }
+      - { name: title, label: "The title", required: true }
+      - { name: content, label: "The content (HTML)", required: true }
+      - { name: share_status, label: "Who sees it: TEAM, PRIVATE (only the owner) or PUBLIC", required: true }
+      - { name: tags, label: "Its tags, each a record with the tag's id (left out, the card's tags are removed)", kind: list }
+      - { name: verification_interval, label: "Verify it every this many days", kind: number }
+      - { name: notify, label: "Tell the people who follow the card", kind: boolean }
+    query: { notify: "{{ input.notify }}" }
+    send:
+      preferredPhrase: "{{ input.title }}"
+      content: "{{ input.content }}"
+      shareStatus: "{{ input.share_status }}"
+      tags: "{{ input.tags }}"
+      verificationInterval: "{{ input.verification_interval }}"
+    output: *card
+  list_folders:
+    label: List folders
+    description: The folders you can see, each with its title, description, collection and how many cards it holds - all of them, a collection's, or those matching a search.
+    method: GET
+    path: /folders
+    inputs:
+      - { name: collection_id, label: "Only folders of this collection (its id)" }
+      - { name: search, label: "Only folders matching these words" }
+    query:
+      collection: "{{ input.collection_id }}"
+      search: "{{ input.search }}"
+    items: "type(value) == list ? value : []"
+    next: *next
+    max_pages: 10
+    output: &folder { id: text, title: text, description: text, slug: text, home: boolean, collection: record, numberOfFacts: number, lastModified: text, lastModifiedBy: record, groupsSharedWith: list, favorited: boolean }
+  get_folder:
+    label: Look up a folder
+    description: One folder by its id, with its title, description, collection and how many cards it holds.
+    method: GET
+    path: "/folders/{{ input.folder_id }}"
+    inputs:
+      - { name: folder_id, label: "The folder's id", required: true }
+    output: *folder
+  list_collections:
+    label: List collections
+    description: The collections you can see, each with its name, description, colour, how many cards it has and whether it is read-only.
+    method: GET
+    path: /collections
+    inputs:
+      - { name: search, label: "Only collections matching these words" }
+    query: { search: "{{ input.search }}" }
+    items: "type(value) == list ? value : []"
+    next: *next
+    max_pages: 5
+    output: { id: text, name: text, description: text, color: text, slug: text, collectionType: text, readOnly: boolean, publicCardsEnabled: boolean, cards: number, publicCards: number, boards: number, tags: number, homeBoardSlug: text, dateCreated: text }

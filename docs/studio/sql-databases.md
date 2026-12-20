@@ -58,8 +58,64 @@ steps:
   `read_only: true`.
 
 The old `postgres` step (`credential`, `sql`, `params`) reads and runs as it always did: its values go as text, read
-as the type their place calls for. With any of `statements`, `transaction`, `read_only`, `max_rows` or `timeout` it is
+as the type their place calls for. With any of `statements`, `write_rows`, `transaction`, `read_only`, `max_rows` or `timeout` it is
 read as the others are, and its values keep their types.
+
+## Writing many rows
+
+A pull from a service gives a list of records. `write_rows` lands the whole list in a table in one step: the step
+writes the SQL itself, so there is none in the workflow.
+
+```yaml
+- name: keep
+  postgres:
+    credential: warehouse
+    transaction: true                 # every row, or (one failing) none
+    write_rows:
+      table: ads_daily                # or schema.table
+      rows: '{{ steps.pull.items }}'  # a list of records
+      key: [account_id, day]          # rows already there by this key are updated; without it rows are only added
+      columns: [account_id, day, spend, clicks]         # optional: without it, the first row's names
+      add: { run_id: '{{ run.id }}', fetched_at: '{{ Now() }}' }   # optional: the same value on every row
+      on_conflict: update             # update (the default with a key), keep (leave the row there as it is) or fail
+      batch: 500                      # rows a statement, 1 to 1,000
+```
+
+- **By its key.** The table needs a unique index (or primary key) on the `key` columns: create it first. PostgreSQL
+  gets `INSERT ... ON CONFLICT (key) DO UPDATE` (or `DO NOTHING`), SQL Server a `MERGE` on the key, MySQL `INSERT ...
+  ON DUPLICATE KEY UPDATE` - where whichever unique key a row meets decides, not the columns named here.
+- **Names and values.** A table's or column's name is letters, digits and `_`, not starting with a digit; anything
+  else is refused. Names are quoted the database's way, so they are taken exactly as written, capitals included.
+  Every value goes as a parameter, as in any SQL step; a list or a record goes as JSON text.
+- **Columns.** A row without one of the columns gives a NULL. Without `columns`, a later row with a name the first
+  row did not have is refused before anything is sent; with `columns`, the other fields of a record are left out.
+  Two rows of one key in a list are refused too. The table itself is not looked up: a column it does not have is
+  the database's to refuse, and the step never creates a table.
+- **Statements.** The rows are cut by `batch` and by what the database takes in one statement (2,000 values on SQL
+  Server, 32,767 on PostgreSQL, 65,535 on MySQL). Without `transaction: true` the statements before a failing one
+  stay written. At most 50,000 rows, 200 columns and 16 MiB of values a step.
+- **The answer** is counts, never the rows: `rows` (given), `inserted`, `updated`, `unchanged`, `batches`. A row
+  already there whose values are all the same counts as unchanged and is not written again. MySQL does not say
+  which rows it added and which it updated: with `on_conflict: update` there, `inserted`, `updated` and
+  `unchanged` are empty and `affected` is MySQL's own count (1 for a row added, 2 for one updated, 0 for one left
+  as it was).
+- **On PostgreSQL**, `update` compares the columns to see what changed, so they need types that can be compared:
+  `jsonb`, not `json`.
+- **Test and Preview** send nothing: they show the table, the columns, how many rows and statements, and the first
+  statement, without the values.
+- `sql`, `statements`, `params`, `read_only` and `max_rows` are not used with it.
+
+**Snapshots.** To keep what each pull saw, give the table `run_id` and `fetched_at` columns and fill them with `add`.
+With the service's own id and the day as the key, a second pull the same day updates the day's rows; with `run_id`
+in the key, every pull keeps its own.
+
+```sql
+CREATE TABLE ads_daily (
+  account_id text NOT NULL, day date NOT NULL, spend numeric(12,2), clicks integer,
+  run_id text, fetched_at timestamptz,
+  PRIMARY KEY (account_id, day)
+);
+```
 
 ## How values and rows are read
 

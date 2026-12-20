@@ -73,6 +73,9 @@ sign_in:
 default_action: create_customer  # optional: for a step that names no action
 check: list_orders               # optional: what Check asks, beside a credential (see below)
 error: value.error.message        # what a refusal says (an expression over the answer)
+idempotency_key:                 # optional: the service honours the key a write carries (see below)
+  header: Idempotency-Key
+  docs: https://shop.example/docs/api/idempotency
 actions:
   create_customer:
     label: Create a customer
@@ -100,17 +103,37 @@ actions:
 
 - **An input** is `{name, label}`, and may say `required: true`, a `description` (a longer help) and its `kind`:
   `text` (the default), `number`, `boolean`, `list` or `record`.
+- <a id="recipient-inputs"></a>**An input that names a person reached** says whom: `recipient: phone`, `email`,
+  `chat` (a chat, a channel, a room, a user's key, an audience's id) or `attendees` (a calendar event's guests).
+  An input that has the service tell the people named (a calendar's invitations) says `notifies: true`. Both are
+  for the send guard of a development or test workspace: it reads the recipients before anything is sent and holds
+  the send if one is not on the workspace's test list. It takes attendees who are not on the list off the event, and
+  turns a `notifies` input off ([testing safely](studio/testing-safely.md)). Lists, texts separated by commas and
+  records (by their `email`, `phone`, `id`...) are all read:
+
+  ```yaml
+  inputs:
+    - { name: to, label: The number it goes to, required: true, recipient: phone }
+    - { name: cc, label: Copies to, kind: list, recipient: email }
+    - { name: attendees, label: Who is asked, kind: list, recipient: attendees }
+    - { name: tell_guests, label: Send them an invitation, kind: boolean, notifies: true }
+  ```
+
+  The send guard holds a write action of a messaging, e-mail, chat, communication or notifications app that marks
+  no recipient, and any action whose marked recipients are left empty (the service then sends to whom it knows),
+  because it cannot tell whom that action reaches. `openduct app check` fails such an app when an
+  input of a write action looks like a recipient (`to`, `cc`, `bcc`, `chat_id`, `phone`, `recipient`...) and none is
+  marked. In other apps it says so in its to-do list, for an action named `send...`.
 - **A list action** follows `max_pages` pages (10 unless it says, 1 to 100).
 
 - **A field is text, with formulas between `{{` and `}}`**, as everywhere in OpenDuct (`/orders/{{ input.id }}`); the
-  file says `format: 2` at its top. In a formula, `input` is the step's inputs, `credential` the credential's fields, `page` what `next` gave. `result`, `items`,
-  `next` and `error` read the answer as `value` (and `status`, `input`, and `page`: what was asked for the page just
-  read, null for the first - for a service that says nothing of a next page, such as WooCommerce's
-  `size(value) < 100 ? null : {'page': (page == null ? 1 : int(page.page)) + 1}`). With `input` a result can say
-  what the service does not: a deletion answered with nothing gives `result: "{'id': input.id, 'deleted': status ==
-  204}"`. A field that is one
-  `{{ }}` alone gives its value as it is: a number stays a number. (`result`, `items`, `next` and `error` are
-  [expressions](expressions.md), written without braces.)
+  file says `format: 2` at its top. In a formula, `input` is the step's inputs, `credential` the credential's fields,
+  `page` what `next` gave. `result`, `items`, `next` and `error` read the answer as `value` (and `status`, `input`, and
+  `page`: what was asked for the page just read, null for the first - for a service that says nothing of a next page,
+  such as WooCommerce's `size(value) < 100 ? null : {'page': (page == null ? 1 : int(page.page)) + 1}`). With `input` a
+  result can say what the service does not: a deletion answered with nothing gives `result: "{'id': input.id, 'deleted':
+  status == 204}"`. A field that is one `{{ }}` alone gives its value as it is: a number stays a number. (`result`,
+  `items`, `next` and `error` are [expressions](expressions.md), written without braces.)
 - **A name that means nothing where it is written is refused** when the definition is read (`openduct app check`
   says where): a request's own text - `path`, `query`, `headers`, `send` - reads `input`, `credential` and `page`
   and nothing else; a sign-in's reads `credential`; what reads an answer never reads `credential`.
@@ -178,9 +201,9 @@ actions:
   that address, in place of the app's own and of one the credential gives. It must be https and one of `hosts`, and
   is signed in as any other request of the app's.
 - **What differs by sign-in** - Slack's bot token posts to its API, its webhook to the webhook's address - goes in
-  `by: {<sign-in id>: {path, url, send, headers, result, error}}`.
+  `by: {<sign-in id>: {path, url, send, headers, result, error, refuse}}`.
 - **Addresses from a credential.** `base_url` may name the credential's fields - Shopify's
-  `https://{{ credential.shop }}.myshopify.com/admin/api/2025-01`, Zendesk's `https://{{ credential.subdomain }}.zendesk.com/api/v2`
+  `https://{{ credential.shop }}.myshopify.com/admin/api/2026-10`, Zendesk's `https://{{ credential.subdomain }}.zendesk.com/api/v2`
   - and the address is still checked against `hosts` (`*.myshopify.com`) as each request is made. A sign-in may have
   a `base_url` of its own (PayPal's sandbox). A self-hosted service (WooCommerce) has none of its own:
   `base_url_field` names the field the whole address is in.
@@ -188,31 +211,34 @@ actions:
   folder's files, with `headers: { Depth: "1" }`), `MKCOL` (a new folder), `MOVE` and `COPY` (where to in a
   `Destination` header) - Nextcloud's and ownCloud's files. CONNECT and TRACE are refused. Only POST, PUT and PATCH
   send the step's inputs as the body when there is no `send`; any method sends what `send` writes.
-- **Empty fields, at any depth**, are left out of a JSON body, as is a record left empty by that. A record `send`
-  writes empty on purpose is sent as it is, for a service that asks for one (`send: { query: {} }`). A field the
-  service requires even when it comes empty - Dify's chat `inputs` - is named in `keep_empty: [inputs]` (one inside
-  another as `options.inputs`): not given, null or an empty record, it is sent as `{}`, and given, as it is. An empty
-  list is sent as it is. `{{ uuid() }}` is a new identifier each time, for a request the service must
-  tell from every other (an idempotency key). An input the action
-  needs that comes empty when it runs - a value the event did not have - fails the step with its name, rather than
-  sending an address such as `/forms//responses`.
-- **A next page given as a whole address** (Calendly, Twilio, Microsoft Graph, Zendesk) is asked as it is: the
-  action's query is not added again. One given as a path - `next: value.next` giving `/v2/orders?cursor=b` - is
-  asked of the server the list was asked of (the app's, or the credential's own). `page_in: body` puts a next
-  page's values in the body instead, JSON (Notion) or a form, each in the place of the body's own of that name: a
-  cursor the body keeps inside a record is given with that record whole (`{'paging': {'size': 100, 'cursor':
-  value.cursor}}`).
+- **Empty fields, at any depth**, are left out of a JSON body, as is a record left empty by that. A record `send` writes
+  empty on purpose is sent as it is, for a service that asks for one (`send: { query: {} }`). A field the service
+  requires even when it comes empty - Dify's chat `inputs` - is named in `keep_empty: [inputs]` (one inside another as
+  `options.inputs`): not given, null or an empty record, it is sent as `{}`, and given, as it is. An empty list is sent
+  as it is. `{{ uuid() }}` is a new identifier each time, for a request the service must tell from every other (an
+  idempotency key). An input the action needs that comes empty when it runs - a value the event did not have - fails the
+  step with its name, rather than sending an address such as `/forms//responses`.
+- **A next page given as a whole address** (Calendly, Twilio, Microsoft Graph, Zendesk) is asked as it is: the action's
+  query is not added again. One given as a path - `next: value.next` giving `/v2/orders?cursor=b` - is asked of the
+  server the list was asked of (the app's, or the credential's own). `page_in: body` puts a next page's values in the
+  body instead, JSON (Notion) or a form, each in the place of the body's own of that name: a cursor the body keeps
+  inside a record is given with that record whole (`{'paging': {'size': 100, 'cursor': value.cursor}}`).
 - **Refusals.** An answer of 400 or more fails the step with the app's name, the status, and what `error` says (or the
   answer's own `error.message`, `message` or `description`). An answer below 400 for which `error` gives text fails
   the step too (Slack answers 200 with `ok: false`).
-- **A refusal that means none found.** Some services refuse a search that matches nothing (openFDA answers 404,
-  "No matches found!"). A list action says which refusal that is, and such an answer is then an empty list - no
-  records, no next page - not a failed step:
-  `none_found: { status: 404, when: "value.error.message == 'No matches found!'" }`. `status` is one status or a
-  list of them, each 400 to 599 and never 401, 403 or 429. `when` is optional: an expression over the answer, as
-  `error` is, and the answer is none found only when it is true - so a wrong address or a wrong search word, which
-  answer the same status in other words, still fail the step. Without `when`, every answer of that status is none
-  found. Only for an action with `items`; a poll that lists with it gets no items.
+- **A refusal that means none found.** Some services refuse a search that matches nothing (openFDA answers 404, "No
+  matches found!"). A list action says which refusal that is, and such an answer is then an empty list - no records, no
+  next page - not a failed step: `none_found: { status: 404, when: "value.error.message == 'No matches found!'" }`.
+  `status` is one status or a list of them, each 400 to 599 and never 401, 403 or 429. `when` is optional: an expression
+  over the answer, as `error` is, and the answer is none found only when it is true - so a wrong address or a wrong
+  search word, which answer the same status in other words, still fail the step. Without `when`, every answer of that
+  status is none found. Only for an action with `items`; a poll that lists with it gets no items.
+- **Refused before it is sent.** `refuse:` is an expression over the step's `input` alone, giving the words the step
+  fails with before anything is sent, or null - so a file larger than the service takes is not sent only to be
+  refused: `refuse: "input.file.size > 1048576 ? 'the file is more than 1 MB, the most the free plan takes' : null"`.
+  One under `by:` takes the place of the action's for a credential of that sign-in (a plan that takes larger files).
+  It never reads the credential, whose secrets its words would show. A recording of a refusal of its has no
+  exchanges: `exchanges: []`, with `error:`.
 - **A header of the request's own** takes the place of the sign-in's of the same name, and is sent once; one under
   `by:` takes the place of the action's. So a request can be signed with something other than the credential's own
   key - SeaTable's API token is traded for a base's token, which signs the request in `then:`:
@@ -222,12 +248,22 @@ actions:
   step's inputs and `input.previous` (what the request before gave) and `input.answers` (what each gave, the action's
   own first). A whole `url` is checked against the app's hosts. The last one's result is the step's. Slack's upload:
   an upload address asked for, the bytes sent to it, the upload finished.
-- **Waiting on a job.** A service that starts work and says later that it is done (a render, an export, a
-  transcription) is asked until it is: a request under `then:` with `until:` - an expression over that request's
-  result - is made again every `every` seconds (1 to 60; 5 by default), at most `tries` times (30 by default; ten
-  minutes in all at most), until `until` is true. Its result is then the step's, or what the next request reads.
-  A job that is not done in time fails the step; one the service says has failed does too, in the service's
-  words, when `error` says so:
+- **Rows by column names.** A service that keeps a row as a list of cells in its columns' order (a sheet, a
+  workbook's table) can take a record of column names instead: `header_row:` names the request that reads the rows,
+  the header row first (`read:`, written as an action is; its `result` is the rows, each a list of cells), and the
+  input holding the record (`record:`, `row` by default). The record is put in the header's order - a name matches
+  its column exactly, else ignoring case and the spaces around it; a name the header does not have is refused,
+  naming it and the columns there are - and the request after the read sees `input.header`: `columns`, `cells` (a
+  column the record does not name is null) and `made` (the header was empty, so it is made of the record's names, in
+  its order). With `key:` (the input naming a column) it also has `row_number`, the first row whose cell there is
+  the record's value, ignoring case and spaces (the header is row 1; null for none), and `matches`; `found:` is the
+  request sent in its place when a row has the key - update the row, else add it. Google Sheets' `add_row_by_name`
+  and `update_or_add_row`. A recording's first exchange is the read.
+- **Waiting on a job.** A service that starts work and says later that it is done (a render, an export, a transcription)
+  is asked until it is: a request under `then:` with `until:` - an expression over that request's result - is made again
+  every `every` seconds (1 to 60; 5 by default), at most `tries` times (30 by default; ten minutes in all at most),
+  until `until` is true. Its result is then the step's, or what the next request reads. A job that is not done in time
+  fails the step; one the service says has failed does too, in the service's words, when `error` says so:
 
   ```yaml
   render:
@@ -247,11 +283,10 @@ actions:
   A recording has one exchange for each time it is asked. A test run asks nothing.
 - **A body as it is.** `body: raw` sends `send` as it is: text's bytes, or a run's file (an input of kind `record`
   holding a file an earlier step gave), its bytes read where the run keeps them. A test run sends none.
-- **A form with a file.** `body: multipart` sends `send`'s fields as the parts of a `multipart/form-data` form: a
-  run's file as a file part, with its name and type; anything else as text (a list as one part for each item, a
-  field left empty not at all) - `send: { purpose: assistants, file: "{{ input.file }}" }`, with `file` an input of
-  kind `record`. At most 100 parts, and the run's limits on its files hold (10 MB a file). A test run writes the
-  parts with no bytes.
+- **A form with a file.** `body: multipart` sends `send`'s fields as the parts of a `multipart/form-data` form: a run's
+  file as a file part, with its name and type; anything else as text (a list as one part for each item, a field left
+  empty not at all) - `send: { purpose: assistants, file: "{{ input.file }}" }`, with `file` an input of kind `record`.
+  At most 100 parts, and the run's limits on its files hold (10 MB a file). A test run writes the parts with no bytes.
 
 - **What Check asks.** Beside a credential - on the Credentials page and in a step's window - *Check* asks the app
   for something, through a preview (nothing is ever written), and says whether the credential works: `check:` names
@@ -280,20 +315,18 @@ as any other credential holds its key - nothing of it is the installation's:
 A credential connected before its client was its own goes on through the installation's earlier registration with
 the vendor; changing it asks for a client of its own.
 
-**More access later.** An app may have more than one way in, each asking for other permissions (Gmail's
-`gmail`, which reads and sends, and `gmail_sorting`, which sorts mail too). A connection moves from one to another in
-place: changing it in Credentials lists them under **Access**, and **Connect again** signs in at the vendor once more
-with the client it has (`POST /api/oauth/start` with `"update": true`). Back from the vendor, it is the same
-credential, under the same name, of the other way in; until then it stays as it was. A refresh cannot add access:
-the vendor asks the person again.
+**More access later.** An app may have more than one way in, each asking for other permissions (Gmail's `gmail`, which
+reads and sends, and `gmail_sorting`, which sorts mail too). A connection moves from one to another in place: changing
+it in Credentials lists them under **Access**, and **Connect again** signs in at the vendor once more with the client it
+has (`POST /api/oauth/start` with `"update": true`). Back from the vendor, it is the same credential, under the same
+name, of the other way in; until then it stays as it was. A refresh cannot add access: the vendor asks the person again.
 
-**The callback address** comes from the studio's settings, never from a request: `--studio-url`
-(`OPENDUCT_STUDIO_URL`) followed by `/oauth/callback`. Without it, it is `http://localhost:<port>/oauth/callback` -
-for a studio on this machine alone, listening on `127.0.0.1` or every address (`https://` when the studio serves
-HTTPS itself) - and a studio reached any other way
-(another address, a proxy with `--studio-secure-cookies`) shows no address in the credential's form and refuses
-**Connect** until `--studio-url` is set. A request that names another host - a forged `Host` or `X-Forwarded-Host` - changes nothing,
-so no one can have a vendor send a person's code to an address of their choosing.
+**The callback address** comes from the studio's settings, never from a request: `--studio-url` (`OPENDUCT_STUDIO_URL`)
+followed by `/oauth/callback`. Without it, it is `http://localhost:<port>/oauth/callback` - for a studio on this machine
+alone, listening on `127.0.0.1` or every address (`https://` when the studio serves HTTPS itself) - and a studio reached
+any other way (another address, a proxy with `--studio-secure-cookies`) shows no address in the credential's form and
+refuses **Connect** until `--studio-url` is set. A request that names another host - a forged `Host` or
+`X-Forwarded-Host` - changes nothing, so no one can have a vendor send a person's code to an address of their choosing.
 
 **The state** that goes to the vendor and back is `o1.<installation>.<expires>.<sealed>.<signature>`: it names the
 installation (`--installation-id`, a host name's first label; sixteen hex digits from the installation's key when
@@ -317,12 +350,11 @@ sign_in:
     headers: { Authorization: 'Bearer {{ credential.access_token }}' }
 ```
 
-**What a vendor wants beside the client.** Some vendors give an app a second value that every call must carry
-(Google Ads' developer token, eBay's RuName). `oauth2: {registration: [{name: developer_token, label: The developer
-token, secret: true}]}` asks for it in the credential's form, beside the Client ID and secret, and keeps it sealed
-with them; the sign-in's text reads it as any field of the credential: `headers: { developer-token: "{{
-credential.developer_token }}" }`. (A credential connected before reads it from the installation's earlier
-registration.)
+**What a vendor wants beside the client.** Some vendors give an app a second value that every call must carry (Google
+Ads' developer token, eBay's RuName). `oauth2: {registration: [{name: developer_token, label: The developer token,
+secret: true}]}` asks for it in the credential's form, beside the Client ID and secret, and keeps it sealed with them;
+the sign-in's text reads it as any field of the credential: `headers: { developer-token: "{{ credential.developer_token
+}}" }`. (A credential connected before reads it from the installation's earlier registration.)
 
 **A redirect_uri that is not an address.** eBay registers the callback address under a name of its own, the RuName,
 and is sent that name as `redirect_uri` - in the sign-in address and in the code's exchange - in place of the
@@ -331,10 +363,9 @@ it: the admin gives eBay the callback address shown under Settings as the RuName
 the RuName beside the client id and secret. It reads the credential's fields alone; one that comes empty stops the
 sign-in before the person is sent anywhere.
 
-A sign-in where a person signs in has no `fields` (but see a service at an address of the customer's own, below):
-its token is OpenDuct's to keep (`access_token`,
-`refresh_token`, `expires_at`). PKCE guards the code, and the state is sealed so only the studio that started a
-sign-in can finish it.
+A sign-in where a person signs in has no `fields` (but see a service at an address of the customer's own, below): its
+token is OpenDuct's to keep (`access_token`, `refresh_token`, `expires_at`). PKCE guards the code, and the state is
+sealed so only the studio that started a sign-in can finish it.
 
 Some vendors say more on the way back: `callback_fields: {realm_id: realmId}` keeps QuickBooks' company id from the
 callback; `after_connect: {url, keep: {tenant_id: "value[0].tenantId"}}` asks once connected and keeps what it says
@@ -355,13 +386,13 @@ whenever one is needed - no sign-in page:
     headers: { Authorization: 'Bearer {{ credential.access_token }}' }
 ```
 
-`client_auth: basic` sends the client id and secret as HTTP basic; by default they go in the form. `token_body:
-json` sends the token request's names and values as JSON, for a vendor whose token address takes nothing else
-(Raindrop.io); a grant of a vendor's own that asks with other names (Zoom's `account_credentials`) is written as a
-[`login:`](#a-token-for-a-name-and-a-password). A store's own
-token address may name the credential's fields - Shopify's
-`https://{{ credential.shop }}.myshopify.com/admin/oauth/access_token` - and is then checked against the app's `hosts`
-before anything is sent, so a field cannot send the secret elsewhere.
+`client_auth: basic` sends the client id and secret as HTTP basic; by default they go in the form. `token_body: json`
+sends the token request's names and values as JSON, for a vendor whose token address takes nothing else (Raindrop.io);
+`client_id_name: client_key` gives the client's id under the vendor's own name, in the sign-in address and in the form,
+for a vendor that takes no other (TikTok's); a grant of a vendor's own that asks with other names (Zoom's
+`account_credentials`) is written as a [`login:`](#a-token-for-a-name-and-a-password). A store's own token address may
+name the credential's fields - Shopify's `https://{{ credential.shop }}.myshopify.com/admin/oauth/access_token` - and is
+then checked against the app's `hosts` before anything is sent, so a field cannot send the secret elsewhere.
 
 **A service at an address of the customer's own** - an instance (ServiceNow, BambooHR), a server of one's own
 (Nextcloud, Zammad, HaloPSA) - has its sign-in page and its token address there, and its client is registered there
@@ -423,9 +454,8 @@ sign_in:
 
 ## A token the app signs itself
 
-Some services take no key on a request, but a short-lived token signed with it (a JWT). `jwt:` in a sign-in makes
-one as each request is built - nothing is asked of the service - and the sign-in's own text reads it as
-`credential.jwt`:
+Some services take no key on a request, but a short-lived token signed with it (a JWT). `jwt:` in a sign-in makes one as
+each request is built - nothing is asked of the service - and the sign-in's own text reads it as `credential.jwt`:
 
 ```yaml
 sign_in:
@@ -517,6 +547,58 @@ and the request sent once more. More in [the HTTP step](studio/http.md#with-an-a
 A test run needs no credential for an app whose address its credential gives (a Salesforce org, a WordPress site):
 it sends nothing, and shows the request to a stand-in address ending in `.test`.
 
+## A service that honours a request's key
+
+A step whose request changes something (a `POST` or a `PATCH`, or an action marked `write: true`) and that may have
+arrived - sent whole, then no answer in time, a connection reset, a 500, a 502 or a 504 - is not tried again on its
+own. The service may have done it already, and doing it again would do it twice
+([a write is never repeated blindly](studio/runs.md#a-write-is-never-repeated-blindly)).
+
+Some services keep the key a request carries and do a repeat of the same key once, giving the first answer again.
+For such a service, the app says so, and its steps are tried again as their `retry` says:
+
+```yaml
+idempotency_key:
+  header: Idempotency-Key                     # the header the service takes the key in
+  docs: https://resend.com/docs/dashboard/emails/idempotency-keys   # the service's page that says it honours it
+  actions: [create_email, batch_email]        # optional: only these; left out, every action of the app
+```
+
+- **The key.** In a workflow's run, a request that sends a `POST` or a `PATCH` carries a key of OpenDuct's
+  (`od-` and 32 hex digits): the same each time that step of that run is tried, and a new one for each step, each
+  loop item and each run. It goes in the header the app names, in place of `Idempotency-Key`. An action that names
+  the header in its own `headers` (a key from its inputs) sends its own. A test run, and a step that says
+  `idempotency_key: false`, send no key, and are not tried again.
+- **Which requests.** `actions` lists the actions the service honours the key for; each must be a write. Without
+  `actions`, every action counts, and so does an [`http` step signed in with the app's credential](#a-request-the-app-has-no-action-for).
+- **Tried again, and still asked about.** A key lets the step's own tries go again at once. A service keeps a key
+  only for a while, so a run whose write may have arrived still asks before it is run again from CatchErr.
+- **Only from the service's own documentation.** `docs` is required, and is the https page where the service says
+  it honours the key and in which header. A service that takes its key in the body or the query (a field such as
+  `idempotency_key` or `requestid`) is not declared this way: its action sends the key in its `send` or `query`, from
+  an input, and the step's `retry` stays as it is.
+
+## An action that sends e-mail
+
+An action that sends e-mail says so, and marks the inputs that hold the addresses it goes to:
+
+```yaml
+actions:
+  send_email:
+    write: true
+    sends: email                 # sent once with a step's `once`, never to an address on the suppression list
+    inputs:
+      - { name: to, label: To, required: true, recipient: email }
+      - { name: cc, label: Cc, recipient: email }
+```
+
+- `sends: email` is only on a write, and only with at least one input marked `recipient: email` (a text of
+  addresses separated by commas, or a list).
+- A step of such an action may say `once`, `once_for` and `on_suppressed`, as [the `email`
+  step](studio/email-and-messengers.md#sending-e-mail-once-and-never-to-an-address-that-bounced) does: the
+  workspace's ledger and suppression list are checked before the request goes, an address on the list is taken out
+  of every recipient input, and a send to nobody left is not made.
+
 ## Recorded tests
 
 ```yaml
@@ -530,9 +612,9 @@ exchanges:                               # one for each request (a list: one for
       url: https://api.shop.example/v1/customers
       query: { limit: "100" }             # a name sent more than once has the list of its values
       headers: { authorization: Bearer sk_test_1 }   # x-debug: null - a header that must not be sent
-      body: { email: ann@example.com }   # JSON, or a form as its names and values
+      body: { email: ann@example.com }   # JSON, a form as its names and values, a multipart form as its parts
     answer: { status: 200, body: { id: cus_1 } }
-result: { id: cus_1 }                    # or error: words the refusal must hold
+result: { id: cus_1 }                    # or error: words the refusal must hold (exchanges: [] - refused unsent)
 # at: 1796461200                         # when the requests are made, for a sign-in that signs with the time (AWS)
 ```
 
@@ -561,6 +643,12 @@ trigger's inputs, plain values (there is no event yet to work them out of). A po
 trigger's own by default) and `max_items` (how many items one poll starts runs for, 1 to 500; 50 by default). A run's
 `value` is the item, or what the app sent; `trigger.id` tells it from the others, `trigger.app` and `trigger.when` say
 what started it.
+
+A trigger may also say who sent each event, `key:` (an expression over `value`, the event as its run gets it), and
+its words, `text:`. A workflow's runs from it then go one after another for each sender, and a sender's quick
+messages can be gathered into one run with their words joined (`gather`, see
+[Messages that come in bursts](studio/triggers.md#messages-that-come-in-bursts)). WhatsApp's `new_message` says
+`key: value.from`.
 
 ### A poll
 
@@ -908,6 +996,9 @@ and `DELETE /api/apps/custom/<id>`, and `GET /api/apps/custom/<id>/app.yaml`.
 - It meets the bar: `openduct app check apps/<id> --bar 80`.
 - The README's Tested section begins with one of two sentences, as it is true: `Not run against a live account;
   tested against recorded exchanges.` or `Run against a live test account on <date> (<which>): <what worked>.`
-- Writes are marked `write: true`.
+- Writes are marked `write: true`; an action that sends e-mail is also marked `sends: email`, its recipients' inputs
+  `recipient: email`.
+- `idempotency_key` only where the service's own documentation says it honours the key, in that header, with `docs`
+  naming the page.
 - Names and labels in plain words for the person running a business: what it does, not how.
 - Answers in tests hold no real person's data.

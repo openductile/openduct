@@ -5,13 +5,16 @@ description: >-
   Shopify by its number, checks it is the customer's (by the phone number or email on it, or what they tell it), and
   answers with its status and tracking link, in the customer's language. It remembers the conversation for a day.
   Refunds, returns, changes and anything it cannot answer go to a person: the agent says so, and the team's Slack
-  channel gets the customer's number and what they asked. Needs: a WhatsApp credential called whatsapp (the number's
+  channel gets the customer's number and what they asked. A customer's quick messages - "hi", "my order", "1042" - are
+  read together as one question, and each customer is answered one message at a time. Needs: a WhatsApp credential
+  called whatsapp (the number's
   webhook pointed at this workflow), a Shopify credential called shopify, an AI credential called model, and a Slack
   credential called slack.
 category: E-commerce
 trigger:
-  whatsapp: { when: new_message, credential: whatsapp }
-# What a test runs on: a message as the trigger gives it.
+  # A customer's messages a few seconds apart run once, together; one run at a time for each customer.
+  whatsapp: { when: new_message, credential: whatsapp, gather: true, one_at_a_time: true }
+# What a test runs on: a burst of two messages as the trigger gives it - the last, with both gathered.
 sample:
   from: "4915123456789"
   name: Lena
@@ -19,19 +22,39 @@ sample:
   message:
     id: wamid.HBgNNDkxNTEyMzQ1Njc4OVUCABIYFjNFQjBDNUE
     from: "4915123456789"
-    timestamp: "1764770000"
+    timestamp: "1764770004"
     type: text
-    text: { body: "Hallo, wo ist meine Bestellung 1042? Sie sollte gestern kommen." }
+    text: { body: "Sie sollte gestern kommen." }
+  gathered:
+    - from: "4915123456789"
+      name: Lena
+      phone_number_id: "109876543210"
+      message:
+        id: wamid.HBgNNDkxNTEyMzQ1Njc4OVUCABIYFjJBRjBDNUE
+        from: "4915123456789"
+        timestamp: "1764770000"
+        type: text
+        text: { body: "Hallo, wo ist meine Bestellung 1042?" }
+    - from: "4915123456789"
+      name: Lena
+      phone_number_id: "109876543210"
+      message:
+        id: wamid.HBgNNDkxNTEyMzQ1Njc4OVUCABIYFjNFQjBDNUE
+        from: "4915123456789"
+        timestamp: "1764770004"
+        type: text
+        text: { body: "Sie sollte gestern kommen." }
+  gathered_text: "Hallo, wo ist meine Bestellung 1042?\nSie sollte gestern kommen."
 steps:
   - name: settings
     set:
       # Change these to your own.
       shop_name: '{{ "Haus & Holz" }}'
       team_channel: '{{ "#customer-care" }}'
-  # Only text: a picture or a voice note goes to a person.
+  # Only words: a picture or a voice note with nothing written goes to a person.
   - name: kind
     if:
-      when: '{{ value.message.type <> "text" }}'
+      when: '{{ Or(value.gathered_text = Blank(), TrimEnds(value.gathered_text) = "") }}'
       then:
         - name: not_text
           whatsapp:
@@ -58,7 +81,7 @@ steps:
         customer gives you, or that they name with its number and email. Give its status and its tracking link when it
         has one. You cannot refund, return, cancel or change anything: for those, or anything you cannot answer, say a
         colleague will reply here today and set handover to true." }}
-      input: "{{ value.message.text.body }}"
+      input: "{{ value.gathered_text }}"
       tools:
         - name: find_orders
           description: Orders by number (name:1042) or by the customer's email (email:ann@example.com), newest first.
@@ -93,5 +116,5 @@ steps:
             channel: "{{ steps.settings.team_channel }}"
             text: >-
               {{ "WhatsApp from +" & from & " (" & name & ") needs a person: " & Coalesce(steps.agent.json.topic, "") &
-              Char(10) & "> " & value.message.text.body }}
+              Char(10) & "> " & value.gathered_text }}
           retry: { attempts: 3, wait: 15s }

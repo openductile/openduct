@@ -423,6 +423,18 @@ fn ros2_seeds() -> Vec<Vec<u8>> {
     ]
 }
 
+fn nats_seeds() -> Vec<Vec<u8>> {
+    vec![
+        b"INFO {\"server_id\":\"x\",\"max_payload\":1048576,\"headers\":true,\"nonce\":\"abc\"}\r\nPING\r\n"
+            .to_vec(),
+        b"MSG device-connect.lab.arm-1.event.moved 7 10\r\n{\"x\":0.25}\r\n".to_vec(),
+        b"MSG _INBOX.ab.3 1 _INBOX.cd.4 2\r\n{}\r\nPONG\r\n+OK\r\n".to_vec(),
+        b"HMSG _INBOX.ab.5 1 16 16\r\nNATS/1.0 503\r\n\r\n\r\n".to_vec(),
+        b"-ERR 'Permissions Violation for Subscription to \"a.>\"'\r\n".to_vec(),
+        b"MSG a 1 99999999999999999999\r\n".to_vec(),
+    ]
+}
+
 fn chunked(messages: &[Vec<u8>]) -> Vec<u8> {
     let mut out = Vec::new();
     for m in messages {
@@ -778,6 +790,11 @@ fn can_frames() {
 #[test]
 fn rosbridge_messages() {
     drive("ros2", 15, 10_000, &ros2_seeds(), quiet(openduct_hostile::ros2));
+}
+
+#[test]
+fn nats_lines() {
+    drive("nats", 16, 10_000, &nats_seeds(), quiet(openduct_hostile::nats));
 }
 
 #[test]

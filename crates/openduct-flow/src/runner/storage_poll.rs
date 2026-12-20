@@ -6,26 +6,24 @@
 //! ([`super::polling`]): what the polls before saw is read from that partition, the folder listed, and each new file's
 //! run written with what is seen now, in one batch. A poll cut short writes nothing; the next asks again.
 
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use openduct_broker::client::{GroupState, Membership, Outgoing, Shared};
+use openduct_broker::client::Outgoing;
 use serde_json::{Value as Json, json};
 
-use super::polling::{last_seen, seen_record, turn, watching};
-use super::{SCHEDULE_PARTITION, Topics, envelope, iso, now_ms};
+use super::polling::{Tick, turn, watching};
+use super::{envelope, iso, now_ms};
 use crate::app_files::poll::Seen;
-use crate::model::{Trigger, Workflow};
-use crate::run::Effects;
+use crate::model::Trigger;
 use crate::storage::watch::{FilesWatch, Watch};
 
 /// How long one poll may take.
 const POLL_TIME: Duration = Duration::from_secs(300);
 
-/// The folder a workflow's polls look at, when a folder's poll starts it.
-pub(super) fn polls(workflow: &Workflow) -> Option<&FilesWatch> {
-    match &workflow.trigger {
+/// The folder a trigger's polls look at, when a folder's poll starts runs by it.
+pub(super) fn polls(trigger: &Trigger) -> Option<&FilesWatch> {
+    match trigger {
         Trigger::Storage(w) => match w.as_ref() {
             Watch::Files(f) => Some(f),
             Watch::Channel(_) => None,
@@ -34,59 +32,42 @@ pub(super) fn polls(workflow: &Workflow) -> Option<&FilesWatch> {
     }
 }
 
-/// The poll of the time `slot` (milliseconds since 1970), claimed by `member`.
-pub(super) async fn tick(
-    workflow: Arc<Workflow>,
-    shared: Arc<Shared>,
-    effects: Arc<dyn Effects>,
-    member: Membership,
-    topics: Arc<Topics>,
-    slot: i64,
-) {
-    if let Err(e) = poll_once(&workflow, &shared, effects.as_ref(), &member, &topics, slot).await {
-        tracing::warn!(
-            workflow = workflow.id,
-            error = e,
-            "a folder's poll could not be kept: the next one asks again"
-        );
-    }
+/// The poll of a claimed time of a folder's trigger.
+pub(super) async fn tick(t: Tick) {
+    let done = poll_once(&t).await;
+    t.not_kept(done);
 }
 
-async fn poll_once(
-    workflow: &Workflow,
-    shared: &Shared,
-    effects: &dyn Effects,
-    member: &Membership,
-    topics: &Topics,
-    slot: i64,
-) -> Result<(), String> {
-    let Some(watch) = polls(workflow) else {
+async fn poll_once(t: &Tick) -> Result<(), String> {
+    let Some(watch) = polls(&t.named.trigger) else {
         return Ok(());
     };
-    let turn = turn(&workflow.id);
+    let slot = t.slot;
+    let turn = turn(&t.workflow.id);
     let _turn = turn.lock().await;
     // What it looks at now: what was seen where it looked before is not taken for what is seen here.
-    let watching = watching(&workflow.trigger);
-    let before = {
-        let mut client = shared.lend().await.map_err(|e| e.to_string())?;
-        last_seen(&mut client, &topics.input, &watching).await?
-    };
+    let watching = watching(&t.named.trigger);
+    let before = t.seen_before(&watching).await?;
     if before.as_ref().is_some_and(|b| b.slot >= slot) {
         return Ok(());
     }
     let started = Instant::now();
     let polled = match tokio::time::timeout(
         POLL_TIME,
-        crate::storage::watch::poll(effects, watch, before.as_ref().filter(|b| !b.pending), slot),
+        crate::storage::watch::poll(
+            t.effects.as_ref(),
+            watch,
+            before.as_ref().filter(|b| !b.pending),
+            slot,
+        ),
     )
     .await
     {
         Ok(p) => p,
         Err(_) => Err(format!("the poll took more than {POLL_TIME:?}")),
     };
-    let mut client = shared.lend().await.map_err(|e| e.to_string())?;
-    // Only the member that holds the schedule's partition writes: one that lost it meanwhile keeps nothing.
-    if client.heartbeat(member).await.map_err(|e| e.to_string())? != GroupState::Stable {
+    let mut client = t.shared.lend().await.map_err(|e| e.to_string())?;
+    if !t.still_held(&mut client).await? {
         return Ok(());
     }
     let now = now_ms();
@@ -101,10 +82,10 @@ async fn poll_once(
                 .iter()
                 .map(|(id, value)| {
                     let value: Json = serde_json::from_str(&value.to_json()).unwrap_or(Json::Null);
-                    let details = json!({
+                    let details = t.details(json!({
                         "trigger": "storage", "place": place, "folder": watch.folder, "id": id, "at": iso(now),
                         "polled": iso(slot),
-                    });
+                    }));
                     Outgoing {
                         key: None,
                         value: Some(Bytes::from(envelope(&value, &details))),
@@ -112,7 +93,7 @@ async fn poll_once(
                     }
                 })
                 .collect();
-            batch.push(seen_record(&found.seen, &watching));
+            batch.push(t.seen(&found.seen, &watching));
             batch
         }
         Err(error) => {
@@ -122,48 +103,13 @@ async fn poll_once(
             });
             let said = crate::keep_values::failing(&error);
             if seen.failing.as_deref() != Some(said.as_str()) {
-                say_failed(shared, topics, workflow, slot, &error, started).await;
+                let trigger = json!({ "trigger": "storage", "polled": iso(slot) });
+                t.say_failed("poll", trigger, &error, started).await;
             }
             seen.failing = Some(said);
             seen.slot = slot;
-            vec![seen_record(&seen, &watching)]
+            vec![t.seen(&seen, &watching)]
         }
     };
-    client
-        .produce(&topics.input, SCHEDULE_PARTITION, &batch, now)
-        .await
-        .map(|_| ())
-        .map_err(|e| format!("cannot keep the poll: {e}"))
-}
-
-/// A failed poll in the workflow's history, as a failed run is: why, and when.
-async fn say_failed(
-    shared: &Shared,
-    topics: &Topics,
-    workflow: &Workflow,
-    slot: i64,
-    error: &str,
-    started: Instant,
-) {
-    let id = format!("poll-{slot}");
-    let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let history = json!({
-        "status": "failed", "error": error, "ms": ms,
-        "steps": [{ "name": "poll", "kind": "poll", "attempts": 1, "ms": ms, "result": null, "error": error }],
-        "run": id, "at": now_ms(), "event": null,
-        "trigger": { "trigger": "storage", "polled": iso(slot) },
-    });
-    let message = Outgoing {
-        key: Some(Bytes::from(id.into_bytes())),
-        value: Some(Bytes::from(
-            crate::keep_values::in_history(history).to_string().into_bytes(),
-        )),
-        headers: Vec::new(),
-    };
-    match shared.produce(&topics.runs, 0, vec![message]).await {
-        Ok(_) => crate::usage::written(topics.id()),
-        Err(e) => {
-            tracing::warn!(workflow = workflow.id, error = %e, "a failed poll could not be kept in the history");
-        }
-    }
+    t.write(&mut client, &batch).await
 }

@@ -31,6 +31,7 @@ mod live;
 pub mod mongo;
 mod named;
 pub mod trigger;
+pub mod write_rows;
 
 use std::time::Duration;
 
@@ -91,13 +92,21 @@ const SETTINGS: &[&str] = &[
     "sql",
     "params",
     "statements",
+    "write_rows",
     "transaction",
     "read_only",
     "max_rows",
     "timeout",
 ];
 /// The settings only the newer form of a `postgres` step has.
-const NEWER: &[&str] = &["statements", "transaction", "read_only", "max_rows", "timeout"];
+const NEWER: &[&str] = &[
+    "statements",
+    "write_rows",
+    "transaction",
+    "read_only",
+    "max_rows",
+    "timeout",
+];
 
 /// One statement of a step: its SQL, and an expression for each of its values.
 #[derive(Debug, Clone)]
@@ -112,6 +121,8 @@ pub struct Query {
     pub db: Db,
     pub credential: String,
     pub statements: Vec<StatementDef>,
+    /// A list of records written to a table, in place of statements (see [`write_rows`]).
+    pub write: Option<write_rows::WriteRows>,
     pub transaction: bool,
     /// Only reads: the SQL is checked to, and runs where the database keeps it from writing.
     pub read_only: bool,
@@ -229,8 +240,21 @@ pub(crate) fn parse(
             .collect::<Result<_, _>>()?;
         Ok((sql, values))
     };
+    let write = match s.get("write_rows") {
+        None => None,
+        Some(w) => {
+            if let Some(k) = ["sql", "statements", "params", "read_only", "max_rows"]
+                .iter()
+                .find(|k| s.contains_key(**k))
+            {
+                return Err(format!("{at}.{k}: not with write_rows, which writes its own SQL"));
+            }
+            Some(write_rows::parse(w, &format!("{at}.write_rows"), expression)?)
+        }
+    };
     let mut statements = Vec::new();
     match (s.get("sql"), s.get("statements")) {
+        (None, None) if write.is_some() => {}
         (Some(sql), None) => {
             let (sql, params) = params_of(
                 s.get("params"),
@@ -312,6 +336,7 @@ pub(crate) fn parse(
             .into_iter()
             .map(|(sql, params, _)| StatementDef { sql, params })
             .collect(),
+        write,
         transaction,
         read_only,
         max_rows,
@@ -377,6 +402,9 @@ pub(crate) async fn run(effects: &dyn Effects, q: &Query, env: &Env<'_>) -> Resu
             q.db.name(),
             q.db.name()
         ));
+    }
+    if let Some(w) = &q.write {
+        return write_rows::run(effects, q, w, credential, env).await;
     }
     let mut statements = Vec::with_capacity(q.statements.len());
     let mut bytes = 0usize;

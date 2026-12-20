@@ -1,0 +1,43 @@
+format: 2
+name: Expenses over a threshold are approved first
+description: >-
+  An expense claim comes in on a form. A claim over the threshold waits for Finance to approve it in Slack; a
+  smaller one is paid at once. The person who claimed is told by e-mail either way.
+trigger:
+  form:
+    title: Claim an expense
+    fields:
+      - { name: name, label: Your name, type: text, required: true }
+      - { name: email, label: Your e-mail, type: email, required: true }
+      - { name: amount, label: Amount, type: number, required: true }
+      - { name: what, label: What it was for, type: text }
+sample: { name: Mia Example, email: mia@example.com, amount: 620, what: Train tickets }
+goal:
+  what: Every claim is answered
+  measure: "{{ If(IsBlank(steps.settings.threshold), 0, 1) }}"
+  target: at least 1
+  unit: claims answered
+cases:
+  - name: a-small-claim
+    input: { name: Sam Example, email: sam@example.com, amount: 40, what: Taxi }
+steps:
+  - name: settings
+    set:
+      threshold: "{{ 500 }}"
+      channel: '{{ "#finance" }}'
+  - name: size
+    if:
+      when: "{{ value.amount > 500 }}"
+      then:
+        - name: ask
+          slack: { action: send, credential: slack, channel: "{{ steps.settings.channel }}", text: '{{ "Claim of " & amount & " to approve: " & what }}' }
+          retry: { attempts: 3, wait: 15s }
+        - name: decide
+          approval: { title: '{{ "Pay " & amount & "?" }}', timeout: 3d, on_timeout: continue }
+      else:
+        - name: pay
+          http: { method: POST, url: "https://pay.example.com/claims", json: { amount: "{{ amount }}", to: "{{ email }}" } }
+          retry: { attempts: 3, wait: 30s }
+  - name: tell
+    email: { credential: mail, to: "{{ email }}", subject: Your expense claim, text: '{{ "Thank you, " & name & ". We have your claim." }}' }
+    on_error: continue

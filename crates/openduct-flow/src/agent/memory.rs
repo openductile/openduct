@@ -642,6 +642,15 @@ impl crate::effects::Memory for LogMemory {
     }
 }
 
+/// What a test run or a preview shows for a memory it does not keep.
+pub(crate) fn not_kept(key: &str, turns: Option<&Value>) -> Value {
+    Value::from_json(&json!({
+        "test": "not kept",
+        "key": key,
+        "turns": turns.map_or(Json::Null, super::as_json),
+    }))
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod turn_tests {

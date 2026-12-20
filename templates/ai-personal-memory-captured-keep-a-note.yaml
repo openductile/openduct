@@ -1,0 +1,79 @@
+format: 2
+name: Personal memory, captured - keep a note
+description: >-
+  The part of a personal memory that keeps one note, for the workflows that take notes in - "Personal memory,
+  captured and asked on Telegram" and "Personal memory, captured from a web form" run it, and so can any workflow of
+  yours (run_workflow, with the note's text and where it came from). The note is cleaned: spaces trimmed, at most
+  4,000 characters. When it holds a link, or is given one, the page is read and its title and the start of its text
+  are kept with it. A note already kept - the same words and link, whatever their case and extra spaces - is not kept
+  again, and costs nothing. Otherwise the note's text, with the page's title and up to 6,000 characters of the page's
+  text, goes to your AI credential's embedding model to make its vector, and nothing else reaches a model; the note
+  is kept in the data table notes with its source and the time it was kept (created_at). Needs: an AI credential
+  called model with an embedding model, and a data table called notes - text, source, link, page_title, page_text and
+  hash as text, embedding as a vector - which the studio offers to make.
+category: AI
+trigger: manual
+# What a test runs on: what a calling workflow gives it.
+sample:
+  text: "Ask Lena about the lakeside venue for the March offsite https://example.com/venues/lakeside"
+  source: telegram
+  url: ""
+steps:
+  - name: note
+    set:
+      # Trim takes the spaces off both ends and makes each run of spaces inside one.
+      text: '{{ Left(Trim(Coalesce(value.text, "")), 4000) }}'
+      source: '{{ If(IsBlank(value.source), "other", Left(Trim(value.source), 40)) }}'
+      # The link given, or else the first one in the text (without the full stop or bracket after it).
+      link: >-
+        {{ Left(If(Len(Trim(Coalesce(value.url, ""))) > 0, Trim(value.url),
+        RegexReplace(Coalesce(regex_extract(Coalesce(value.text, ""), "https?://[^\s<>]+"), ""), "[.,;:!?)]+$", "")), 2000) }}
+  - name: key
+    set:
+      hash: '{{ Hash(Lower(steps.note.text) & " " & steps.note.link) }}'
+  - name: seen
+    table: { name: notes, action: count, where: { hash: "{{ steps.key.hash }}" } }
+  - name: new
+    if:
+      when: "{{ And(Len(steps.note.text) > 0, steps.seen.count = 0) }}"
+      then:
+        - name: linked
+          if:
+            when: "{{ Len(steps.note.link) > 0 }}"
+            then:
+              - name: page
+                web: { url: "{{ steps.note.link }}", format: text, max_chars: 6000 }
+                # A page that cannot be read leaves the note to be kept without it.
+                on_error: continue
+        - name: read
+          set:
+            title: '{{ If(Or(IsMissing(steps.page), Not(IsBlank(steps.page.error))), "", Left(Coalesce(steps.page.title, ""), 300)) }}'
+            text: '{{ If(Or(IsMissing(steps.page), Not(IsBlank(steps.page.error))), "", Coalesce(steps.page.text, "")) }}'
+        - name: vector
+          embed:
+            credential: model
+            input: >-
+              {{ steps.note.text & If(Len(steps.read.title & steps.read.text) > 0, Char(10) & Char(10) & steps.read.title
+              & Char(10) & steps.read.text, "") }}
+          retry: { attempts: 3, wait: 20s }
+        - name: kept
+          table:
+            name: notes
+            # By its hash: two runs keeping the same note at once keep one row.
+            action: upsert
+            key: hash
+            row:
+              text: "{{ steps.note.text }}"
+              source: "{{ steps.note.source }}"
+              link: "{{ steps.note.link }}"
+              page_title: "{{ steps.read.title }}"
+              page_text: "{{ Left(steps.read.text, 2000) }}"
+              hash: "{{ steps.key.hash }}"
+              embedding: "{{ steps.vector.embedding }}"
+  # What the calling workflow is given: this, the run's last step.
+  - name: answer
+    set:
+      kept: "{{ And(Len(steps.note.text) > 0, steps.seen.count = 0) }}"
+      already: "{{ steps.seen.count > 0 }}"
+      empty: "{{ Len(steps.note.text) = 0 }}"
+      page_title: '{{ If(IsMissing(steps.read), "", steps.read.title) }}'

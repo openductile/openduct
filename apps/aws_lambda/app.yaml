@@ -1,0 +1,248 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# AWS Lambda: written by hand from the AWS Lambda API reference, read 2026-12-19:
+# https://docs.aws.amazon.com/lambda/latest/api/ - ListFunctions, GetFunction, Invoke, CreateFunction,
+# UpdateFunctionCode, UpdateFunctionConfiguration, DeleteFunction, ListAliases, ListVersionsByFunction,
+# ListEventSourceMappings, GetFunctionConfiguration, PublishVersion, ListTags, TagResource, UntagResource.
+# Signed with AWS Signature Version 4.
+format: 2
+app: aws_lambda
+name: AWS Lambda
+category: cloud
+description: Serverless functions in AWS Lambda - listed, looked up, run, made, changed and removed.
+docs: https://docs.aws.amazon.com/lambda/latest/api/
+hosts:
+  - lambda.us-east-1.amazonaws.com
+  - lambda.us-east-2.amazonaws.com
+  - lambda.us-west-1.amazonaws.com
+  - lambda.us-west-2.amazonaws.com
+  - lambda.af-south-1.amazonaws.com
+  - lambda.ap-east-1.amazonaws.com
+  - lambda.ap-south-1.amazonaws.com
+  - lambda.ap-south-2.amazonaws.com
+  - lambda.ap-northeast-1.amazonaws.com
+  - lambda.ap-northeast-2.amazonaws.com
+  - lambda.ap-northeast-3.amazonaws.com
+  - lambda.ap-southeast-1.amazonaws.com
+  - lambda.ap-southeast-2.amazonaws.com
+  - lambda.ap-southeast-3.amazonaws.com
+  - lambda.ca-central-1.amazonaws.com
+  - lambda.eu-central-1.amazonaws.com
+  - lambda.eu-central-2.amazonaws.com
+  - lambda.eu-west-1.amazonaws.com
+  - lambda.eu-west-2.amazonaws.com
+  - lambda.eu-west-3.amazonaws.com
+  - lambda.eu-south-1.amazonaws.com
+  - lambda.eu-north-1.amazonaws.com
+  - lambda.me-south-1.amazonaws.com
+  - lambda.me-central-1.amazonaws.com
+  - lambda.sa-east-1.amazonaws.com
+  - lambda.il-central-1.amazonaws.com
+base_url: "https://lambda.{{ credential.region }}.amazonaws.com"
+sign_in:
+  - id: aws_lambda
+    label: An access key
+    fields:
+      - { name: access_key_id, label: Access key ID }
+      - { name: secret_access_key, label: Secret access key, secret: true }
+      - { name: session_token, label: Session token (temporary keys only), secret: true, optional: true }
+      - { name: region, label: "Region (us-east-1, eu-west-1, ...)" }
+    aws:
+      service: lambda
+      region: "{{ credential.region }}"
+      access_key: "{{ credential.access_key_id }}"
+      secret: "{{ credential.secret_access_key }}"
+      session_token: "{{ credential.session_token }}"
+error: "status < 400 ? null : (has(value.Message) ? value.Message : (has(value.message) ? value.message : null))"
+check: list_functions
+actions:
+  list_functions:
+    label: List functions
+    description: Every function in the account and region, with its name, runtime, memory and when it was last changed.
+    method: GET
+    path: /2015-03-31/functions
+    query: { MaxItems: "50" }
+    items: value.Functions
+    next: "has(value.NextMarker) && value.NextMarker != null ? {'Marker': value.NextMarker} : null"
+    output: { FunctionName: text, FunctionArn: text, Runtime: text, Handler: text, CodeSize: number, Description: text, Timeout: number, MemorySize: number, LastModified: text, Role: text, Version: text, PackageType: text, Architectures: list }
+  get_function:
+    label: Look up a function
+    description: One function by its name or ARN, with its code location, configuration and tags.
+    method: GET
+    path: "/2015-03-31/functions/{{ input.function_name }}"
+    inputs:
+      - { name: function_name, label: "The function's name or ARN", required: true }
+    output: { Configuration: record, Code: record, Tags: record }
+  get_function_configuration:
+    label: A function's configuration
+    description: The configuration of a function - its runtime, handler, memory, timeout, environment and layers.
+    method: GET
+    path: "/2015-03-31/functions/{{ input.function_name }}/configuration"
+    inputs:
+      - { name: function_name, label: "The function's name or ARN", required: true }
+    output: { FunctionName: text, FunctionArn: text, Runtime: text, Handler: text, MemorySize: number, Timeout: number, Environment: record, Layers: list, Description: text, LastModified: text }
+  invoke_function:
+    label: Run a function
+    description: >-
+      A function called with a JSON payload, and what it answered. Waits for it to finish (up to 300 seconds
+      for a function that takes that long). The step fails when the function fails.
+    write: true
+    method: POST
+    path: "/2015-03-31/functions/{{ input.function_name }}/invocations"
+    timeout: 300
+    inputs:
+      - { name: function_name, label: "The function's name or ARN", required: true }
+      - { name: payload, label: "What to send it (JSON)", kind: record }
+      - { name: qualifier, label: "A version or alias (the latest when empty)" }
+    query:
+      Qualifier: "{{ input.qualifier }}"
+    headers:
+      X-Amz-Invocation-Type: RequestResponse
+      Content-Type: application/json
+    send: "{{ input.payload }}"
+    result: value
+    error: "'x-amz-function-error' in headers && headers['x-amz-function-error'] != null ? (has(value.errorMessage) ? value.errorMessage : 'The function failed') : null"
+    output: {}
+  invoke_async:
+    label: Run a function without waiting
+    description: >-
+      A function called without waiting for its answer - it runs on its own and nothing comes back.
+      Good for a step that only needs to start work.
+    write: true
+    method: POST
+    path: "/2015-03-31/functions/{{ input.function_name }}/invocations"
+    inputs:
+      - { name: function_name, label: "The function's name or ARN", required: true }
+      - { name: payload, label: "What to send it (JSON)", kind: record }
+      - { name: qualifier, label: "A version or alias" }
+    query:
+      Qualifier: "{{ input.qualifier }}"
+    headers:
+      X-Amz-Invocation-Type: Event
+      Content-Type: application/json
+    send: "{{ input.payload }}"
+    result: "{'status': 'accepted'}"
+    output: { status: text }
+  update_function_configuration:
+    label: Change a function's settings
+    description: >-
+      The settings of a function changed - its memory, timeout, environment variables, handler or description.
+      Only what is given is changed; the rest stays as it is.
+    write: true
+    method: PUT
+    path: "/2015-03-31/functions/{{ input.function_name }}/configuration"
+    inputs:
+      - { name: function_name, label: "The function's name or ARN", required: true }
+      - { name: memory_size, label: "Memory in MB (128 to 10240)", kind: number }
+      - { name: timeout, label: "Timeout in seconds (up to 900)", kind: number }
+      - { name: handler, label: "The handler (index.handler)" }
+      - { name: description, label: Description }
+      - { name: environment, label: "Environment variables (as JSON)", kind: record }
+      - { name: runtime, label: "Runtime (nodejs22.x, python3.13, ...)" }
+    send:
+      FunctionName: "{{ input.function_name }}"
+      MemorySize: "{{ input.memory_size }}"
+      Timeout: "{{ input.timeout }}"
+      Handler: "{{ input.handler }}"
+      Description: "{{ input.description }}"
+      Environment: { Variables: "{{ input.environment }}" }
+      Runtime: "{{ input.runtime }}"
+    output: { FunctionName: text, FunctionArn: text, Runtime: text, Handler: text, MemorySize: number, Timeout: number, LastModified: text }
+  delete_function:
+    label: Delete a function
+    description: A function removed, by its name or ARN; every version and alias of it is gone too.
+    write: true
+    method: DELETE
+    path: "/2015-03-31/functions/{{ input.function_name }}"
+    inputs:
+      - { name: function_name, label: "The function's name or ARN", required: true }
+      - { name: qualifier, label: "Only this version or alias" }
+    query:
+      Qualifier: "{{ input.qualifier }}"
+    result: "{'deleted': true, 'function': input.function_name}"
+    output: { deleted: boolean, function: text }
+  list_aliases:
+    label: List a function's aliases
+    description: Every alias of a function, with the version each points to and its routing if any.
+    method: GET
+    path: "/2015-03-31/functions/{{ input.function_name }}/aliases"
+    inputs:
+      - { name: function_name, label: "The function's name or ARN", required: true }
+    query: { MaxItems: "100" }
+    items: value.Aliases
+    next: "has(value.NextMarker) && value.NextMarker != null ? {'Marker': value.NextMarker} : null"
+    output: { AliasArn: text, Name: text, FunctionVersion: text, Description: text, RoutingConfig: record }
+  list_versions:
+    label: List a function's versions
+    description: Every published version of a function, newest first.
+    method: GET
+    path: "/2015-03-31/functions/{{ input.function_name }}/versions"
+    inputs:
+      - { name: function_name, label: "The function's name or ARN", required: true }
+    query: { MaxItems: "50" }
+    items: value.Versions
+    next: "has(value.NextMarker) && value.NextMarker != null ? {'Marker': value.NextMarker} : null"
+    output: { FunctionName: text, FunctionArn: text, Version: text, Runtime: text, LastModified: text, Description: text }
+  publish_version:
+    label: Publish a version
+    description: >-
+      The current code and settings of a function kept as a numbered version that does not change.
+    write: true
+    method: POST
+    path: "/2015-03-31/functions/{{ input.function_name }}/versions"
+    inputs:
+      - { name: function_name, label: "The function's name or ARN", required: true }
+      - { name: description, label: A note about this version }
+    send:
+      Description: "{{ input.description }}"
+    output: { FunctionName: text, FunctionArn: text, Version: text, Runtime: text, LastModified: text }
+  list_event_source_mappings:
+    label: List event source mappings
+    description: >-
+      The event sources connected to a function - SQS queues, Kinesis streams, DynamoDB streams - with
+      their status and batch size; all, or one function's.
+    method: GET
+    path: /2015-03-31/event-source-mappings
+    inputs:
+      - { name: function_name, label: "Only this function's (name or ARN)" }
+    query:
+      FunctionName: "{{ input.function_name }}"
+      MaxItems: "100"
+    items: value.EventSourceMappings
+    next: "has(value.NextMarker) && value.NextMarker != null ? {'Marker': value.NextMarker} : null"
+    output: { UUID: text, EventSourceArn: text, FunctionArn: text, State: text, BatchSize: number, LastModified: text }
+  list_tags:
+    label: List a function's tags
+    description: The tags on a function, by its ARN.
+    method: GET
+    path: "/2015-03-31/tags/{{ input.function_arn }}"
+    inputs:
+      - { name: function_arn, label: "The function's ARN", required: true }
+    result: value.Tags
+    output: {}
+  tag_function:
+    label: Tag a function
+    description: Tags added to a function; a tag that is there already is replaced.
+    write: true
+    method: POST
+    path: "/2015-03-31/tags/{{ input.function_arn }}"
+    inputs:
+      - { name: function_arn, label: "The function's ARN", required: true }
+      - { name: tags, label: "The tags (as JSON)", required: true, kind: record }
+    send:
+      Tags: "{{ input.tags }}"
+    result: "{'tagged': true}"
+    output: { tagged: boolean }
+  untag_function:
+    label: Remove tags from a function
+    description: Tags removed from a function, by their keys.
+    write: true
+    method: DELETE
+    path: "/2015-03-31/tags/{{ input.function_arn }}"
+    inputs:
+      - { name: function_arn, label: "The function's ARN", required: true }
+      - { name: tag_keys, label: "Which tags to remove, separated by commas", required: true, kind: list }
+    query:
+      tagKeys: "{{ input.tag_keys }}"
+    result: "{'untagged': true}"
+    output: { untagged: boolean }

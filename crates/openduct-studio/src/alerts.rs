@@ -163,7 +163,8 @@ fn message(channel: &AlertChannel, text: &str) -> Value {
 /// Sends `text` through `channel`, with the workspace's own credential.
 async fn send(state: &State, workspace: &str, channel: &AlertChannel, text: &str) -> Result<(), String> {
     let workflow = Workflow::from_json(&message(channel, text), Some("alert")).map_err(|e| e.to_string())?;
-    let effects = state.effects_for(workspace)?;
+    // The studio's own alert to the workspace's people, where they chose: no test list holds it.
+    let effects = state.effects_of(workspace, false)?;
     let event = Event {
         value: ExprValue::Null,
         details: ExprValue::Null,

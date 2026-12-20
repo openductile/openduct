@@ -1,0 +1,27 @@
+format: 2
+name: Orders are copied to the warehouse database every 15 minutes
+description: New orders are read from the shop's API and written to the warehouse database.
+trigger:
+  schedule: { every: 15m }
+sample: { scheduled_at: "2026-12-01T15:00:00Z" }
+on_failure: tell-ops
+timeout: 10m
+steps:
+  - name: orders
+    http: { url: "https://shop.example.com/api/orders?since=today" }
+    retry: { attempts: 5, wait: 1m }
+  - name: reserve
+    http: { method: POST, url: "https://shop.example.com/api/reservations", json: { count: "{{ CountRows(steps.orders.body.orders) }}" } }
+    undo:
+      name: release
+      http: { method: DELETE, url: "https://shop.example.com/api/reservations/latest" }
+  - name: copy
+    for_each:
+      items: "{{ steps.orders.body.orders }}"
+      steps:
+        - name: write
+          postgres: { credential: warehouse, sql: "insert into orders (id, customer_email) values ($1, $2)", params: ["{{ item.id }}", "{{ item.customer_email }}"] }
+          retry: { attempts: 3, wait: 5s }
+  - name: summary
+    summarise: { credential: local_model, model: llama-3, text: "{{ steps.orders.body.note }}" }
+    on_error: continue

@@ -58,9 +58,28 @@ pub(super) async fn run(
     // The description has its personal data and secrets masked, as every model's request.
     let answer =
         as_json(&crate::masking::send(effects, post_json(credential, "images/generations", &body)?).await?);
+    let base = text(fields, "name");
+    let base = if base.trim().is_empty() {
+        "picture".to_owned()
+    } else {
+        base.trim().to_owned()
+    };
     if answer.get("test").is_some() {
+        // A test run's request, shown - and a stand-in for each picture, one transparent dot named as a real run
+        // names it, so that what is done with it (an upload, an e-mail's attachment, a resize) is tried too.
+        let mut made = Vec::new();
+        for i in 1..=count {
+            let name = if count == 1 {
+                format!("{base}.png")
+            } else {
+                format!("{base}-{i}.png")
+            };
+            let file = files.make(effects, &name, "image/png", STAND_IN.to_vec()).await?;
+            made.push(serde_json::from_str::<Json>(&file.to_json()).unwrap_or(Json::Null));
+        }
         let mut shown = answer;
-        put(&mut shown, "files", json!([]));
+        put(&mut shown, "file", made.first().cloned().unwrap_or(Json::Null));
+        put(&mut shown, "files", Json::Array(made));
         return Ok(shown);
     }
     let pictures = answered(&answer)?
@@ -69,12 +88,6 @@ pub(super) async fn run(
         .filter(|d| !d.is_empty())
         .ok_or("the service's answer holds no pictures")?
         .clone();
-    let base = text(fields, "name");
-    let base = if base.trim().is_empty() {
-        "picture".to_owned()
-    } else {
-        base.trim().to_owned()
-    };
     let mut made = Vec::new();
     let mut revised = Vec::new();
     for (i, picture) in pictures.iter().take(MAX_PICTURES as usize).enumerate() {
@@ -124,6 +137,14 @@ pub(super) async fn run(
     }
     Ok(result)
 }
+
+/// A real picture for a test run: one transparent dot, as a PNG.
+pub(super) const STAND_IN: [u8; 68] = [
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52, 0x00,
+    0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00,
+    0x00, 0x00, 0x0B, 0x49, 0x44, 0x41, 0x54, 0x78, 0xDA, 0x63, 0x60, 0x00, 0x02, 0x00, 0x00, 0x05, 0x00,
+    0x01, 0xE9, 0xFA, 0xDC, 0xD8, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+];
 
 /// A picture fetched from the address the service gave: its bytes and the type it was sent as.
 async fn fetched(effects: &dyn Effects, url: &str, what: &str) -> Result<(Vec<u8>, String), String> {

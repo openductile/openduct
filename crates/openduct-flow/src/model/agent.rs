@@ -14,6 +14,10 @@ use super::{KINDS, Kind, MAX_STEPS, Reader, Step, duration, text};
 use crate::agent::{
     Agent, Limits, MAX_AGENT_DEPTH, MAX_TOOLS, MemoryDef, Output, ToolDef, ToolKind, ToolSpec, check_schema,
 };
+use approving::approve;
+
+#[path = "agent_approve.rs"]
+mod approving; // `approve`: the calls a person says yes to first, and what their message shows
 
 const SETTINGS: &[&str] = &[
     "credential",
@@ -86,17 +90,6 @@ fn count(
     }
 }
 
-/// The JSON-schema type of an app's input kind.
-fn json_type(kind: &str) -> &'static str {
-    match kind {
-        "number" => "number",
-        "boolean" => "boolean",
-        "list" => "array",
-        "record" => "object",
-        _ => "string",
-    }
-}
-
 impl Reader {
     pub(super) fn agent(&mut self, body: &Json, at: &str) -> Result<Kind, String> {
         let s = settings(body, at)?;
@@ -132,6 +125,7 @@ impl Reader {
             &tools,
             &format!("{at}.allow"),
             "the tools that may run",
+            false,
         )?;
         let (approve, approve_wait) = approve(s.get("approve"), &tools, at, (&self.language, self.format))?;
         let temperature = match s.get("temperature") {
@@ -349,7 +343,7 @@ impl Reader {
             }
             out.push(self.tool(t, name, description, &place)?);
         }
-        Ok(out)
+        crate::agent::table_tool::check_names(&out, at).map(|()| out)
     }
 
     /// One tool: its step, with the arguments it takes filled in where the step does not say.
@@ -422,6 +416,7 @@ impl Reader {
         }
         // browser: `browse` is a tool of its own kind - one browser session for the agent's turns.
         if kind == "browse" {
+            self.kinds.insert("browser".to_owned()); // policies
             let def = crate::browser::tool::parse(
                 t.get("browse").unwrap_or(&Json::Null),
                 &format!("{at}.browse"),
@@ -443,6 +438,10 @@ impl Reader {
                 handoff,
             });
         }
+        // A data table the model uses itself: each action a tool, made from its columns when the run starts.
+        if kind == "table" && super::tables::agent_tool::is_direct(t.get("table")) {
+            return self.table_tool(t, name, description, at);
+        }
         if NOT_TOOLS.contains(&kind.as_str()) || !known(kind) {
             return Err(format!(
                 "{at}.{kind}: not a step a tool runs (http, javascript, python, run_workflow, agent, an app's action, \
@@ -453,6 +452,7 @@ impl Reader {
         if self.count > MAX_STEPS {
             return Err(format!("more than {MAX_STEPS} steps"));
         }
+        self.kinds.insert(kind.clone()); // policies
         let mut body = t.get(kind.as_str()).cloned().unwrap_or(Json::Null);
         let mut fills = Vec::new();
         let mut parameters = t.get("parameters").cloned();
@@ -508,7 +508,7 @@ impl Reader {
                         };
                         properties.insert(
                             input.name.clone(),
-                            json!({ "type": json_type(&input.kind), "description": said }),
+                            json!({ "type": super::kinds::json_type(&input.kind), "description": said }),
                         );
                         if input.required {
                             required.push(input.name.clone());
@@ -838,12 +838,14 @@ fn output(source: Option<&Json>, at: &str) -> Result<Output, String> {
 
 /// A list of an agent's tools by name (`allow`, `approve`): none when it is not given. The think tool is named by the
 /// word it is written with as well as by the name a model is offered; an MCP server's tools are known only when the
-/// run starts, so an agent with a server takes names it does not know yet.
+/// run starts, so an agent with a server takes names it does not know yet. A data table's tool stands for its
+/// actions: every one, or - `writes` - those that change its table.
 fn tool_names(
     source: Option<&Json>,
     tools: &[ToolDef],
     at: &str,
     what: &str,
+    writes: bool,
 ) -> Result<Option<Vec<String>>, String> {
     let list = match source {
         None | Some(Json::Null) => return Ok(None),
@@ -858,108 +860,12 @@ fn tool_names(
             Some(think) if name == crate::agent::kits::THINK => think.spec.name.as_str(),
             _ => name,
         };
-        if !served && !tools.iter().any(|t| t.spec.name == name) {
+        if !served && !tools.iter().any(|t| crate::agent::table_tool::named(t, name)) {
             return Err(format!("{at}[{i}]: {name:?} is not one of its tools"));
         }
         names.push(name.to_owned());
     }
-    Ok(Some(names))
-}
-
-/// `approve`: the tools each of whose calls a person approves before it runs - a list of them, or the list as
-/// `tools` beside how long a run waits for the answer (`timeout`: 7 days unless it says, at most 90), the approval
-/// page's `title`, `description` and `approvers`, and `via`: a messenger or e-mail each call is asked in too
-/// ([`crate::agent::park`], [`crate::messenger_wait`]).
-fn approve(
-    source: Option<&Json>,
-    tools: &[ToolDef],
-    at: &str,
-    how: (&str, crate::template::Format),
-) -> Result<(Vec<String>, Option<crate::agent::park::ApproveWait>), String> {
-    const SETTINGS: &[&str] = &["tools", "timeout", "title", "description", "approvers", "via"];
-    let at = format!("{at}.approve");
-    let Some(Json::Object(s)) = source else {
-        let names = approved(source, tools, &at)?;
-        return Ok((
-            names.clone(),
-            (!names.is_empty())
-                .then(|| approve_wait(&Map::new(), &at, how))
-                .transpose()?,
-        ));
-    };
-    if let Some(k) = s.keys().find(|k| !SETTINGS.contains(&k.as_str())) {
-        return Err(format!(
-            "{at}.{k}: not a setting of approve ({})",
-            SETTINGS.join(", ")
-        ));
-    }
-    let names = approved(s.get("tools"), tools, &format!("{at}.tools"))?;
-    if names.is_empty() {
-        return Err(format!(
-            "{at}.tools: the tools whose calls a person approves first"
-        ));
-    }
-    Ok((names, Some(approve_wait(s, &at, how)?)))
-}
-
-/// How a run waits for a person to approve an agent's call: `approve`'s timeout and its page.
-fn approve_wait(
-    s: &Map<String, Json>,
-    at: &str,
-    how: (&str, crate::template::Format),
-) -> Result<crate::agent::park::ApproveWait, String> {
-    let timeout = match text(s.get("timeout")) {
-        None => crate::agent::park::WAIT,
-        Some(t) => duration(t)
-            .filter(|d| *d >= Duration::from_secs(1) && *d <= crate::forms::MAX_TIMEOUT)
-            .ok_or_else(|| {
-                format!("{at}.timeout: how long a run waits for the answer, as 2h or 3d, at most 90d")
-            })?,
-    };
-    let mut page: Map<String, Json> = ["title", "description", "approvers"]
-        .into_iter()
-        .filter_map(|k| Some((k.to_owned(), s.get(k)?.clone())))
-        .collect();
-    let titled = page.contains_key("title");
-    if !titled {
-        page.insert("title".to_owned(), json!("Approve a call?")); // named after the tool when shown (park.rs)
-    }
-    let form = crate::forms::FormSpec::read(&page, at, how, crate::forms::Use::Approval)?;
-    // send and wait in a messenger: each call asked there too.
-    let via = s
-        .get("via")
-        .map(|v| crate::messenger_wait::read(v, &format!("{at}.via"), how))
-        .transpose()?
-        .map(Box::new);
-    Ok(crate::agent::park::ApproveWait {
-        timeout,
-        form,
-        titled,
-        via,
-    })
-}
-
-/// The tools each of whose calls a person approves before it runs. Not the notepad, which changes nothing; not a
-/// command or SSH tool, whose calls a person approves already.
-fn approved(source: Option<&Json>, tools: &[ToolDef], at: &str) -> Result<Vec<String>, String> {
-    let names =
-        tool_names(source, tools, at, "the tools whose calls a person approves first")?.unwrap_or_default();
-    for (i, name) in names.iter().enumerate() {
-        match tools.iter().find(|t| &t.spec.name == name).map(|t| &t.does) {
-            Some(ToolKind::Think) => {
-                return Err(format!(
-                    "{at}[{i}]: the notepad changes nothing - it needs nobody's approval"
-                ));
-            }
-            Some(ToolKind::Step { step, .. }) if matches!(step.kind, Kind::Shell(_)) => {
-                return Err(format!(
-                    "{at}[{i}]: a person approves each call of {name:?} already"
-                ));
-            }
-            _ => {}
-        }
-    }
-    Ok(names)
+    crate::agent::table_tool::expanded(names, tools, writes, at).map(Some)
 }
 
 #[cfg(test)]

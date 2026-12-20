@@ -1,0 +1,161 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Aircall: written by hand from Aircall's API References (one page, https://developer.aircall.io/api-references/,
+# read 2026-12-19): Basic Auth (the api_id as the user name, the api_token as the password); Pagination (page and
+# per_page, 20 by default and 50 at most, meta.next_page_link a whole address or null; calls and contacts stop at
+# 10,000 items); Errors ({error, message, errors, troubleshoot, success: false}; a request stopped at the gateway
+# may answer with less); List all Calls (GET /v1/calls: from, to, order, fetch_contact), Search Calls
+# (GET /v1/calls/search: also direction, user_id, phone_number), Retrieve a Call (GET /v1/calls/:id, {call}),
+# Tag a Call (POST /v1/calls/:id/tags with {tags: [tag ids]}, answered 201 with no body shown), List all Tags
+# (GET /v1/tags, {tags}), Search Contacts (GET /v1/contacts/search: phone_number, email, from, to, order, order_by),
+# Create a Contact (POST /v1/contacts, phone_numbers required, {contact}), List all Users (GET /v1/users, {users}).
+# Labels and descriptions are our own words.
+format: 2
+app: aircall
+name: Aircall
+category: phone
+description: "Cloud phone calls and contacts in Aircall: calls listed, searched, looked up and tagged, contacts found and added, and users and tags listed."
+docs: https://developer.aircall.io/api-references/
+hosts: [api.aircall.io]
+base_url: "https://api.aircall.io/v1"
+sign_in:
+  - id: aircall
+    label: An API key
+    fields:
+      - { name: api_id, label: "The API ID (Aircall Dashboard: Integrations & API, API keys)" }
+      - { name: api_token, label: "The API token (shown once, when the key is made)", secret: true }
+    basic: { username: "{{ credential.api_id }}", password: "{{ credential.api_token }}" }
+# Aircall refuses with {"error": a title, "troubleshoot": what to do, "message", "errors", "success": false}.
+error: >-
+  status < 400 || type(value) != map ? null
+  : (has(value.troubleshoot) && value.troubleshoot != null ? string(value.troubleshoot)
+  : (has(value.error) && value.error != null ? string(value.error)
+  : (has(value.message) ? string(value.message) : null)))
+default_action: list_calls
+check: list_tags
+actions:
+  list_calls:
+    label: List calls
+    description: "The account's calls of the last six months, newest first unless you say, each with its direction, status, times, duration, the other party's number, the Aircall number, the user, recording, comments and tags."
+    method: GET
+    path: /calls
+    inputs:
+      - { name: from, label: "Only calls made after this time (a Unix timestamp, in seconds)" }
+      - { name: to, label: "Only calls made before this time (a Unix timestamp, in seconds)" }
+      - { name: order, label: "asc for the oldest first, desc for the newest first (desc unless you say)" }
+      - { name: fetch_contact, label: "Also give each call's contact", kind: boolean }
+    query:
+      per_page: "50"
+      order: '{{ If(IsBlank(input.order), "desc", input.order) }}'
+      from: "{{ input.from }}"
+      to: "{{ input.to }}"
+      fetch_contact: "{{ input.fetch_contact }}"
+    items: "has(value.calls) ? value.calls : []"
+    next: &next "has(value.meta) && has(value.meta.next_page_link) && value.meta.next_page_link != null ? value.meta.next_page_link : null"
+    max_pages: 10
+    output: &call { id: number, sid: text, direct_link: text, direction: text, status: text, missed_call_reason: text, started_at: number, answered_at: number, ended_at: number, duration: number, voicemail: text, recording: text, asset: text, raw_digits: text, user: record, contact: record, archived: boolean, assigned_to: record, transferred_by: record, transferred_to: record, cost: text, number: record, comments: list, tags: list, teams: list }
+  search_calls:
+    label: Search calls
+    description: "Calls of one direction, one user or one phone number, in a span of time if you like."
+    method: GET
+    path: /calls/search
+    inputs:
+      - { name: direction, label: "Only inbound or only outbound calls" }
+      - { name: user_id, label: "Only calls made or taken by this user (the user's id)" }
+      - { name: phone_number, label: "Only calls from or to this phone number" }
+      - { name: from, label: "Only calls made after this time (a Unix timestamp, in seconds)" }
+      - { name: to, label: "Only calls made before this time (a Unix timestamp, in seconds)" }
+      - { name: order, label: "asc for the oldest first, desc for the newest first (desc unless you say)" }
+      - { name: fetch_contact, label: "Also give each call's contact", kind: boolean }
+    query:
+      per_page: "50"
+      order: '{{ If(IsBlank(input.order), "desc", input.order) }}'
+      direction: "{{ input.direction }}"
+      user_id: "{{ input.user_id }}"
+      phone_number: "{{ input.phone_number }}"
+      from: "{{ input.from }}"
+      to: "{{ input.to }}"
+      fetch_contact: "{{ input.fetch_contact }}"
+    items: "has(value.calls) ? value.calls : []"
+    next: *next
+    max_pages: 10
+    output: *call
+  get_call:
+    label: Look up a call
+    description: "One call by its id: direction, status, times, duration, the numbers, the user, recording, comments and tags."
+    method: GET
+    path: "/calls/{{ input.call_id }}"
+    inputs:
+      - { name: call_id, label: "The call's id", required: true }
+      - { name: fetch_contact, label: "Also give the call's contact", kind: boolean }
+    query: { fetch_contact: "{{ input.fetch_contact }}" }
+    result: value.call
+    output: *call
+  add_tags:
+    label: Tag a call
+    description: "Tags put on a call, each by its id (List tags gives the ids); tags are made in the Aircall Dashboard."
+    write: true
+    method: POST
+    path: "/calls/{{ input.call_id }}/tags"
+    inputs:
+      - { name: call_id, label: "The call's id", required: true }
+      - { name: tags, label: "The tags' ids, as a list of numbers", required: true, kind: list }
+    send:
+      tags: "{{ input.tags }}"
+    result: "{'id': input.call_id, 'tags': input.tags, 'tagged': status == 201}"
+    output: { id: text, tags: list, tagged: boolean }
+  list_tags:
+    label: List tags
+    description: "The tags a call can be given, each with its id, name and colour."
+    method: GET
+    path: /tags
+    query: { per_page: "50" }
+    items: "has(value.tags) ? value.tags : []"
+    next: *next
+    max_pages: 5
+    output: { id: number, name: text, color: text, description: text }
+  search_contacts:
+    label: Find contacts
+    description: "The shared contacts with a phone number or an email address."
+    method: GET
+    path: /contacts/search
+    inputs:
+      - { name: phone_number, label: "The contact's phone number" }
+      - { name: email, label: "The contact's email address" }
+    query: { per_page: "50", phone_number: "{{ input.phone_number }}", email: "{{ input.email }}" }
+    items: "has(value.contacts) ? value.contacts : []"
+    next: *next
+    max_pages: 5
+    output: &contact { id: number, direct_link: text, first_name: text, last_name: text, company_name: text, information: text, is_shared: boolean, created_at: number, updated_at: number, emails: list, phone_numbers: list }
+  create_contact:
+    label: Add a contact
+    description: "A new contact, shared with the whole company, with at least one phone number. The same contact sent twice is added twice."
+    write: true
+    method: POST
+    path: /contacts
+    inputs:
+      - { name: phone_numbers, label: "Phone numbers, each a record of label and value (20 at most)", required: true, kind: list }
+      - { name: first_name, label: "First name" }
+      - { name: last_name, label: "Last name" }
+      - { name: company_name, label: "Company" }
+      - { name: information, label: "Anything else about the contact" }
+      - { name: emails, label: "Email addresses, each a record of label and value (20 at most)", kind: list }
+    send:
+      first_name: "{{ input.first_name }}"
+      last_name: "{{ input.last_name }}"
+      company_name: "{{ input.company_name }}"
+      information: "{{ input.information }}"
+      phone_numbers: "{{ input.phone_numbers }}"
+      emails: "{{ input.emails }}"
+    result: value.contact
+    output: *contact
+  list_users:
+    label: List users
+    description: "Every user of the account, with their name, email, whether they can take calls, the status they chose, time zone and language."
+    method: GET
+    path: /users
+    query: { per_page: "50" }
+    items: "has(value.users) ? value.users : []"
+    next: *next
+    max_pages: 5
+    output: { id: number, direct_link: text, name: text, email: text, available: boolean, availability_status: text, created_at: text, time_zone: text, language: text, substatus: text, wrap_up_time: number, extension: text }

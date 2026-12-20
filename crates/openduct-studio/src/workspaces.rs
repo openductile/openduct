@@ -12,6 +12,7 @@ use crate::State;
 use crate::api::{account_problem, changing, details_problem, new_user, signed_in, text};
 use crate::http::{Answer, Call, json, problem};
 use crate::model::{Member, Role, SCHEMA, Workspace, member_key, new_id, now};
+use crate::roles::Permission;
 
 pub(crate) async fn route(state: &State, call: &Call) -> Option<Answer> {
     let segments: Vec<&str> = call.path.trim_matches('/').split('/').collect();
@@ -75,6 +76,7 @@ async fn create(state: &State, call: &Call) -> Answer {
         updated: now(),
         deleted: None,
         alerts: Vec::new(),
+        two_factor_required: false,
     };
     if let Err(e) = state.model.workspaces.put(&workspace.id, &workspace).await {
         return problem(StatusCode::SERVICE_UNAVAILABLE, &e);
@@ -85,27 +87,42 @@ async fn create(state: &State, call: &Call) -> Answer {
     )
 }
 
-/// The signed-in user, as an admin of workspace `id` (the change's token checked); the refusal if not.
-async fn admin_of(state: &State, call: &Call, id: &str) -> Result<(crate::model::User, Workspace), Answer> {
-    let (user, _) = changing(state, call).await?;
+/// The signed-in user, as an admin of workspace `id` (the change's token checked) - or someone whose custom role
+/// allows this request there - with what they may do; the refusal if not.
+async fn admin_of(
+    state: &State,
+    call: &Call,
+    id: &str,
+) -> Result<(crate::model::User, Workspace, Vec<Permission>), Answer> {
+    let (user, cookie) = changing(state, call).await?;
     let found = state
         .model
         .workspaces_of(&user)
         .await
         .into_iter()
         .find(|(w, _)| w.id == id);
-    match found {
-        Some((w, Role::Admin)) => Ok((user, w)),
-        Some(_) => Err(problem(
+    let Some((w, role)) = found else {
+        return Err(problem(StatusCode::NOT_FOUND, "no such workspace"));
+    };
+    crate::two_factor::open_to(state, &cookie, &w)?; // two-factor sign-in
+    // custom roles: a member who manages members, or the workspace's settings, through a role of its own.
+    let custom = crate::roles::custom_permissions(state, &user, id).await;
+    let allowed = match &custom {
+        Some(p) => crate::roles::allows(p, &call.method, &call.path, Role::Admin),
+        None => role == Role::Admin,
+    };
+    if !allowed {
+        return Err(problem(
             StatusCode::FORBIDDEN,
             "this needs an admin's role in the workspace",
-        )),
-        None => Err(problem(StatusCode::NOT_FOUND, "no such workspace")),
+        ));
     }
+    let may = crate::roles::permissions_of(role, custom.as_deref());
+    Ok((user, w, may))
 }
 
 async fn rename(state: &State, call: &Call, id: &str) -> Answer {
-    let (_, mut workspace) = match admin_of(state, call, id).await {
+    let (_, mut workspace, _) = match admin_of(state, call, id).await {
         Ok(found) => found,
         Err(answer) => return answer,
     };
@@ -122,7 +139,7 @@ async fn rename(state: &State, call: &Call, id: &str) -> Answer {
 }
 
 async fn remove(state: &State, call: &Call, id: &str) -> Answer {
-    let (user, mut workspace) = match admin_of(state, call, id).await {
+    let (user, mut workspace, _) = match admin_of(state, call, id).await {
         Ok(found) => found,
         Err(answer) => return answer,
     };
@@ -167,18 +184,21 @@ async fn remove(state: &State, call: &Call, id: &str) -> Answer {
 }
 
 async fn members(state: &State, call: &Call, id: &str) -> Answer {
-    let (user, _) = match signed_in(state, call).await {
+    let (user, cookie) = match signed_in(state, call).await {
         Ok(s) => s,
         Err(answer) => return answer,
     };
-    if !state
+    let Some((workspace, _)) = state
         .model
         .workspaces_of(&user)
         .await
-        .iter()
-        .any(|(w, _)| w.id == id)
-    {
+        .into_iter()
+        .find(|(w, _)| w.id == id)
+    else {
         return problem(StatusCode::NOT_FOUND, "no such workspace");
+    };
+    if let Err(answer) = crate::two_factor::open_to(state, &cookie, &workspace) {
+        return answer; // two-factor sign-in
     }
     let users = state.model.users.all().await;
     let out: Vec<Value> = state
@@ -192,23 +212,37 @@ async fn members(state: &State, call: &Call, id: &str) -> Answer {
             users
                 .iter()
                 .find(|(_, u)| u.id == m.user && u.deleted.is_none())
-                .map(|(_, u)| json!({ "user": u.id, "email": u.email, "name": u.name, "role": m.role }))
+                .map(|(_, u)| {
+                    json!({ "user": u.id, "email": u.email, "name": u.name, "role": m.role,
+                            "custom_role": m.custom_role, "by_groups": m.by.starts_with("sign-in:") })
+                })
         })
         .collect();
     json(StatusCode::OK, &json!({ "members": out }))
 }
 
-fn role_of(body: &Value) -> Result<Role, Answer> {
-    serde_json::from_value(body.get("role").cloned().unwrap_or(json!("editor")))
-        .map_err(|_| problem(StatusCode::UNPROCESSABLE_ENTITY, "role: admin, editor or viewer"))
+/// The role a request gives, which the giver must hold every permission of (custom roles: no one gives more than
+/// they have).
+async fn given(
+    state: &State,
+    call: &Call,
+    id: &str,
+    may: &[Permission],
+) -> Result<(Role, Option<String>), Answer> {
+    let (role, custom) = crate::roles::asked(state, &call.body, id).await?;
+    let gives = custom
+        .as_ref()
+        .map_or_else(|| crate::roles::of_built_in(role), |c| c.permissions.clone());
+    crate::roles::within(may, &gives)?;
+    Ok((role, custom.map(|c| c.id)))
 }
 
 async fn add_member(state: &State, call: &Call, id: &str) -> Answer {
-    let (admin, _) = match admin_of(state, call, id).await {
+    let (admin, _, may) = match admin_of(state, call, id).await {
         Ok(found) => found,
         Err(answer) => return answer,
     };
-    let role = match role_of(&call.body) {
+    let (role, custom_role) = match given(state, call, id, &may).await {
         Ok(r) => r,
         Err(answer) => return answer,
     };
@@ -227,7 +261,9 @@ async fn add_member(state: &State, call: &Call, id: &str) -> Answer {
             let name = text(&call.body, "name").trim().to_owned();
             let password = text(&call.body, "password").to_owned();
             // unattended setup: where the studio takes no passwords, the account has none: they sign in another way.
-            let passwords = state.install.passwords();
+            // Signing in through an identity provider: someone added with no password signs in through it.
+            let passwords = state.install.passwords()
+                && !(crate::sign_in::any(state) && text(&call.body, "password").is_empty());
             let why = if passwords {
                 account_problem(&email, &name, &password)
             } else {
@@ -261,21 +297,27 @@ async fn add_member(state: &State, call: &Call, id: &str) -> Answer {
         added: now(),
         by: admin.id,
         deleted: None,
+        custom_role,
     };
     match state.model.members.put(&member_key(id, &user.id), &member).await {
         Ok(()) => json(
             StatusCode::CREATED,
-            &json!({ "user": user.id, "email": user.email, "name": user.name, "role": role }),
+            &json!({ "user": user.id, "email": user.email, "name": user.name, "role": role, "custom_role": member.custom_role }),
         ),
         Err(e) => problem(StatusCode::SERVICE_UNAVAILABLE, &e),
     }
 }
 
 async fn set_role(state: &State, call: &Call, id: &str, user: &str) -> Answer {
-    if let Err(answer) = admin_of(state, call, id).await {
-        return answer;
+    let (admin, _, may) = match admin_of(state, call, id).await {
+        Ok(found) => found,
+        Err(answer) => return answer,
+    };
+    // custom roles: someone who manages members through a role of their own does not change their own.
+    if admin.id == user && may.len() < crate::roles::ALL.len() {
+        return problem(StatusCode::FORBIDDEN, "ask another admin to change your own role");
     }
-    let role = match role_of(&call.body) {
+    let (role, custom_role) = match given(state, call, id, &may).await {
         Ok(r) => r,
         Err(answer) => return answer,
     };
@@ -290,14 +332,18 @@ async fn set_role(state: &State, call: &Call, id: &str, user: &str) -> Answer {
         return problem(StatusCode::NOT_FOUND, "not a member of the workspace");
     };
     member.role = role;
+    member.custom_role.clone_from(&custom_role);
     match state.model.members.put(&key, &member).await {
-        Ok(()) => json(StatusCode::OK, &json!({ "user": user, "role": role })),
+        Ok(()) => json(
+            StatusCode::OK,
+            &json!({ "user": user, "role": role, "custom_role": custom_role }),
+        ),
         Err(e) => problem(StatusCode::SERVICE_UNAVAILABLE, &e),
     }
 }
 
 async fn remove_member(state: &State, call: &Call, id: &str, user: &str) -> Answer {
-    let (admin, _) = match admin_of(state, call, id).await {
+    let (admin, _, _) = match admin_of(state, call, id).await {
         Ok(found) => found,
         Err(answer) => return answer,
     };

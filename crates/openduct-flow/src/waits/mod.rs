@@ -22,12 +22,15 @@ use serde_json::Value as Json;
 use crate::forms::FormSpec;
 use crate::model::{Kind, Step, Trigger};
 
+mod follow; // reminders sent, and the question changed once it is decided
 mod resume;
 mod store;
 
-pub(crate) use resume::{Taken, is_resume, launch, takes};
+pub(crate) use resume::{Taken, is_reminder, is_resume, launch, takes};
+pub(crate) use store::LaneNow; // one at a time: a sender's run that waits, and what waits behind it
 pub use store::{
-    Answered, KEEP_NOTHING_MOST, MAX_STATE, MAX_WAITING, Seal, Summary, TOPIC, Waits, keep_sweeping,
+    Answered, Closed, KEEP_NOTHING_MOST, MAX_STATE, MAX_WAITING, Pressed, Seal, Summary, TOPIC, Waits,
+    keep_sweeping,
 };
 
 /// A step that waits: what for, how long, and what then.
@@ -39,6 +42,8 @@ pub struct Pause {
     pub on_timeout: OnTimeout,
     /// A form or an approval asked in a messenger: where it is sent.
     pub via: Option<Box<crate::messenger_wait::Via>>,
+    /// A form's or an approval's reminders before it expires, and whether its waits count working hours.
+    pub remind: Option<Box<crate::messenger_wait::Reminders>>,
 }
 
 /// What a step waits for.
@@ -109,10 +114,18 @@ pub struct Waiting {
     /// What the messenger answered when the question was sent (`via`): its message, to change or answer later.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sent: Option<Json>,
+    /// A question asked in a messenger, or with reminders: where it went, its reminders, and whether its message is
+    /// changed once it is decided ([`crate::messenger_wait::Asked`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked: Option<Box<crate::messenger_wait::Asked>>,
     /// An agent that waits for a person to approve a tool's call: where its turns stood, to go on from
     /// ([`crate::agent::park`]). Kept with the run, never shown on its page.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<Json>,
+    /// A step that waits on a service's job between its checks - a video being made ([`crate::ai_make::video`]):
+    /// what it goes on from (the service, the job's id, when it was asked for). Kept with the run, never shown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<Json>,
     /// A wait inside a workflow `step` ran (`run_workflow`): the step that waits there, after the steps that ran the
     /// workflows between - `[deeper, ask]` for a step `ask` of a workflow run by a step `deeper` of the one `step` ran.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -158,9 +171,10 @@ pub(crate) fn may_wait(trigger: &Trigger) -> bool {
 
 /// Every step of a workflow that may stop its run to wait: those that wait, and - in a workflow whose runs may wait
 /// ([`may_wait`]) - an agent with tools a person approves first, whose run waits for each such call
-/// ([`crate::agent::park`]), and a step that runs another workflow, whose run waits while that one does.
+/// ([`crate::agent::park`]), a step that runs another workflow, whose run waits while that one does, and a step that
+/// makes a video, whose run waits between its checks of the service's job ([`crate::ai_make::video`]).
 pub(crate) fn waiting_steps(workflow: &crate::model::Workflow) -> Vec<&Step> {
-    if !may_wait(&workflow.trigger) {
+    if !workflow.triggers.iter().all(|t| may_wait(&t.trigger)) {
         return pauses(&workflow.steps);
     }
     waiting_within(&workflow.steps)
@@ -172,6 +186,7 @@ pub(crate) fn waiting_within(steps: &[Step]) -> Vec<&Step> {
     walk(steps, &mut out, &|k| match k {
         Kind::Pause(_) | Kind::RunWorkflow { .. } => true,
         Kind::Agent(a) => !a.approve.is_empty(),
+        Kind::App(a) => a.app == "make_video",
         _ => false,
     });
     out
@@ -190,6 +205,8 @@ fn walk<'a>(steps: &'a [Step], out: &mut Vec<&'a Step>, waits: &dyn Fn(&Kind) ->
                 walk(otherwise, out, waits);
             }
             Kind::ForEach { steps, .. } => walk(steps, out, waits),
+            // Rounds of changes: each round's approval waits (a repeat's tries do not).
+            Kind::Repeat(r) if r.rounds.is_some() => walk(&r.steps, out, waits),
             Kind::Switch { cases, otherwise } => {
                 for case in cases {
                     walk(&case.steps, out, waits);

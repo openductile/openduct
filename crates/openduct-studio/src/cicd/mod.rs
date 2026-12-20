@@ -11,7 +11,7 @@
 //! `POST /api/cicd/promote`, `GET|PUT /api/cicd/settings`, `GET /api/cicd/environments`, and Git's
 //! `POST /api/cicd/git/{save,deploy,secret}` and `POST /hooks/git/<workspace>`.
 
-mod apply;
+pub(crate) mod apply;
 mod git;
 pub(crate) mod plan;
 mod promote;
@@ -241,6 +241,7 @@ async fn set_settings(state: &State, call: &Call) -> Answer {
     if let Err(e) = state.cicd.settings.put(&access.workspace.id, &delivery).await {
         return problem(StatusCode::SERVICE_UNAVAILABLE, &e);
     }
+    state.testing.sync(&state.cicd).await; // testing safely: the send guard follows the environment at once
     tracing::info!(workspace = %access.workspace.id, by = %access.user.email, environment = ?delivery.environment,
         locked = delivery.locked, "a workspace's delivery settings changed");
     json(StatusCode::OK, &delivery_shown(&delivery, true))

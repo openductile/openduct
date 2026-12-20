@@ -13,6 +13,7 @@ use serde_json::{Value as Json, json};
 
 use super::api::{self, Vectors};
 use super::pg::number;
+use super::retrievers::{self, Helped};
 use super::vectors::{Backend, Got, Hit, Piece, RunVectors, StoreKind, Target, conditions};
 use super::{
     Embedder, MAX_DIMENSIONS, MAX_PIECE, MAX_PIECES, Search, Store, StoreAction, as_json, credential_of,
@@ -125,57 +126,83 @@ pub(super) async fn find(
     };
     let k = search.rerank.as_ref().map_or(search.top_k, |r| r.candidates);
     let statements = backend.statements(false, filter.is_some());
-    let vector = match (&search.vector, &query, embed) {
-        (Some(expr), _, _) => {
-            let given = expr.evaluate(env).map_err(|e| format!("vector: {e}"))?;
-            api::numbers(&given)
-                .ok_or_else(|| format!("vector: a list of numbers, not {}", given.describe()))?
+    let nothing = || with(json!({ "matches": [] }), &place(target, kind));
+    // retrievers: other wordings of the query, each searched as well.
+    let mut texts: Vec<String> = query.iter().cloned().collect();
+    if let (Some(text), Some(helper), true) = (&query, &search.helper, search.queries > 0) {
+        match retrievers::reword(helper, effects, env, text, search.queries).await? {
+            Helped::Shown(shown) => return Ok(Found::Shown(merged(shown, &statements, nothing()))),
+            Helped::Done { value, usage, ms } => {
+                metrics.insert(
+                    "queries".to_owned(),
+                    json!({ "wordings": value, "ms": ms, "usage": usage }),
+                );
+                texts.extend(value);
+            }
         }
-        (None, Some(text), Some(embedder)) => {
+    }
+    let vectors: Vec<Vec<f64>> = match (&search.vector, embed) {
+        (Some(expr), _) => {
+            let given = expr.evaluate(env).map_err(|e| format!("vector: {e}"))?;
+            vec![
+                api::numbers(&given)
+                    .ok_or_else(|| format!("vector: a list of numbers, not {}", given.describe()))?,
+            ]
+        }
+        (None, Some(embedder)) if !texts.is_empty() => {
             let credential = credential_of(effects, &embedder.credential, "ai", "embed_with")?;
-            let (made, ms) =
-                api::embed(effects, embedder, &credential, env, std::slice::from_ref(text)).await?;
+            let (made, ms) = api::embed(effects, embedder, &credential, env, &texts).await?;
             metrics.insert("embed_ms".to_owned(), json!(ms));
             match made {
                 Vectors::Shown(request) => {
-                    let fields = with(json!({ "matches": [] }), &place(target, kind));
-                    return Ok(Found::Shown(shown_result(&request, &statements, fields)));
+                    return Ok(Found::Shown(shown_result(&request, &statements, nothing())));
                 }
-                Vectors::Made(mut v) => v.pop().ok_or("the model gave no vector")?,
+                Vectors::Made(v) if v.len() == texts.len() => v,
+                Vectors::Made(v) => {
+                    return Err(format!(
+                        "the model gave {} vectors for {} texts",
+                        v.len(),
+                        texts.len()
+                    ));
+                }
             }
         }
         _ => return Err("a search needs a query (and embed_with) or a vector".to_owned()),
     };
-    if vector.is_empty() || vector.len() > MAX_DIMENSIONS as usize {
+    if let Some(v) = vectors
+        .iter()
+        .find(|v| v.is_empty() || v.len() > MAX_DIMENSIONS as usize)
+    {
         return Err(format!(
             "the vector has {} numbers: 1 to {MAX_DIMENSIONS}",
-            vector.len()
+            v.len()
         ));
     }
     let started = Instant::now();
-    let hits: Vec<Hit> = match backend.search(&vector, k, filter.as_ref()).await? {
-        Got::Shown(shown) => {
-            let fields = with(json!({ "matches": [] }), &place(target, kind));
-            return Ok(Found::Shown(merged(shown, &statements, fields)));
-        }
-        Got::Done(hits) => hits,
-    };
+    let mut lists: Vec<Vec<Match>> = Vec::with_capacity(vectors.len());
+    for vector in &vectors {
+        let hits: Vec<Hit> = match backend.search(vector, k, filter.as_ref()).await? {
+            Got::Shown(shown) => return Ok(Found::Shown(merged(shown, &statements, nothing()))),
+            Got::Done(hits) => hits,
+        };
+        lists.push(
+            hits.into_iter()
+                .map(|h| Match {
+                    id: h.id,
+                    source: h.source,
+                    position: h.position,
+                    text: h.text,
+                    metadata: h.metadata,
+                    score: target.distance.score(h.distance),
+                    distance: h.distance,
+                    vector_score: None,
+                })
+                .collect(),
+        );
+    }
     metrics.insert("search_ms".to_owned(), json!(millis(started)));
-    let mut matches: Vec<Match> = hits
-        .into_iter()
-        .map(|h| Match {
-            id: h.id,
-            source: h.source,
-            position: h.position,
-            text: h.text,
-            metadata: h.metadata,
-            score: target.distance.score(h.distance),
-            distance: h.distance,
-            vector_score: None,
-        })
-        .collect();
-    // Nearest first, whatever order a store gave.
-    matches.sort_by(|a, b| b.score.total_cmp(&a.score));
+    // Each piece once, with its best score, nearest first, whatever order a store gave.
+    let mut matches = retrievers::joined(lists);
     if let (Some(rerank), Some(text), false) = (&search.rerank, &query, matches.is_empty()) {
         let name = rerank
             .credential
@@ -207,6 +234,22 @@ pub(super) async fn find(
         matches.retain(|m| m.score >= least);
     }
     matches.truncate(search.top_k);
+    // retrievers: each passage cut to what answers the query; one with nothing that does left out.
+    if let (Some(text), Some(helper), true, false) =
+        (&query, &search.helper, search.compress, matches.is_empty())
+    {
+        let found = matches.len();
+        match retrievers::compress(helper, effects, env, text, matches).await? {
+            Helped::Shown(shown) => return Ok(Found::Shown(merged(shown, &statements, nothing()))),
+            Helped::Done { value, usage, ms } => {
+                metrics.insert(
+                    "compress".to_owned(),
+                    json!({ "found": found, "kept": value.len(), "ms": ms, "usage": usage }),
+                );
+                matches = value;
+            }
+        }
+    }
     Ok(Found::Matches(matches, metrics))
 }
 

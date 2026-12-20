@@ -31,6 +31,10 @@ pub(crate) async fn route(state: &State, call: &Call) -> Option<Answer> {
         (&Method::PUT, ["api", "workflows", id]) => update(state, call, id).await,
         (&Method::DELETE, ["api", "workflows", id]) => delete(state, call, id).await,
         (&Method::GET, ["api", "workflows", id, "versions"]) => versions(state, call, id).await,
+        // contract: the workflows that call it, and what of their calls its contract would break.
+        (&Method::GET | &Method::POST, ["api", "workflows", id, "callers"]) => {
+            crate::contract::callers(state, call, id).await
+        }
         (&Method::POST, ["api", "workflows", id, "active"]) => activate(state, call, id).await,
         (&Method::POST, ["api", "workflows", id, "test"]) => test(state, call, id).await,
         (&Method::POST, ["api", "workflows", id, "cases", "run"]) => crate::cases::run(state, call, id).await,
@@ -52,10 +56,23 @@ pub(crate) async fn route(state: &State, call: &Call) -> Option<Answer> {
         (&Method::POST, ["api", "workflows", id, "run"]) => run_now(state, call, id).await,
         (&Method::GET, ["api", "workflows", id, "runs"]) => crate::history::runs(state, call, id).await,
         (&Method::GET, ["api", "workflows", id, "metrics"]) => crate::history::metrics(state, call, id).await,
-        (&Method::GET, ["api", "workflows", id, "failed"]) => crate::history::failed(state, call, id).await,
+        (&Method::GET, ["api", "workflows", id, "failed"]) => crate::catcherr::failed(state, call, id).await,
         (&Method::GET, ["api", "workflows", id, "hook"]) => hook_refusals(state, call, id).await, // webhook guards
+        (&Method::GET, ["api", "workflows", id, "sheet"]) => crate::sheet::sheet(state, call, id).await, // handover sheet
+        // What is kept of the shape of its steps' answers, and a change accepted.
+        (&Method::GET, ["api", "workflows", id, "shape"]) => crate::shape::kept(state, call, id).await,
+        (&Method::POST, ["api", "workflows", id, "shape", "accept"]) => {
+            crate::shape::accepted(state, call, id).await
+        }
         (&Method::POST, ["api", "workflows", id, "failed", "run"]) => {
-            crate::history::run_failed(state, call, id).await
+            crate::catcherr::run_failed(state, call, id).await
+        }
+        // catcherr: one record run again, or resolved with a note.
+        (&Method::POST, ["api", "workflows", id, "failed", record, "run"]) => {
+            crate::catcherr::run_one(state, call, id, record).await
+        }
+        (&Method::POST, ["api", "workflows", id, "failed", record, "resolve"]) => {
+            crate::catcherr::resolve(state, call, id, record).await
         }
         (&Method::GET, ["api", "triggers"]) => crate::manager::triggers(state, call).await,
         (&Method::POST, ["api", "workflows", id, "chat"]) => crate::chat::try_it(state, call, id).await, // chat trigger
@@ -64,7 +81,8 @@ pub(crate) async fn route(state: &State, call: &Call) -> Option<Answer> {
 }
 
 /// webhook guards: the calls this node refused a workflow's webhook - from an address it does not allow, signed in
-/// wrong, in a cool-off - and the addresses in a cool-off now.
+/// wrong, in a cool-off - and the addresses in a cool-off now; and the repeats it took, when the webhook treats
+/// repeats as one.
 async fn hook_refusals(state: &State, call: &Call, id: &str) -> Answer {
     let access = match access(state, call, Role::Viewer).await {
         Ok(a) => a,
@@ -73,30 +91,54 @@ async fn hook_refusals(state: &State, call: &Call, id: &str) -> Answer {
     if let Err(answer) = workflow_in(state, &access, id).await {
         return answer;
     }
-    json(
-        StatusCode::OK,
-        &state.hook_guard.shown(id, std::time::Instant::now()),
-    )
+    let mut shown = state.hook_guard.shown(id, std::time::Instant::now());
+    if let Some(fields) = shown.as_object_mut() {
+        let repeats = state.hook_repeats.shown(&state.shared, id).await;
+        fields.insert("repeats".to_owned(), repeats);
+    }
+    json(StatusCode::OK, &shown)
 }
 
-pub(crate) fn trigger_name(trigger: &Trigger) -> &'static str {
-    match trigger {
-        Trigger::Webhook { .. } => "webhook",
-        Trigger::Every(_) => "schedule",
-        Trigger::Calendar(_) => "schedule", // cron-schedules
-        Trigger::Topic { .. } => "topic",
-        Trigger::Manual => "manual",
-        Trigger::Failed { .. } | Trigger::FailedRuns => "failed",
-        Trigger::Chat(_) => "chat", // chat trigger
-        // forms-and-resume
-        Trigger::Form(_) => "form",
-        Trigger::App(_) => "app", // app triggers
-        // sql databases
-        Trigger::Rows(_) => "database",
-        // storage
-        Trigger::Storage(w) => w.kind(),
-        Trigger::Feed(_) => "feed",       // web
-        Trigger::Mailbox(_) => "mailbox", // messaging
+/// The kind of a workflow's trigger, in one word - of its first, when it has several.
+pub(crate) fn trigger_name(workflow: &Workflow) -> &'static str {
+    workflow.triggers.first().map_or("manual", |t| t.trigger.kind())
+}
+
+/// A workflow's several triggers as the API lists them, each by its name and kind, and the addresses of those that
+/// have one (a webhook's, an app's that sends deliveries, a form's, a chat's). None for one trigger alone.
+fn several_shown(workflow: &Workflow, record: Option<&WorkflowRecord>) -> Option<Value> {
+    if !workflow.several() {
+        return None;
+    }
+    let shown = workflow.triggers.iter().map(|t| {
+        let mut entry = json!({ "name": t.name, "kind": t.trigger.kind() });
+        let name = t.name.as_deref().unwrap_or_default();
+        let address = record.and_then(|r| match &t.trigger {
+            t if crate::hooks::hooked(t) => Some(("hook", format!("/hooks/{}/{name}", r.hook))),
+            Trigger::Form(_) => Some(("form", format!("/forms/{}/{name}", r.hook))),
+            Trigger::Chat(_) => Some(("chat", format!("/chat/{}", r.hook))),
+            _ => None,
+        });
+        if let (Some((key, address)), Some(fields)) = (address, entry.as_object_mut()) {
+            fields.insert(key.to_owned(), json!(address));
+        }
+        entry
+    });
+    Some(Value::Array(shown.collect()))
+}
+
+/// The address `prefix` (`/hooks/`, `/forms/`) of a workflow whose triggers `takes` is true for one of: its one
+/// trigger; of several, the only such one (each of several has its own, by its name).
+fn one_address(
+    workflow: &Workflow,
+    record: &WorkflowRecord,
+    prefix: &str,
+    takes: impl Fn(&Trigger) -> bool,
+) -> Option<String> {
+    let mut taking = workflow.triggers_where(takes);
+    match (taking.next(), taking.next()) {
+        (Some(_), None) => Some(format!("{prefix}{}", record.hook)),
+        _ => None,
     }
 }
 
@@ -161,7 +203,28 @@ impl openduct_flow::Workflows for Definitions {
                 .definition(&found.workspace, &found.hash)
                 .await
                 .ok_or_else(|| format!("workflow {id} has no definition"))?;
+            // policies: a workflow run by another is held to the same policies as one run on its own.
+            crate::custom_apps::workflow(&self.workspace, &definition, Some(id))?;
             Ok(openduct_expr::Value::from_json(&definition))
+        })
+    }
+
+    // contract: the version that answers, for the answer of a workflow with a contract.
+    fn version<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<openduct_expr::Value, String>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            let found = self
+                .model
+                .workflows
+                .get(id)
+                .await
+                .filter(|w| w.workspace == self.workspace && w.deleted.is_none());
+            Ok(found.map_or(openduct_expr::Value::Null, |w| {
+                openduct_expr::Value::from_json(&serde_json::json!(w.version))
+            }))
         })
     }
 }
@@ -188,7 +251,10 @@ async fn check(state: &State, call: &Call) -> Answer {
                 .unwrap_or_default();
             json(
                 StatusCode::OK,
-                &json!({ "ok": true, "trigger": trigger_name(&w.trigger), "steps": w.steps.len(), "look": look }),
+                &json!({
+                    "ok": true, "trigger": trigger_name(&w), "triggers": several_shown(&w, None), "steps": w.steps.len(),
+                    "look": look,
+                }),
             )
         }
         Err(answer) => answer,
@@ -209,8 +275,8 @@ async fn list(state: &State, call: &Call) -> Answer {
             continue;
         }
         let definition = definition_of(state, &w).await;
-        let read = crate::custom_apps::workflow(&w.workspace, &definition, Some(&w.id)).ok();
-        let trigger = read.as_ref().map_or("unknown", |f| trigger_name(&f.trigger));
+        let read = crate::custom_apps::read(&w.workspace, &definition, Some(&w.id)).ok();
+        let trigger = read.as_ref().map_or("unknown", trigger_name);
         // How many things to look at before it goes live: the side's badge counts the workflows with any.
         let look = read
             .as_ref()
@@ -219,6 +285,12 @@ async fn list(state: &State, call: &Call) -> Answer {
             "id": w.id, "name": w.name, "active": w.active, "trigger": trigger, "version": w.version, "updated": w.updated,
             "look": look,
         });
+        if let (Some(several), Some(fields)) = (
+            read.as_ref().and_then(|f| several_shown(f, None)),
+            entry.as_object_mut(),
+        ) {
+            fields.insert("triggers".to_owned(), several);
+        }
         if listing.place(&w.id, &w.name, &mut entry) {
             out.push(entry);
         }
@@ -226,17 +298,23 @@ async fn list(state: &State, call: &Call) -> Answer {
     json(StatusCode::OK, &json!({ "workflows": out, "role": access.role }))
 }
 
-/// A workflow as the API shows it: its record, the newest definition, and its webhook's address when it has one.
+/// A workflow as the API shows it: its record, the newest definition, and its webhook's address when it has one -
+/// with several triggers, each one's (`triggers`).
 pub(crate) async fn shown(state: &State, w: &WorkflowRecord) -> Value {
     let definition = definition_of(state, w).await;
-    let read = crate::custom_apps::workflow(&w.workspace, &definition, Some(&w.id)).ok();
-    let webhook = read.as_ref().is_some_and(|f| {
-        matches!(f.trigger, Trigger::Webhook { .. }) || crate::app_hooks::takes_deliveries(&f.trigger)
-    }); // app triggers
+    let read = crate::custom_apps::read(&w.workspace, &definition, Some(&w.id)).ok();
+    // policies: a workflow a policy refuses says why, beside the switch that turns it on.
+    let refused = read
+        .as_ref()
+        .and_then(|f| crate::policies::allows(&w.workspace, f).err());
+    // app triggers: an app's that sends deliveries has an address as a webhook does.
+    let webhook = read
+        .as_ref()
+        .and_then(|f| one_address(f, w, "/hooks/", crate::hooks::hooked));
     // forms-and-resume: a form trigger's page.
     let form = read
         .as_ref()
-        .is_some_and(|f| matches!(f.trigger, Trigger::Form(_)));
+        .and_then(|f| one_address(f, w, "/forms/", |t| matches!(t, Trigger::Form(_))));
     // What to look at before it goes live: reminders, shown beside the switch that turns it on.
     let look = read
         .as_ref()
@@ -245,9 +323,11 @@ pub(crate) async fn shown(state: &State, w: &WorkflowRecord) -> Value {
     json!({
         "look": look,
         "id": w.id, "name": w.name, "active": w.active, "version": w.version, "definition": definition,
-        "hook": webhook.then(|| format!("/hooks/{}", w.hook)),
+        "hook": webhook,
         "chat": crate::chat::address(&definition, w), // chat trigger
-        "form": form.then(|| format!("/forms/{}", w.hook)),
+        "form": form,
+        "triggers": read.as_ref().and_then(|f| several_shown(f, Some(w))),
+        "refused": refused, // policies
         "created": w.created, "updated": w.updated,
     })
 }
@@ -259,6 +339,12 @@ async fn create(state: &State, call: &Call) -> Answer {
     };
     if let Err(answer) = crate::cicd::studio_edit(state, &access).await {
         return answer; // developer CI/CD: a workspace that takes changes only by push or promotion
+    }
+    if let Some(d) = call.body.get("definition")
+        && let Err(answer) =
+            crate::credential_sharing::may_use(state, &access.workspace.id, &access.user.id, d)
+    {
+        return answer; // credential sharing: what it names, the person may use
     }
     let definition = call.body.get("definition").cloned().unwrap_or(Value::Null);
     match add(state, &access, &definition).await {
@@ -345,6 +431,10 @@ async fn update(state: &State, call: &Call, id: &str) -> Answer {
         Ok(w) => w,
         Err(answer) => return answer,
     };
+    // custom roles: a workflow that is on runs what is saved - changing it is publishing.
+    if let Err(answer) = crate::roles::publishing(&access, record.active) {
+        return answer;
+    }
     let workflow = match checked(&access.workspace.id, call.body.get("definition"), id)
         .and_then(|w| within_floor(state, w))
     {
@@ -355,6 +445,11 @@ async fn update(state: &State, call: &Call, id: &str) -> Answer {
         return answer;
     }
     let definition = call.body.get("definition").cloned().unwrap_or(Value::Null);
+    if let Err(answer) =
+        crate::credential_sharing::may_use(state, &access.workspace.id, &access.user.id, &definition)
+    {
+        return answer; // credential sharing: what it names, the person may use
+    }
     // A change to a workflow that is on is live at once: its kept cases first, as when it is turned on.
     if record.active
         && let Err(answer) =
@@ -426,6 +521,9 @@ async fn delete(state: &State, call: &Call, id: &str) -> Answer {
         Ok(w) => w,
         Err(answer) => return answer,
     };
+    if let Err(answer) = crate::roles::publishing(&access, record.active) {
+        return answer; // custom roles: deleting one that is on turns it off
+    }
     // app triggers: a workflow deleted takes its address away from the app, as one turned off does.
     let _ = crate::app_hooks::turned(state, call, &record, false).await;
     record.active = false;
@@ -487,6 +585,13 @@ async fn activate(state: &State, call: &Call, id: &str) -> Answer {
         if let Err(answer) = cases.await {
             return answer;
         }
+        // credential sharing: on, it acts as who saved it - who must still be allowed what it names.
+        if let Some(by) = crate::credential_sharing::acting(state, &record).await
+            && let Err(answer) =
+                crate::credential_sharing::may_use(state, &record.workspace, &by, &definition)
+        {
+            return answer;
+        }
     }
     // app triggers: the address registered with the app as the workflow is turned on, taken away as it is off.
     if let Err(answer) = crate::app_hooks::turned(state, call, &record, active).await {
@@ -515,23 +620,42 @@ async fn test_unsaved(state: &State, call: &Call) -> Answer {
         Ok(w) => w,
         Err(answer) => return answer,
     };
+    // Of several triggers, the one asked for (`trigger`), or the first: its own sample, and its name.
+    let asked = call.body.get("trigger").and_then(Value::as_str);
+    let details = match tested_by(&workflow, asked) {
+        Ok(d) => d,
+        Err(answer) => return answer,
+    };
     let input = call
         .body
         .get("input")
-        .or_else(|| definition.get("sample"))
+        .or_else(|| openduct_flow::sample_of(definition, asked))
         .cloned()
         .unwrap_or(Value::Null);
     let event = Event {
         value: Data::from_json(&input),
-        details: Data::from_json(&json!({ "trigger": "test", "at": runner::iso(now_ms()) })),
+        details: Data::from_json(&details),
     };
     let test = crate::cases::test_effects(state, &access.workspace.id);
-    let ran = openduct_flow::run(&workflow, &event, &test).await;
+    let with_cases =
+        call.body.get("cases").and_then(Value::as_bool) == Some(true) && !workflow.runs.cases.is_empty();
+    let sample = definition.get("sample").cloned();
+    let done = crate::apart::apart(async move {
+        let ran = openduct_flow::run(&workflow, &event, &test).await;
+        let cases = if with_cases {
+            Some(openduct_flow::cases::run_all(&workflow, &workflow.runs.cases, &test, sample.as_ref()).await)
+        } else {
+            None
+        };
+        (ran, cases)
+    })
+    .await;
+    let (ran, cases) = match done {
+        Ok(done) => done,
+        Err(e) => return problem(StatusCode::INTERNAL_SERVER_ERROR, &e),
+    };
     let mut answer = json!({ "run": ran.to_json() });
-    if call.body.get("cases").and_then(Value::as_bool) == Some(true) && !workflow.runs.cases.is_empty() {
-        let cases =
-            openduct_flow::cases::run_all(&workflow, &workflow.runs.cases, &test, definition.get("sample"))
-                .await;
+    if let Some(cases) = cases {
         let failed = cases.iter().filter(|c| !c.passed).count();
         if let Some(fields) = answer.as_object_mut() {
             fields.insert(
@@ -565,24 +689,45 @@ async fn test(state: &State, call: &Call, id: &str) -> Answer {
         Ok(w) => w,
         Err(answer) => return answer,
     };
+    // Of several triggers, the one asked for (`trigger`), or the first.
+    let asked = call.body.get("trigger").and_then(Value::as_str);
     let (input, details) = if call.body.get("from").and_then(Value::as_str) == Some("newest") {
-        match crate::try_real::newest_event(state, &record, &workflow, &definition).await {
+        match crate::try_real::newest_event(state, &record, &workflow, &definition, asked).await {
             Ok(found) => found,
             Err(answer) => return answer,
         }
     } else {
-        (
-            call.body.get("input").cloned().unwrap_or(Value::Null),
-            json!({ "trigger": "test", "at": runner::iso(now_ms()) }),
-        )
+        let details = match tested_by(&workflow, asked) {
+            Ok(d) => d,
+            Err(answer) => return answer,
+        };
+        let input = call
+            .body
+            .get("input")
+            .or_else(|| asked.and_then(|a| openduct_flow::sample_of(&definition, Some(a))));
+        (input.cloned().unwrap_or(Value::Null), details)
     };
     let event = Event {
         value: Data::from_json(&input),
         details: Data::from_json(&details),
     };
     let test = crate::cases::test_effects(state, &access.workspace.id);
-    let ran = openduct_flow::run(&workflow, &event, &test).await;
-    json(StatusCode::OK, &json!({ "run": ran.to_json() }))
+    let ran = crate::apart::apart(async move { openduct_flow::run(&workflow, &event, &test).await }).await;
+    match ran {
+        Ok(ran) => json(StatusCode::OK, &json!({ "run": ran.to_json() })),
+        Err(e) => problem(StatusCode::INTERNAL_SERVER_ERROR, &e),
+    }
+}
+
+/// What a test run is told started it: a test, of the trigger asked for (of several) - or the answer saying there is
+/// no such trigger.
+fn tested_by(workflow: &Workflow, asked: Option<&str>) -> Result<Value, Answer> {
+    let mut details = openduct_flow::test_details(&workflow.triggers, asked)
+        .map_err(|e| problem(StatusCode::UNPROCESSABLE_ENTITY, &e))?;
+    if let Some(fields) = details.as_object_mut() {
+        fields.insert("at".to_owned(), json!(runner::iso(now_ms())));
+    }
+    Ok(details)
 }
 
 pub(crate) fn now_ms() -> i64 {
@@ -606,12 +751,32 @@ async fn run_now(state: &State, call: &Call, id: &str) -> Answer {
     }
     let input = call.body.get("input").cloned().unwrap_or(json!({}));
     let details = json!({ "trigger": "manual", "by": access.user.email, "at": runner::iso(now_ms()) });
+    // Of several triggers, the Run button is the manual one's, when it has one.
+    let definition = definition_of(state, &record).await;
+    let workflow = crate::custom_apps::workflow(&record.workspace, &definition, Some(id)).ok();
+    // contract: the input checked before anything runs.
+    if let Some(refused) = workflow
+        .as_ref()
+        .and_then(|w| crate::contract::refused(w, &input))
+    {
+        return refused;
+    }
+    let manual = workflow.and_then(|w| {
+        w.triggers_where(|t| matches!(t, Trigger::Manual))
+            .find_map(|t| t.name.clone())
+    });
+    let details = runner::named_json(details, manual.as_deref());
     queue(state, id, &input, &details).await
 }
 
 /// An event written to the workflow's topic, for a run: kept before it is answered.
 pub(crate) async fn queue(state: &State, id: &str, value: &Value, details: &Value) -> Answer {
-    match queued(state, id, value, details).await {
+    queued_answer(state, queued(state, id, value, details).await)
+}
+
+/// The answer to a run queued: 202 with its id, or why it could not be.
+pub(crate) fn queued_answer(state: &State, queued: Result<String, String>) -> Answer {
+    match queued {
         // installation: kept while runs are held, and said so.
         Ok(run) if state.installation.is_held() => json(
             StatusCode::ACCEPTED,
@@ -629,12 +794,28 @@ pub(crate) async fn queued(
     value: &Value,
     details: &Value,
 ) -> Result<String, String> {
+    queued_with(state, id, value, details, Vec::new()).await
+}
+
+/// As [`queued`], the event carrying `headers`.
+pub(crate) async fn queued_with(
+    state: &State,
+    id: &str,
+    value: &Value,
+    details: &Value,
+    headers: Vec<(String, bytes::Bytes)>,
+) -> Result<String, String> {
+    // A restore's test copy keeps nothing to run: what a webhook, a form, MCP or the Run button sends is turned away,
+    // so a copy that goes live never runs what was sent to it while it was a test.
+    if let Some(why) = state.installation.refuses_runs() {
+        return Err(why);
+    }
     state
         .with_client(|client| {
             let (id, value, details) = (id.to_owned(), value.clone(), details.clone());
             Box::pin(async move {
                 runner::prepare(client, &id).await?;
-                runner::queue(client, &id, &value, &details).await
+                runner::queue_with(client, &id, &value, &details, headers).await
             })
         })
         .await

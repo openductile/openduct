@@ -1,0 +1,123 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Stackby, written by hand from Stackby's own API description, the one its page https://stackby.com/api-docs/ shows
+# ("Stackby API - Complete Documentation", version 2.0.0, fetched 2026-11-28; proprietary, https://stackby.com/terms):
+# the calls it marks "Developer API", which take an API key. Only the API's facts are used, in our own words.
+app: stackby
+name: Stackby
+category: database
+description: Rows of Stackby tables, listed, added and removed; a table's columns; and new workspaces, stacks and tables.
+docs: "https://stackby.com/api-docs/"
+hosts: [stackby.com]
+base_url: "https://stackby.com/api/v1"
+sign_in:
+  - id: stackby
+    label: "An API key"
+    fields:
+      - { name: api_key, label: "The API key of your Stackby account", secret: true }
+    headers: { X-API-Key: "{{ credential.api_key }}" }
+# Stackby's answers say whether they worked in success, and what went wrong in message or error.
+error: >-
+  type(value) == map && 'success' in value && value.success == false
+  ? ('message' in value && value.message != null && value.message != '' ? value.message : ('error' in value ? value.error : null))
+  : null
+default_action: create_row
+actions:
+  list_rows:
+    label: "List a table's rows"
+    description: "The rows of a table of a stack, every page."
+    method: GET
+    path: "/rowlist/{{ input.stack_id }}/{{ input.table }}"
+    inputs:
+      - &stack_id { name: stack_id, label: "The stack's id", required: true }
+      - &table { name: table, label: "The table's name or id", required: true }
+    query: { limit: "25" }
+    items: value.data
+    next: "size(value.data) < 25 ? null : {'offset': (page == null ? 0 : int(page.offset)) + 25}"
+    output: &row { id: number, tableId: number, data: record, createdAt: text, updatedAt: text }
+  create_row:
+    label: "Add a row"
+    description: "A new row in a table, its fields given by their columns' names."
+    write: true
+    method: POST
+    path: "/rowcreate/{{ input.stack_id }}/{{ input.table }}"
+    inputs:
+      - *stack_id
+      - *table
+      - { name: fields, label: "Its fields' values, by their columns' names, as a record (such as Name: Ann, Status: Open)", required: true, kind: record }
+    send: "{{ input.fields }}"
+    result: value.data
+    output: *row
+  delete_row:
+    label: "Delete a row"
+    description: "A row removed from a table."
+    write: true
+    method: DELETE
+    path: "/rowdelete/{{ input.stack_id }}/{{ input.table }}"
+    inputs:
+      - *stack_id
+      - *table
+      - { name: row_id, label: "The row's id", required: true, kind: number }
+    send: { rowId: "{{ input.row_id }}" }
+    result: "{'deleted': value.success, 'message': has(value.message) ? value.message : ''}"
+    output: { deleted: boolean, message: text }
+  list_columns:
+    label: "List a table's columns"
+    description: "The columns of a table: their names and kinds."
+    method: GET
+    path: "/columnlist/{{ input.stack_id }}/{{ input.table_id }}"
+    inputs:
+      - *stack_id
+      - { name: table_id, label: "The table's id", required: true }
+    items: value.data
+    output: { id: number, name: text, type: text, tableId: number, metadata: record }
+  create_table:
+    label: "Add a table"
+    description: "A new table in a stack, with its columns."
+    write: true
+    method: POST
+    path: /table/create
+    inputs:
+      - *stack_id
+      - { name: name, label: "The table's name", required: true }
+      - { name: columns, label: "Its columns: a list of records, such as [{name: Name, type: text}, {name: Due, type: date}]", kind: list }
+    send: { name: "{{ input.name }}", stackId: "{{ input.stack_id }}", columns: "{{ input.columns }}" }
+    result: value.data
+    output: { id: number, name: text, stackId: number, columns: list, createdAt: text }
+  create_stack:
+    label: "Add a stack"
+    description: "A new stack in a workspace."
+    write: true
+    method: POST
+    path: /stack/create
+    inputs:
+      - { name: name, label: "The stack's name", required: true }
+      - { name: workspace_id, label: "The workspace it goes in (its id)", required: true, kind: number }
+      - { name: description, label: "What it is for" }
+    send: { name: "{{ input.name }}", workspaceId: "{{ input.workspace_id }}", description: "{{ input.description }}" }
+    result: value.data
+    output: { id: number, name: text, description: text, workspaceId: number, createdBy: number, shareId: text, createdAt: text, updatedAt: text }
+  create_workspace:
+    label: "Add a workspace"
+    description: "A new workspace."
+    write: true
+    method: POST
+    path: /workspace/create
+    inputs:
+      - { name: name, label: "The workspace's name", required: true }
+      - { name: description, label: "What it is for" }
+    send: { name: "{{ input.name }}", description: "{{ input.description }}" }
+    result: value.data
+    output: { id: number, name: text, description: text, createdBy: number, createdAt: text, updatedAt: text }
+triggers:
+  new_row:
+    label: "A new row"
+    description: "Each row added to a table, asked for every few minutes."
+    inputs:
+      - { name: stack_id, label: "The stack's id", required: true }
+      - { name: table, label: "The table's name or id", required: true }
+    poll:
+      action: list_rows
+      input: { stack_id: "{{ input.stack_id }}", table: "{{ input.table }}" }
+      id: "string(item.id)"
+      every: 5m

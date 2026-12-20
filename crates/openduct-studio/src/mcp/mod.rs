@@ -7,6 +7,7 @@
 //! for the builder's MCP step.
 
 mod calls;
+mod manage;
 mod serve;
 mod tokens;
 
@@ -35,7 +36,7 @@ pub(crate) async fn route(state: &State, call: &Call) -> Option<Answer> {
 
 fn shown(t: &McpToken) -> Value {
     json!({
-        "id": t.id, "name": t.name, "hint": t.hint, "tools": t.tools, "per_minute": t.per_minute,
+        "id": t.id, "name": t.name, "hint": t.hint, "tools": t.tools, "per_minute": t.per_minute, "workflows": t.workflows,
         "created": t.created, "by": t.by,
     })
 }
@@ -84,7 +85,7 @@ async fn server(state: &State, call: &Call) -> Answer {
             "versions": openduct_flow::mcp::wire::versions(),
             "tools": tools,
             "tokens": tokens,
-            "manage": access.role == Role::Admin,
+            "manage": access.may(crate::roles::Permission::ManageSettings),
         }),
     )
 }
@@ -149,6 +150,16 @@ async fn issue(state: &State, call: &Call) -> Answer {
         }
         Some(_) => return problem(StatusCode::UNPROCESSABLE_ENTITY, "tools: a list of workflow ids"),
     };
+    let workflows = match call.body.get("workflows") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(scope)) if manage::SCOPES.contains(&scope.as_str()) => Some(scope.clone()),
+        Some(_) => {
+            return problem(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "workflows: what the token may do with the workflows themselves: read (list them, try one, read their runs) or run (also run one)",
+            );
+        }
+    };
     if tokens_of(state, &access.workspace.id).await.len() >= tokens::MAX_TOKENS {
         return problem(
             StatusCode::CONFLICT,
@@ -178,6 +189,7 @@ async fn issue(state: &State, call: &Call) -> Answer {
             .collect(),
         tools,
         per_minute,
+        workflows,
         created: now(),
         by: access.user.email.clone(),
         revoked: None,
@@ -226,7 +238,7 @@ async fn discover(state: &State, call: &Call) -> Answer {
             "url: the MCP server's address, as https://tools.example.com/mcp",
         );
     }
-    let effects = match state.effects_for(&access.workspace.id) {
+    let effects = match state.effects_as(&access.workspace.id, Some(&access.user.id)) {
         Ok(e) => e,
         Err(e) => return problem(StatusCode::SERVICE_UNAVAILABLE, &e),
     };

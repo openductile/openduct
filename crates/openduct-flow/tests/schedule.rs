@@ -4,7 +4,9 @@
 //! A schedule's times run once, across a takeover: the two ways a time ran twice when the member reading the
 //! schedule's partition was lost, each made to happen here on purpose. (studio_cluster proves the whole of it on three
 //! nodes, but reaches these only when a machine is slow enough.) A schedule at set times (a cron expression), queued
-//! by two nodes at once, runs each of its times once too, across a takeover.
+//! by two nodes at once, runs each of its times once too, across a takeover. A schedule with a spread (give or take),
+//! an interval's or set times', queued by two nodes at once, runs each time once, at the time both planned for it, in
+//! order.
 
 // A test file: a failed step should stop the test where it failed.
 #![allow(
@@ -19,6 +21,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use kafka_protocol::records::RecordBatchDecoder;
 use openduct_broker::client::{ClientSecurity, Outgoing, Shared};
 use openduct_broker::{Broker, BrokerConfig};
 use openduct_expr::Value;
@@ -34,18 +37,33 @@ const TICK: &str = "name: tick\ntrigger:\n  schedule:\n    every: 2s\nsteps:\n  
 /// Every second, by a cron expression in a time zone: what each node of a cluster queues for itself.
 const EVERY_SECOND: &str = "name: seconds\ntrigger:\n  schedule:\n    cron: '* * * * * *'\n    timezone: Europe/Berlin\nsteps:\n  - name: call\n    http:\n      method: POST\n      url: 'http://127.0.0.1:9/{{ trigger.slot }}'\n";
 
+/// Every two seconds, give or take a second: each run on the dot or a second after it.
+const SPREAD_EVERY: &str = "name: spread-every\ntrigger:\n  schedule:\n    every: 2s\n    spread: 1s\nsteps:\n  - name: call\n    http:\n      method: POST\n      url: 'http://127.0.0.1:9/{{ trigger.slot }}/{{ trigger.planned }}/{{ value.scheduled_at }}/{{ value.planned_at }}'\n";
+/// Every two seconds on the clock of a time zone, give or take a second.
+const SPREAD_CRON: &str = "name: spread-cron\ntrigger:\n  schedule:\n    cron: '*/2 * * * * *'\n    timezone: Asia/Kolkata\n    spread: 1s\nsteps:\n  - name: call\n    http:\n      method: POST\n      url: 'http://127.0.0.1:9/{{ trigger.slot }}/{{ trigger.planned }}/{{ value.scheduled_at }}/{{ value.planned_at }}'\n";
+
 /// Each run's time, from the one step it has; and, when asked, where the group had committed the schedule's
 /// partition while that run was going.
 struct Calls {
     slots: Mutex<Vec<String>>,
+    /// Each call's whole address, and when it was made (milliseconds since 1970).
+    urls: Mutex<Vec<(String, i64)>>,
     watch: Option<(Arc<Shared>, String, String)>,
     committed_during: Mutex<Vec<(String, i64)>>,
+}
+
+fn now_ms() -> i64 {
+    let since = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    i64::try_from(since.as_millis()).unwrap()
 }
 
 impl Calls {
     fn new(watch: Option<(Arc<Shared>, String, String)>) -> Self {
         Self {
             slots: Mutex::new(Vec::new()),
+            urls: Mutex::new(Vec::new()),
             watch,
             committed_during: Mutex::new(Vec::new()),
         }
@@ -66,6 +84,7 @@ impl Calls {
 impl Effects for Calls {
     fn http<'a>(&'a self, request: HttpRequest) -> Pending<'a> {
         Box::pin(async move {
+            self.urls.lock().unwrap().push((request.url.clone(), now_ms()));
             let slot = request.url.rsplit('/').next().unwrap_or_default().to_owned();
             if let Some((shared, group, topic)) = &self.watch {
                 let mut client = shared.lend().await.map_err(|e| e.to_string())?;
@@ -180,6 +199,42 @@ async fn a_scheduled_time_is_claimed_before_it_runs() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_time_run_again_by_hand_runs_though_later_times_have_run() {
+    let (broker, shared, workflow, topics) = ready().await;
+    let calls = Arc::new(Calls::new(None));
+    tick(&shared, &topics, 10_000).await;
+    tick(&shared, &topics, 12_000).await;
+    let (stop, stopped) = watch::channel(false);
+    let runner = tokio::spawn(serve(
+        Arc::clone(&workflow),
+        Arc::clone(&shared),
+        Arc::clone(&calls) as Arc<dyn Effects>,
+        stopped,
+    ));
+    until("the two times", || calls.ran_sorted() == ["10000", "12000"]).await;
+    // Run again, as the history does with a run set aside: the record as it came, with no key, to the first
+    // partition - a run like any other, not a time to claim, which 12 already run would have turned away.
+    let at = iso(10_000);
+    let again = Outgoing {
+        key: None,
+        value: Some(
+            envelope(
+                &json!({ "scheduled_at": at }),
+                &json!({ "trigger": "schedule", "at": at, "slot": 10_000 }),
+            )
+            .into(),
+        ),
+        headers: Vec::new(),
+    };
+    shared.produce(&topics.input, 0, vec![again]).await.unwrap();
+    until("the time run again", || calls.ran().len() >= 3).await;
+    assert_eq!(calls.ran_sorted(), ["10000", "10000", "12000"]);
+    stop.send(true).unwrap();
+    runner.await.unwrap().unwrap();
+    broker.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_member_taking_the_schedule_over_does_not_run_a_time_again() {
     let (broker, shared, workflow, topics) = ready().await;
     let calls = Arc::new(Calls::new(None));
@@ -225,8 +280,8 @@ async fn a_member_taking_the_schedule_over_does_not_run_a_time_again() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn set_times_queued_by_two_nodes_run_once_each_across_a_takeover() {
     let (broker, shared, workflow, _) = ready_with(EVERY_SECOND).await;
-    let Trigger::Calendar(calendar) = &workflow.trigger else {
-        panic!("not set times: {:?}", workflow.trigger);
+    let Trigger::Calendar(calendar) = &workflow.triggers[0].trigger else {
+        panic!("not set times: {:?}", workflow.triggers[0].trigger);
     };
     // Two nodes, each queueing every time the schedule names.
     let (stop_nodes, nodes_stopped) = watch::channel(false);
@@ -234,6 +289,7 @@ async fn set_times_queued_by_two_nodes_run_once_each_across_a_takeover() {
         .map(|_| {
             tokio::spawn(openduct_flow::calendar::schedule(
                 workflow.id.clone(),
+                None,
                 calendar.clone(),
                 Arc::clone(&shared),
                 nodes_stopped.clone(),
@@ -288,4 +344,129 @@ async fn set_times_queued_by_two_nodes_run_once_each_across_a_takeover() {
             "{slot} is not a time it names"
         );
     }
+}
+
+/// A schedule with a spread, queued by two nodes at once: each time runs once, at the time both planned for it - its
+/// own, worked out from the workflow's id and the time - and no earlier, in order; its run is given both times.
+async fn spread_runs_once_each_as_planned(text: &str) {
+    let (broker, shared, workflow, _) = ready_with(text).await;
+    let (stop_nodes, nodes_stopped) = watch::channel(false);
+    let nodes: Vec<_> = (0..2)
+        .map(|_| {
+            let (id, shared, stopped) = (workflow.id.clone(), Arc::clone(&shared), nodes_stopped.clone());
+            match &workflow.triggers[0].trigger {
+                Trigger::Every(interval) => tokio::spawn(openduct_flow::calendar::every(
+                    id, None, *interval, shared, stopped,
+                )),
+                Trigger::Calendar(calendar) => tokio::spawn(openduct_flow::calendar::schedule(
+                    id,
+                    None,
+                    calendar.clone(),
+                    shared,
+                    stopped,
+                )),
+                other => panic!("not a schedule: {other:?}"),
+            }
+        })
+        .collect();
+    let calls = Arc::new(Calls::new(None));
+    let (stop, stopped) = watch::channel(false);
+    let runner = tokio::spawn(serve(
+        Arc::clone(&workflow),
+        Arc::clone(&shared),
+        Arc::clone(&calls) as Arc<dyn Effects>,
+        stopped,
+    ));
+    until("four times run", || calls.ran().len() >= 4).await;
+    stop_nodes.send(true).unwrap();
+    for node in nodes {
+        node.await.unwrap();
+    }
+    // Room for a repeat to show itself, had there been one.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    stop.send(true).unwrap();
+    runner.await.unwrap().unwrap();
+    let keys = schedule_keys(&shared, &Topics::of(&workflow.id).input).await;
+    broker.shutdown().await;
+
+    let spread = openduct_flow::calendar::spread(&workflow.triggers[0].trigger);
+    assert_eq!(spread, Duration::from_secs(1));
+    let urls = calls.urls.lock().unwrap().clone();
+    let mut slots = Vec::new();
+    for (url, called) in &urls {
+        let path = url.replace("%3A", ":");
+        let parts: Vec<&str> = path
+            .trim_start_matches("http://127.0.0.1:9/")
+            .split('/')
+            .collect();
+        let [slot, planned, scheduled_at, planned_at] = parts[..] else {
+            panic!("{url}");
+        };
+        let (slot, planned): (i64, i64) = (slot.parse().unwrap(), planned.parse().unwrap());
+        assert_eq!(
+            planned,
+            slot + openduct_flow::calendar::offset(&workflow.id, slot, spread),
+            "{url}"
+        );
+        assert!((slot..=slot + 1_000).contains(&planned), "{url}");
+        assert_eq!(scheduled_at, iso(slot), "{url}");
+        assert_eq!(planned_at, iso(planned), "{url}");
+        assert!(
+            *called >= planned,
+            "{url} ran at {called}, before its planned time"
+        );
+        slots.push(slot);
+    }
+    // Each time once. (Runs go several at once, so they may start in any order once queued.)
+    slots.sort_unstable();
+    let mut once = slots.clone();
+    once.dedup();
+    assert_eq!(once, slots, "a time ran twice");
+    assert!(slots.len() >= 4);
+    // In order: each time first queued - by whichever node came first - after the time before it.
+    let mut queued: Vec<i64> = Vec::new();
+    for key in keys {
+        let slot: i64 = key.strip_prefix("schedule/").unwrap().parse().unwrap();
+        if !queued.contains(&slot) {
+            queued.push(slot);
+        }
+    }
+    let mut sorted = queued.clone();
+    sorted.sort_unstable();
+    assert_eq!(queued, sorted, "times queued out of order");
+    assert!(slots.iter().all(|s| queued.contains(s)));
+}
+
+/// The keys of the records in the schedule's partition, in the order they were queued.
+async fn schedule_keys(shared: &Shared, topic: &str) -> Vec<String> {
+    let mut client = shared.lend().await.unwrap();
+    let fetched = client.fetch(topic, &[(0, 0)], 0, 8 * 1024 * 1024).await.unwrap();
+    let mut keys = Vec::new();
+    for answer in fetched {
+        let mut batches = answer.batches;
+        while !batches.is_empty() {
+            let Ok(set) = RecordBatchDecoder::decode_with_custom_compression(
+                &mut batches,
+                Some(openduct_broker::client::records::decompress),
+            ) else {
+                break;
+            };
+            keys.extend(
+                set.records
+                    .iter()
+                    .filter_map(|r| r.key.as_ref().map(|k| String::from_utf8_lossy(k).into_owned())),
+            );
+        }
+    }
+    keys
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_interval_with_a_spread_runs_each_time_once_as_planned() {
+    spread_runs_once_each_as_planned(SPREAD_EVERY).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn set_times_with_a_spread_run_each_time_once_as_planned() {
+    spread_runs_once_each_as_planned(SPREAD_CRON).await;
 }

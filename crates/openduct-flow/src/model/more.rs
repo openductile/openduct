@@ -219,12 +219,33 @@ impl Reader {
 
     pub(super) fn run_workflow(&self, body: &Json, at: &str) -> Result<Kind, String> {
         let s = settings(body, at)?;
-        only(s, at, &["workflow", "input"])?;
+        only(s, at, &["workflow", "input", "key", "for"])?;
         let workflow = text(s.get("workflow"))
             .filter(|w| !w.trim().is_empty())
             .ok_or_else(|| format!("{at}.workflow: the workflow to run, by its id"))?
             .to_owned();
+        let (most, keep) = (crate::contract::once::MOST, s.get("for"));
+        let once = match s.get("key") {
+            None | Some(Json::Null) if keep.is_some() => {
+                return Err(format!(
+                    "{at}.for: how long a key's answer is kept: give the key too"
+                ));
+            }
+            None | Some(Json::Null) => None,
+            Some(key) => Some(crate::contract::Once {
+                key: self.template(key, &format!("{at}.key"))?,
+                keep: match text(keep) {
+                    None => crate::contract::once::KEEP,
+                    Some(t) => duration(t)
+                        .filter(|d| !d.is_zero() && *d <= most)
+                        .ok_or_else(|| {
+                            format!("{at}.for: how long a key's answer is kept, as 24h: at most 7d")
+                        })?,
+                },
+            }),
+        };
         Ok(Kind::RunWorkflow {
+            once,
             workflow,
             input: s
                 .get("input")

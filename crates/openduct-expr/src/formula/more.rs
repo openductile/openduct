@@ -56,6 +56,10 @@ pub(super) const MORE: &[Helper] = &[
     }),
     h("base64decode", "fx_base64decode", 1, 1, unbase64),
     h("encodeurl", "fx_encodeurl", 1, 1, |a| on_text(a, url_encode)),
+    // Text a spreadsheet would run as a formula made plain text (`openduct_value::spreadsheet_safe`).
+    h("spreadsheetsafe", "fx_spreadsheetsafe", 1, 1, |a| {
+        Ok(openduct_value::spreadsheet_safe(arg(a, 0)))
+    }),
     h("decodeurl", "fx_decodeurl", 1, 1, |a| on_text(a, url_decode)),
     h("htmlencode", "fx_htmlencode", 1, 1, |a| on_text(a, html_encode)),
     h("htmldecode", "fx_htmldecode", 1, 1, |a| on_text(a, html_decode)),
@@ -437,6 +441,17 @@ pub(super) fn time_of(value: &Value) -> Result<Option<DateTime<Utc>>, String> {
 /// `DateValue("09/14/2026", "MM/dd/yyyy")`.
 fn date_value(args: &[Value], day_only: bool) -> Result<Value, String> {
     let layout = joinable(arg(args, 1));
+    // An order in place of a pattern: a date in numbers, as a document writes it.
+    if day_only
+        && openduct_value::written::is_order(&layout)
+        && let Value::Text(text) = arg(args, 0)
+    {
+        if text.trim().is_empty() {
+            return Ok(Value::Null);
+        }
+        return openduct_value::written::read_date(text, &layout)
+            .map(|d| Value::Time(Utc.from_utc_datetime(&d.and_hms_opt(0, 0, 0).unwrap_or_default())));
+    }
     let time = match arg(args, 0) {
         Value::Text(t) if t.trim().is_empty() && !layout.is_empty() => None,
         value @ (Value::Text(_) | Value::Number(_) | Value::BigNumber(_)) if !layout.is_empty() => {

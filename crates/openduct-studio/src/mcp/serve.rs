@@ -23,7 +23,9 @@ use crate::State;
 use crate::http::{Answer, Call, host_name};
 
 /// What the server tells a model about itself.
-const INSTRUCTIONS: &str = "Each tool runs one of this workspace's workflows and answers with its result.";
+const INSTRUCTIONS: &str = "Each tool runs one of this workspace's workflows and answers with its result. A token \
+    allowed to may also list the workflows, try one in a test run that sends nothing, run one and read their runs, with \
+    the tools named openduct_...";
 
 fn header<'c>(call: &'c Call, name: &str) -> Option<&'c str> {
     call.headers
@@ -319,7 +321,11 @@ async fn modern(
         Ok(mut result) => {
             if let Some(fields) = result.as_object_mut() {
                 fields.insert("resultType".to_owned(), json!("complete"));
-                let mut meta = serde_json::Map::new();
+                // contract: beside what a tool's answer says of where it came from.
+                let mut meta = match fields.remove("_meta") {
+                    Some(Value::Object(own)) => own,
+                    _ => serde_json::Map::new(),
+                };
                 meta.insert(wire::META_SERVER.to_owned(), wire::implementation());
                 fields.insert("_meta".to_owned(), Value::Object(meta));
             }
@@ -385,7 +391,13 @@ async fn answered(
                     "no such cursor: every tool is on the first page".to_owned(),
                 ));
             }
-            let tools: Vec<Value> = callable(state, token).await.iter().map(listed).collect();
+            let mut tools: Vec<Value> = callable(state, token).await.iter().map(listed).collect();
+            // The workspace's own tools, unless a workflow's tool has the name already.
+            for own in super::manage::listed(token) {
+                if !tools.iter().any(|t| t.get("name") == own.get("name")) {
+                    tools.push(own);
+                }
+            }
             Ok(json!({ "tools": tools }))
         }
         "tools/call" => {
@@ -398,6 +410,9 @@ async fn answered(
             }
             let tools = callable(state, token).await;
             let Some(tool) = tools.iter().find(|o| o.tool.name == name) else {
+                if let Some(done) = super::manage::call(state, token, name, &arguments, client).await {
+                    return Ok(done);
+                }
                 let shown: String = name.chars().take(128).collect();
                 return Err((wire::INVALID_PARAMS, format!("Unknown tool: {shown}")));
             };

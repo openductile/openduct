@@ -174,7 +174,12 @@ pub(super) async fn take(state: &State, call: &Call, found: Found, origin: Optio
     } else {
         let history = follower.history(&session, chat.history);
         let value = chat::event_value_with_files(&message, &session, &history, &person, &Json::Array(files));
-        let details = chat::event_details(&session, &reply, step.as_deref(), &runner::iso(now_ms()));
+        let details = found.named(chat::event_details(
+            &session,
+            &reply,
+            step.as_deref(),
+            &runner::iso(now_ms()),
+        ));
         match queue(state, id, &session, &value, &details).await {
             Ok(run) => run,
             Err(e) => return refuse(StatusCode::SERVICE_UNAVAILABLE, &e),
@@ -220,6 +225,10 @@ pub(super) async fn queue(
     value: &Json,
     details: &Json,
 ) -> Result<String, String> {
+    // A restore's test copy keeps no message to answer later (workflows::queued says why).
+    if let Some(why) = state.installation.refuses_runs() {
+        return Err(why);
+    }
     let topics = Topics::of(id);
     let unreachable =
         |e: openduct_broker::client::ClientError| format!("the chat cannot keep the message: {e}");

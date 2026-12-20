@@ -792,8 +792,8 @@ fn a_workflow_names_an_app_s_trigger_and_its_mistakes_are_said() {
         "name: Bot\ntrigger:\n  telegram:\n    when: new_message\n    credential: bot\n    every: 2m\n    max_items: 10\n",
     )
     .unwrap();
-    let crate::Trigger::App(t) = &ok.trigger else {
-        panic!("{:?}", ok.trigger)
+    let crate::Trigger::App(t) = &ok.triggers[0].trigger else {
+        panic!("{:?}", ok.triggers[0].trigger)
     };
     assert_eq!(
         (
@@ -807,7 +807,7 @@ fn a_workflow_names_an_app_s_trigger_and_its_mistakes_are_said() {
     let hook =
         crate::Workflow::parse("name: Bot\ntrigger: { telegram: { when: message, credential: bot } }\n")
             .unwrap();
-    assert!(matches!(&hook.trigger, crate::Trigger::App(t) if t.every.is_none()));
+    assert!(matches!(&hook.triggers[0].trigger, crate::Trigger::App(t) if t.every.is_none()));
 
     let wrong = |trigger: &str| {
         crate::Workflow::parse(&format!("name: Bot\ntrigger: {{ {trigger} }}\n")).unwrap_err()

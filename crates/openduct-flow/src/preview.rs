@@ -90,6 +90,11 @@ impl Effects for Preview {
         self.shown.write(topic, key, value)
     }
 
+    // the send guard: a preview sends nothing, and its run knows the workspace's test customers as a real one does.
+    fn send_guard(&self) -> Option<Arc<crate::send_guard::Guard>> {
+        self.live.send_guard()
+    }
+
     fn model_calls_masked(&self) -> bool {
         self.live.model_calls_masked()
     }
@@ -169,6 +174,11 @@ impl Effects for Preview {
         )
     }
 
+    /// A lookup only reads: a preview makes it.
+    fn mail_servers<'a>(&'a self, domain: &'a str) -> Pending<'a> {
+        self.live.mail_servers(domain)
+    }
+
     fn sleep<'a>(&'a self, _: Duration) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
         Box::pin(async {})
     }
@@ -191,6 +201,11 @@ impl Effects for Preview {
     // key seen the first time) are kept, as a real run keeps them: that changes nothing outside.
     fn storage(&self) -> crate::storage::Reach<'_> {
         self.live.storage().read_only()
+    }
+
+    // devices: the registry read, and the functions labelled as only reading called; the others shown.
+    fn devices(&self) -> crate::devices::Reach {
+        self.live.devices().read_only()
     }
 
     // web: a page, a site, a sitemap or a feed is only read: fetched for real.
@@ -233,5 +248,13 @@ impl Effects for Preview {
         place: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, String>> + Send + 'a>> {
         self.live.load_file(place)
+    }
+
+    // a run's file shared by link: a link hands the file to whoever has it, so a preview only shows it.
+    fn share_file<'a>(
+        &'a self,
+        link: crate::files::share::NewLink,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<crate::files::share::Made>, String>> + Send + 'a>> {
+        self.shown.share_file(link)
     }
 }

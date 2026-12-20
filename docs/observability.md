@@ -8,8 +8,8 @@ OpenDuct writes its log to stderr (`--log-format text` or `json`), where `docker
 pick it up, and keeps it on disk as OpenTelemetry log records: OTLP JSON Lines, each line one
 `ExportLogsServiceRequest`, a file a day (UTC) named `openduct-YYYY-MM-DD.jsonl`.
 
-- **Where**: `--log-dir` (`OPENDUCT_LOG_DIR`); by default the data directory's `logs` folder - `/data/logs` in the
-  image, on its volume, so the log outlives the container. `--log-dir none` keeps no file; `--memory` keeps none
+- **Where**: `--log-dir` (`OPENDUCT_LOG_DIR`); by default the workspace's `logs` folder (a data directory's alone:
+  its own `logs`) - `/opt/openduct/workspace/logs` in the image, on its volume, so the log outlives the container. `--log-dir none` keeps no file; `--memory` keeps none
   unless `--log-dir` is given.
 - **How long**: `--log-keep-days` (`OPENDUCT_LOG_KEEP_DAYS`, 14 by default); older files are removed.
 - **What a record holds**: its time, severity (`severityNumber` 1/5/9/13/17 for trace/debug/info/warn/error), the
@@ -39,7 +39,8 @@ the log (`--log-keep-days`). With `--log-dir none` no trace is kept.
   `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`, and with a service's cache
   `gen_ai.usage.cache_read.input_tokens` and `gen_ai.usage.cache_creation.input_tokens`). The run's span has the workflow's id and name, the
   run's id, what started it and how it ended (`openduct.workflow.id`, `openduct.workflow.name`, `openduct.run.id`,
-  `openduct.run.started_by`, `openduct.run.outcome`). The resource is the log's: the service, its version, the node.
+  `openduct.run.started_by`, `openduct.run.outcome`) - and, for a workflow with several triggers, the name of the one
+  that started it (`openduct.run.trigger`). The resource is the log's: the service, its version, the node.
 - **What a span never holds**: what a step was given or what it gave. A failed step's span says what went wrong
   (`answered 503`) without what the other system answered. The whole of it is in the run's history, on the broker.
   A Stop step's own reason is kept as its author wrote it.
@@ -50,9 +51,9 @@ the log (`--log-keep-days`). With `--log-dir none` no trace is kept.
   ```yaml
   receivers:
     otlp_json_file/traces:
-      include: ["/data/logs/traces/*.jsonl"]
+      include: ["/opt/openduct/workspace/logs/traces/*.jsonl"]
     otlp_json_file/logs:
-      include: ["/data/logs/*.jsonl"]
+      include: ["/opt/openduct/workspace/logs/*.jsonl"]
   service:
     pipelines:
       traces: { receivers: [otlp_json_file/traces], exporters: [your-backend] }
@@ -129,6 +130,7 @@ given.
 | `openduct_workflow_goals_total{result}` | counter | `openduct start` only: runs of workflows with a goal, by `met`, `missed` and `not_measured` |
 | `openduct_workflow_runs_total{outcome}`, `openduct_workflow_run_duration_seconds` | counter, histogram | `openduct start` only: workflow runs by how they ended (`done`, `skipped`, `failed`) and how long they took |
 | `openduct_ai_calls_total`, `openduct_ai_tokens_total{kind}` | counter | `openduct start` only: AI calls answered and the tokens models reported (`prompt`, `completion`) |
+| `openduct_catcherr_held{state}`, `openduct_catcherr_oldest_seconds{state}` | gauge | `openduct start` only: failed records CatchErr holds, `held` (to be tried again) and `review` (for a person), and how long the oldest has waited since it first failed - over the workflows whose tries this node keeps, no workflow named ([trying failed records again later](studio/runs.md#trying-failed-records-again-later)) |
 
 Workflow metrics are totals: no workspace, workflow or model is named, so they tell no workspace about another; a
 workflow's own figures are in the studio. In a cluster each broker reports the partitions it leads and the groups it

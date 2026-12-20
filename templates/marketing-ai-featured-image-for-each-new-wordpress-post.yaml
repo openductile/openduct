@@ -1,0 +1,89 @@
+format: 2
+name: A featured image made by AI for each new WordPress post that has none
+description: >-
+  When a post is published on your WordPress site without a featured image, a model reads the post and describes a
+  picture that fits it - in the house style you set once (flat illustration, soft watercolour, clean photo-like
+  scenes) - and an image model makes it, wide for the top of the post and for link previews on social media. The
+  picture is added to the media library with alt text for people who cannot see it, and set as the post's featured
+  image; a post that already has one is left alone. The picture has no words, logos or real people in it. Only the
+  post's title and text go to the models. Needs: a WordPress credential called wordpress (a user who may edit posts,
+  with an application password), an AI credential called model, and an AI credential called images on a service that
+  makes pictures (OpenAI, Google Gemini, xAI, Together AI or a server of your own).
+category: Marketing
+trigger:
+  wordpress: { when: new_post, credential: wordpress }
+# What a test runs on: a post as the trigger gives it.
+sample:
+  id: 320
+  title: Caring for linen through the winter
+  excerpt: "<p>How to wash, dry and store linen bedding so it stays soft for years.</p>"
+  url: https://blog.harbourhome.example/2026/12/linen-winter/
+  published_at: "2026-12-03T11:00:00Z"
+  categories: [4]
+  tags: []
+  image: ""
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the look of your pictures, the image model and its size for a wide picture.
+      style: '{{ "soft flat illustration, warm muted colours, plenty of empty space, calm and friendly" }}'
+      image_model: '{{ "gpt-image-2.5-flare" }}'
+      size: '{{ "1536x1024" }}'
+  - where: '{{ IsBlank(value.image) }}'
+  - name: post
+    wordpress: { action: get_post, credential: wordpress, post_id: "{{ value.id }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: text
+    set:
+      title: '{{ Trim(htmldecode(regex_replace(Coalesce(value.title, ""), "<[^>]*>", ""))) }}'
+      body: >-
+        {{ Left(Trim(regex_replace(htmldecode(regex_replace(If(IsBlank(steps.post.content.rendered), Coalesce(value.excerpt, ""), steps.post.content.rendered),
+           "<[^>]*>", " ")), "\s+", " ")), 3000) }}
+  - name: brief
+    ai:
+      credential: model
+      system: >-
+        You plan the featured image of a blog post. Describe one picture that fits the post: what is in it, where,
+        the light and the mood, in the style given. No words, letters, numbers, signs, logos or brands in it, and no
+        real or famous people. Then write its alt text: one plain sentence of what the picture shows, for people who
+        cannot see it.
+      prompt: '{{ "Style: " & steps.settings.style & Char(10) & "Post title: " & steps.text.title & Char(10) & "The post: " & steps.text.body }}'
+      schema:
+        type: object
+        properties:
+          picture: { type: string, maxLength: 900 }
+          alt: { type: string, maxLength: 150 }
+        required: [picture, alt]
+      max_tokens: 500
+    retry: { attempts: 2, wait: 30s }
+  - name: words
+    set:
+      picture: >-
+        {{ If(steps.brief.json.picture <> Blank(), steps.brief.json.picture,
+             "A calm scene that suggests the subject of a blog post titled """ & steps.text.title & """") &
+           ". Style: " & steps.settings.style & ". No text, letters, logos or people's faces." }}
+      alt: '{{ If(steps.brief.json.alt <> Blank(), steps.brief.json.alt, "An illustration for " & steps.text.title) }}'
+      file_name: '{{ Left(regex_replace(regex_replace(Lower(steps.text.title), "[^a-z0-9]+", "-"), "^-+|-+$", ""), 60) & "-cover" }}'
+  - name: picture
+    make_image:
+      credential: images
+      model: "{{ steps.settings.image_model }}"
+      prompt: "{{ steps.words.picture }}"
+      size: "{{ steps.settings.size }}"
+      count: 1
+      name: "{{ steps.words.file_name }}"
+    retry: { attempts: 2, wait: 1m }
+  - name: media
+    wordpress:
+      action: upload_media
+      credential: wordpress
+      file: "{{ steps.picture.file }}"
+      alt_text: "{{ steps.words.alt }}"
+    retry: { attempts: 3, wait: 30s }
+  - name: featured
+    wordpress:
+      action: update_post
+      credential: wordpress
+      post_id: "{{ value.id }}"
+      featured_media: "{{ steps.media.id }}"
+    retry: { attempts: 3, wait: 30s }

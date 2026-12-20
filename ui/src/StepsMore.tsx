@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // The forms of the steps that shape a run and its data: switch, merge, list tools, group and summarise, respond to
-// a webhook, run another workflow, date and time. Each writes the step as the engine reads it.
+// a webhook, run another workflow, date and time, rounds of changes. Each writes the step as the engine reads it.
 
 import { useEffect, useMemo, useState } from "react";
 import { api, type WorkflowSummary } from "./api";
@@ -13,7 +13,7 @@ type Fields = Record<string, unknown>;
 type Put = (name: string, value: unknown) => void;
 
 /** The steps with a form here. */
-export const MORE_KINDS = ["switch", "merge", "list", "group", "respond", "run_workflow", "datetime"];
+export const MORE_KINDS = ["switch", "merge", "list", "group", "respond", "run_workflow", "datetime", "rounds"];
 
 export function MoreBody(props: { kind: string; fields: Fields; set: Put; setBody: (v: unknown) => void }) {
   const { fields, set } = props;
@@ -28,6 +28,22 @@ export function MoreBody(props: { kind: string; fields: Fields; set: Put; setBod
       return <GroupBody fields={fields} setBody={props.setBody} />;
     case "respond":
       return <RespondBody fields={fields} set={set} setBody={props.setBody} />;
+    case "rounds":
+      return (
+        <>
+          <Text
+            label="Rounds at most (1 to 20; empty: 5)"
+            value={fields.max === undefined ? "" : String(fields.max)}
+            onChange={(v) => set("max", v.trim() === "" ? undefined : Number(v) || v)}
+            placeholder="5"
+          />
+          <Expr label="Until (empty: once an answer asks for no change)" value={String(fields.until ?? "")} onChange={(v) => set("until", v || undefined)} />
+          <p className="hint">
+            Its steps make the thing and end with an approval about it: a change asked (rejected with a comment) goes round again. Inside, round is the round and
+            rounds.last.comment the change asked. Its result says met, rounds, answer, last and results.
+          </p>
+        </>
+      );
     case "run_workflow":
       return (
         <>

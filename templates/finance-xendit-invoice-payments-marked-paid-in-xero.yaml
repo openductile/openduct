@@ -1,0 +1,106 @@
+format: 2
+name: Mark Xero invoices paid when Xendit says the customer has paid
+description: >-
+  For businesses in Indonesia, the Philippines and nearby that send customers a Xendit payment link or invoice for
+  each Xero invoice, with the Xero invoice number as its external id. When Xendit reports the invoice paid - by bank
+  transfer, e-wallet, QR code, card or at a retail outlet - the matching Xero invoice is found by that number and
+  the payment is recorded against it, into the account Xendit settles to, on the day the customer paid and with
+  Xendit's own id as the reference. Nobody ticks invoices off by hand against the Xendit dashboard, and reminders
+  stop for customers who have paid. A payment that cannot be matched safely - no such open invoice, another
+  currency, or more than is still owed - is kept in a list for you and nothing is booked. An event sent twice is
+  taken once. Nothing is sent to a model. Needs: a Xero sign-in called xero, a credential called xendit_webhook of
+  the kind header (name x-callback-token, value the verification token from Xendit's webhook settings), a data
+  table called xendit_payments_to_check (columns xendit_id, invoice, amount, currency, paid_at, reason), and this
+  workflow's address entered in Xendit (Settings → Developers → Webhooks) for invoices paid.
+category: Finance
+trigger:
+  webhook:
+    # Xendit signs in with its verification token, in the x-callback-token header.
+    credential: xendit_webhook
+    # Xendit gives every delivery a webhook-id; the same one again starts no second run.
+    idempotency: { key: '{{ Coalesce(trigger.headers["webhook-id"], value.id & "-" & value.status) }}', keep: 3d }
+# What a test runs on: an invoice paid, as Xendit posts it.
+sample:
+  id: 593f4ed1c3d3bb7f39733d83
+  external_id: INV-0041
+  user_id: 5848fdf860053555135587e7
+  is_high: false
+  payment_method: BANK_TRANSFER
+  status: PAID
+  merchant_name: Lumbung Kopi
+  amount: 552
+  paid_amount: 552
+  currency: IDR
+  reference_number: INV-0041
+  bank_code: MANDIRI
+  paid_at: "2026-12-18T02:32:50.912Z"
+  payer_email: accounts@example.com
+  description: Invoice INV-0041
+  created: "2026-12-17T02:32:49.827Z"
+  updated: "2026-12-18T02:32:50.912Z"
+  payment_channel: MANDIRI
+  payment_destination: "8458478548758748"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the code of the Xero account Xendit pays out to (a bank or clearing account),
+      # and the time zone your books are kept in.
+      account_code: '{{ "606" }}'
+      timezone: '{{ "Asia/Jakarta" }}'
+  # The id that ties the two records together: the invoice number, the amount and whether it is paid.
+  - name: payment
+    set:
+      invoice: '{{ upper(trim(coalesce(value.external_id, value.reference_number, ""))) }}'
+      amount: "{{ to_number(coalesce(value.paid_amount, value.amount)) }}"
+      paid: '{{ Or(value.status = "PAID", value.status = "SETTLED", value.status = "completed") }}'
+      date: '{{ format_time(parse_time(coalesce(value.paid_at, value.updated, format_time(now()))), "%Y-%m-%d", steps.settings.timezone) }}'
+  # An expired invoice, or one with no number of yours, changes nothing in the books.
+  - where: "{{ And(steps.payment.paid, Not(IsBlank(steps.payment.invoice)), steps.payment.amount > 0) }}"
+  - name: open
+    xero: { action: list_invoices, credential: xero, statuses: AUTHORISED, type: ACCREC }
+    retry: { attempts: 3, wait: 30s }
+  - name: match
+    set:
+      invoice: "{{ find(Coalesce(steps.open, []), i -> upper(trim(coalesce(i.InvoiceNumber, \"\"))) = steps.payment.invoice) }}"
+  - name: check
+    set:
+      reason: >-
+        {{ If(IsBlank(steps.match.invoice.InvoiceID), "no open invoice with this number in Xero",
+        If(And(Not(IsBlank(value.currency)), Not(IsBlank(steps.match.invoice.CurrencyCode)), upper(value.currency) <> upper(steps.match.invoice.CurrencyCode)),
+        "paid in " & value.currency & ", invoiced in " & steps.match.invoice.CurrencyCode,
+        If(steps.payment.amount > steps.match.invoice.AmountDue + 0.005,
+        "paid " & steps.payment.amount & ", only " & steps.match.invoice.AmountDue & " still owed", ""))) }}
+  - name: book
+    if:
+      when: "{{ IsBlank(steps.check.reason) }}"
+      then:
+        - name: paid_in_xero
+          xero:
+            action: add_payment
+            credential: xero
+            invoice_id: "{{ steps.match.invoice.InvoiceID }}"
+            account_code: "{{ steps.settings.account_code }}"
+            amount: "{{ steps.payment.amount }}"
+            date: "{{ steps.payment.date }}"
+            reference: '{{ "Xendit " & value.id & If(IsBlank(value.payment_channel), "", " " & value.payment_channel) }}'
+          retry: { attempts: 3, wait: 30s }
+      else:
+        - name: kept_for_you
+          table:
+            name: xendit_payments_to_check
+            action: upsert
+            key: xendit_id
+            row:
+              xendit_id: "{{ value.id }}"
+              invoice: "{{ steps.payment.invoice }}"
+              amount: "{{ steps.payment.amount }}"
+              currency: "{{ value.currency }}"
+              paid_at: "{{ value.paid_at }}"
+              reason: "{{ steps.check.reason }}"
+  - name: answered
+    respond:
+      status: 200
+      body:
+        invoice: "{{ steps.payment.invoice }}"
+        booked: "{{ IsBlank(steps.check.reason) }}"
+        note: "{{ steps.check.reason }}"
