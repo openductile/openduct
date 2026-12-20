@@ -33,7 +33,7 @@ const MOST_OF_A_KIND: usize = 6;
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Warning {
     /// What kind it is: `no-failure-plan`, `open-webhook`, `key-in-step`, `long-workflow`, `shaping-run`,
-    /// `unchecked-certificate`.
+    /// `unchecked-certificate`, `send-guard`.
     pub code: &'static str,
     /// The step it is about, when it is about one.
     pub step: Option<String>,
@@ -51,6 +51,7 @@ pub fn warnings(workflow: &Workflow, definition: &Json) -> Vec<Warning> {
     long(workflow, &mut out);
     shaping_runs(&workflow.steps, &mut out);
     unchecked_certificates(workflow, &mut out);
+    out.extend(crate::send_guard::raw::warnings(workflow)); // HTTP steps the send guard holds
     // Those the workflow says were looked at and set aside (`looked_at`: a kind, or a kind and its step as
     // `kind:step`) are not said again.
     let set_aside: Vec<&str> = definition
@@ -91,29 +92,35 @@ fn unchecked_certificates(workflow: &Workflow, out: &mut Vec<Warning>) {
 }
 
 fn open_webhook(workflow: &Workflow, out: &mut Vec<Warning>) {
-    // A token written as "" asks for none.
-    let open = match &workflow.trigger {
-        Trigger::Webhook {
-            token,
-            credential,
-            allow_from,
-            ..
-        } => {
-            token.as_deref().is_none_or(|t| t.trim().is_empty())
-                && credential.is_none()
-                && allow_from.is_empty()
+    for named in &workflow.triggers {
+        // A token written as "" asks for none.
+        let open = match &named.trigger {
+            Trigger::Webhook {
+                token,
+                credential,
+                allow_from,
+                ..
+            } => {
+                token.as_deref().is_none_or(|t| t.trim().is_empty())
+                    && credential.is_none()
+                    && allow_from.is_empty()
+            }
+            _ => false,
+        };
+        if !open {
+            continue;
         }
-        _ => false,
-    };
-    if open {
+        let address = match &named.name {
+            Some(name) => format!("of its webhook {name}"),
+            None => format!("/hooks/{}", workflow.id),
+        };
         out.push(Warning {
             code: "open-webhook",
             step: None,
             text: format!(
-                "Anyone who knows the address /hooks/{} can start this workflow: give its trigger a `token`, \
+                "Anyone who knows the address {address} can start this workflow: give its trigger a `token`, \
                  which callers must send, a `credential` they sign in with, or the addresses they call from \
-                 (`allow_from`), and check what arrives before acting on it.",
-                workflow.id
+                 (`allow_from`), and check what arrives before acting on it."
             ),
         });
     }
@@ -146,7 +153,7 @@ fn reaches_outside(kind: &Kind) -> bool {
 }
 
 /// Every step, with those inside a branch, a loop or a switch.
-fn each<'a>(steps: &'a [Step], f: &mut dyn FnMut(&'a Step)) {
+pub(crate) fn each<'a>(steps: &'a [Step], f: &mut dyn FnMut(&'a Step)) {
     for step in steps {
         f(step);
         each(&step.undo, f); // what undoes it

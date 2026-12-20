@@ -1,0 +1,178 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# AccuLynx: written by hand from AccuLynx's API reference (https://apidocs.acculynx.com, "AccuLynx API V2", read
+# 2026-12-19), the pages Get Jobs, Get Job by ID, Create Job, Create Contact, Search Contacts and Get Estimates
+# with the OpenAPI definition each carries, and Getting Started: the server https://api.acculynx.com/api/v2; an API
+# key as a bearer token; lists answered {count, pageSize, pageStartIndex, items} (jobs: pageSize up to 25,
+# pageStartIndex the first record's index); Create Job {contact: {id}, locationAddress: {street1, city, state,
+# country, zipCode all required}, leadSource: {id}, priority, jobCategory: {id}, workType: {id}, notes}, answered
+# 201 {id, _link}; Create Contact, answered 201 {id, _link}; Search Contacts, whose body requires startDate,
+# endDate and sort {sortColumn, sortDirection}; refusals as {type, title, status, detail, traceId}, and {message}
+# for a page outside the data (416). Labels and descriptions are our own words.
+format: 2
+app: acculynx
+name: AccuLynx
+category: industry
+description: "AccuLynx for roofing and exterior contractors: jobs listed, looked up and created as leads, contacts searched and created, and estimates listed."
+docs: https://apidocs.acculynx.com/reference/getjobs
+hosts: [api.acculynx.com]
+base_url: https://api.acculynx.com/api/v2
+sign_in:
+  - id: acculynx
+    label: An API key
+    fields:
+      - { name: api_key, label: "An API key (my.acculynx.com/apikeys)", secret: true }
+    headers: { Authorization: "Bearer {{ credential.api_key }}" }
+error: >-
+  status < 400 || type(value) != map ? null
+  : (has(value.detail) && value.detail != null ? string(value.detail)
+  : (has(value.title) ? string(value.title) : (has(value.message) ? string(value.message) : null)))
+check: list_jobs
+actions:
+  list_jobs:
+    label: List jobs
+    description: >-
+      The location's jobs, oldest first unless you say, every page - only those created, modified or moved to a
+      milestone in a span of days, in some milestones, or assigned or not, if you say.
+    method: GET
+    path: /jobs
+    inputs:
+      - { name: start_date, label: "From this day on, such as 2026-12-01 (with an end day, it must be earlier)" }
+      - { name: end_date, label: "Up to this day, such as 2026-12-19" }
+      - { name: date_filter_type, label: "The date the days are about: CreatedDate (when empty), MilestoneDate or ModifiedDate" }
+      - { name: milestones, label: "Only jobs in these milestones, separated by commas: lead, prospect, approved, completed, invoiced, closed, cancelled" }
+      - { name: assignment, label: "Only assigned or unassigned jobs" }
+      - { name: sort_by, label: "Sorted by CreatedDate (when empty), MilestoneDate or ModifiedDate" }
+      - { name: sort_order, label: "Ascending (oldest first, when empty) or Descending" }
+      - { name: includes, label: "What to hold in full, separated by commas: contact, initialAppointment" }
+    query:
+      startDate: "{{ input.start_date }}"
+      endDate: "{{ input.end_date }}"
+      dateFilterType: "{{ input.date_filter_type }}"
+      milestones: "{{ input.milestones }}"
+      assignment: "{{ input.assignment }}"
+      sortBy: "{{ input.sort_by }}"
+      sortOrder: "{{ input.sort_order }}"
+      includes: "{{ input.includes }}"
+      pageSize: "25"
+    items: "has(value.items) ? value.items : []"
+    next: "has(value.items) && has(value.count) && has(value.pageStartIndex) && size(value.items) > 0 && value.pageStartIndex + size(value.items) < value.count ? {'pageStartIndex': string(value.pageStartIndex + size(value.items))} : null"
+    max_pages: 40
+    output: &job { id: text, jobNumber: text, jobName: text, currentMilestone: text, priority: text, createdDate: text, modifiedDate: text, milestoneDate: text, leadDeadReason: text, contacts: list, locationAddress: record, geoLocation: record, tradeTypes: list, jobCategory: record, workType: record, leadSource: record, initialAppointment: record, _link: text }
+  get_job:
+    label: Look up a job
+    description: "A job by its id: its number and name, milestone, priority, address, contacts, category, work type and lead source. AccuLynx does not give unassigned leads or jobs here."
+    method: GET
+    path: "/jobs/{{ input.job_id }}"
+    inputs:
+      - { name: job_id, label: "The job's id", required: true }
+      - { name: includes, label: "What to hold in full, separated by commas: contact, initialAppointment" }
+    query:
+      includes: "{{ input.includes }}"
+    output: *job
+  create_job:
+    label: Create a job
+    description: A new job for a contact that exists, made as a lead with no one assigned - with its address, lead source, priority, category, work type and a note if you like. It gives the job's id.
+    write: true
+    method: POST
+    path: /jobs
+    inputs:
+      - { name: contact_id, label: "The contact's id (the job's main contact)", required: true }
+      - { name: street, label: "The job site's street address (an address needs street, city, state, country and postal code together)" }
+      - { name: street2, label: "A second address line, such as a unit" }
+      - { name: city, label: "City" }
+      - { name: state, label: "State or province code, such as MI" }
+      - { name: country, label: "Country, as its two-letter code, such as US" }
+      - { name: zip_code, label: "Postal code" }
+      - { name: lead_source_id, label: "The lead source's id" }
+      - { name: priority, label: "Normal, High or Urgent" }
+      - { name: job_category_id, label: "The job category's id (a number)", kind: number }
+      - { name: work_type_id, label: "The work type's id (a number)", kind: number }
+      - { name: notes, label: "A note on the job" }
+    send:
+      contact:
+        id: "{{ input.contact_id }}"
+      locationAddress:
+        street1: "{{ input.street }}"
+        street2: "{{ input.street2 }}"
+        city: "{{ input.city }}"
+        state: "{{ input.state }}"
+        country: "{{ input.country }}"
+        zipCode: "{{ input.zip_code }}"
+      leadSource:
+        id: "{{ input.lead_source_id }}"
+      priority: "{{ input.priority }}"
+      jobCategory:
+        id: "{{ input.job_category_id }}"
+      workType:
+        id: "{{ input.work_type_id }}"
+      notes: "{{ input.notes }}"
+    output: { id: text, _link: text }
+  search_contacts:
+    label: Search contacts
+    description: The contacts created in a span of days - and, if you give words, whose first name, last name or company holds them - every page, each with its name, company and addresses.
+    method: POST
+    path: /contacts/search
+    inputs:
+      - { name: start_date, label: "Created from this day on, such as 2026-01-01", required: true }
+      - { name: end_date, label: "Created up to this day, such as 2026-12-19", required: true }
+      - { name: search_term, label: "Words of the first name, last name or company" }
+      - { name: sort_column, label: "Sorted by CreatedDate (when empty), CompanyName, ContactType, firstName, lastName or LifeTimeValue" }
+      - { name: sort_direction, label: "Descending (when empty) or Ascending" }
+    query:
+      pageSize: "25"
+    send:
+      searchTerm: "{{ input.search_term }}"
+      startDate: "{{ input.start_date }}"
+      endDate: "{{ input.end_date }}"
+      sort:
+        sortColumn: '{{ Coalesce(input.sort_column, "CreatedDate") }}'
+        sortDirection: '{{ Coalesce(input.sort_direction, "Descending") }}'
+    items: "has(value.items) ? value.items : []"
+    # Here the reference calls pageStartIndex "the index of the page to return".
+    next: "has(value.items) && size(value.items) >= 25 ? {'pageStartIndex': string((page == null ? 0 : int(page.pageStartIndex)) + 1)} : null"
+    max_pages: 20
+    output: { id: text, firstName: text, lastName: text, salutation: text, companyName: text, crossReference: text, phoneNumbers: list, emailAddresses: list, mailingAddress: record, billingAddress: record, createdDate: text, modifiedDate: text, _link: text }
+  create_contact:
+    label: Create a contact
+    description: A new contact with a name, a company, an email, a phone number and a note. It gives the contact's id, which Create a job asks for.
+    write: true
+    method: POST
+    path: /contacts
+    inputs:
+      - { name: first_name, label: "First name" }
+      - { name: last_name, label: "Last name" }
+      - { name: company_name, label: "Company" }
+      - { name: company_job_title, label: "Their job title" }
+      - { name: email, label: "Email" }
+      - { name: email_type, label: "The email's kind: Personal, Work (when empty) or Other" }
+      - { name: phone, label: "Phone number, 10 digits" }
+      - { name: phone_type, label: "The phone's kind: Home, Mobile (when empty) or Work" }
+      - { name: contact_type_ids, label: "The ids of its contact types", kind: list }
+      - { name: cross_reference, label: "Your own reference for the contact" }
+      - { name: note, label: "A note on the contact" }
+    send:
+      contactTypeIds: "{{ input.contact_type_ids }}"
+      firstName: "{{ input.first_name }}"
+      lastName: "{{ input.last_name }}"
+      companyName: "{{ input.company_name }}"
+      companyJobTitle: "{{ input.company_job_title }}"
+      crossReference: "{{ input.cross_reference }}"
+      note: "{{ input.note }}"
+      emailAddresses: '{{ If(IsBlank(input.email), Blank(), [{"address": input.email, "primary": true, "type": Coalesce(input.email_type, "Work")}]) }}'
+      phoneNumbers: '{{ If(IsBlank(input.phone), Blank(), [{"number": input.phone, "primary": true, "type": Coalesce(input.phone_type, "Mobile")}]) }}'
+    output: { id: text, _link: text }
+  get_estimates:
+    label: List estimates
+    description: The location's estimates, every page, each with its id, whether it is its job's main estimate, and its job.
+    method: GET
+    path: /estimates
+    inputs:
+      - { name: includes, label: "What to hold in full: job" }
+    query:
+      includes: "{{ input.includes }}"
+      pageSize: "25"
+    items: "has(value.items) ? value.items : []"
+    next: "has(value.items) && has(value.count) && has(value.pageStartIndex) && size(value.items) > 0 && value.pageStartIndex + size(value.items) < value.count ? {'pageStartIndex': string(value.pageStartIndex + size(value.items))} : null"
+    max_pages: 40
+    output: { id: text, isPrimary: boolean, job: record, _link: text }

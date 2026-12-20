@@ -2,7 +2,8 @@
 
 MCP (the Model Context Protocol) is how AI assistants find and call tools. OpenDuct speaks it both ways: each
 workspace is an MCP server that offers its workflows as tools, and the **MCP tool** step calls a tool of any MCP
-server.
+server. For writing workflow files with an AI coding assistant, `openduct mcp` is a server of another kind, on the
+assistant's machine: see [the building MCP server](../building-mcp.md).
 
 ## A workflow offered as a tool
 
@@ -30,6 +31,9 @@ steps:
   it is (`description`) and list the only values it takes (`choices`).
 - A call's arguments are checked against the inputs before anything runs: a missing, unknown or mistyped one is
   answered as an error the assistant can read and correct.
+- A workflow with a **contract** (what it takes and answers, for every way in: see
+  [shared workflows](shared-workflows.md)) takes the contract's input as its arguments, and its result carries
+  `_meta: {workflow, version, run}`.
 - A call **runs the workflow** with the arguments as `value` (`trigger.trigger` is `tool`, `trigger.tool` the tool,
   `trigger.token` the token's name), as any other run: it is in the workflow's history, and a failed one goes to
   CatchErr. Its **answer** is what the run ended with: its respond step's body if it has one, else its last step's
@@ -57,6 +61,45 @@ It speaks MCP's Streamable HTTP transport, version `2026-07-28` (each request ca
 between requests) and, for assistants that have not moved on, `2025-11-25`, `2025-06-18` and `2025-03-26` (after
 their `initialize`, with no session). It offers tools only - no resources, prompts or notifications - and signs in
 with its own tokens, not MCP's OAuth flow.
+
+## The workflows themselves, for an assistant
+
+A token offers the workflows' tools and nothing else, unless the admin who makes it chooses more under
+**Workflows**:
+
+| The token's choice | What the assistant also gets |
+|---|---|
+| *only as tools* (the default) | nothing more |
+| *see and try* (`"workflows": "read"`) | the five tools below that read |
+| *see, try and run* (`"workflows": "run"`) | those, and `openduct_run_workflow` |
+
+| Tool | What it does |
+|---|---|
+| `openduct_list_workflows` | The workflows: each one's id, name, what starts it, whether it is on, its version. |
+| `openduct_get_workflow` | One workflow's definition, as its file has it. |
+| `openduct_test_workflow` | A test run on an input (its sample when none): every step's result, **nothing sent**. |
+| `openduct_list_runs` | Its latest runs, newest first (10 unless `limit` says, at most 50), without their steps' results. |
+| `openduct_get_run` | One of its latest 50 runs, every step with its result and error. |
+| `openduct_run_workflow` | Runs one that is **on**, for real, on an input; waits up to a minute and gives the run, or its id to read later. |
+
+What holds for every one of them:
+
+- **Only what the token reaches.** A token made for chosen tools sees and runs those workflows only; one made for
+  every tool reaches every workflow of the workspace, offered as a tool or not. Another workspace's are never
+  reached. A workflow it does not reach reads the same as one that is not there.
+- **Nothing is changed.** No tool makes, changes, turns on, turns off or deletes a workflow, and none reads or
+  writes a credential. A test run's credentials are masked, as in the studio.
+- **A workflow that hides its runs' values** (`hide_values`) is not tried here, and its runs are given without
+  their values, as the studio shows them.
+- **A policy** that refuses one of a workflow's steps refuses its test run and its run, with the reason.
+- **A run made this way** is a run like any other: in the history with `trigger.tool` (`openduct_run_workflow`)
+  and `trigger.token` (the token's name), counted in the token's requests a minute and the workspace's calls at
+  once; not started while runs are on hold.
+- `openduct_get_workflow` gives the definition as written. A key someone typed into a step instead of a credential
+  is in it: the [security report](security-report.md) finds those.
+
+A workflow offered as a tool under one of these names keeps its name: the workspace's own tool of that name is then
+not listed.
 
 ## The MCP tool step
 

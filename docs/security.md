@@ -10,7 +10,8 @@ OpenDuct has two doors, and each is guarded in its own way.
   it, and [say what that leaves open](#the-insecure-setting-in-the-chart-and-the-manifest).
 - **The studio** (the page and its API, `5480`) is HTTP with accounts, sessions and roles - or HTTPS, with
   `--studio-tls-cert` ([below](#the-studio-over-https)). It listens on this machine alone unless it is told
-  otherwise: [the studio](#the-studio) says what it protects and what must be put in front of it.
+  otherwise: [the studio](#the-studio) says what it protects and what must be put in front of it. Files shared by
+  link are off unless its admin turns them on ([file links](#file-links)).
 
 ## The studio
 
@@ -21,12 +22,15 @@ by. By default it listens on `127.0.0.1:5480`: this machine only.
 
 | Guard | Protects against | Does not protect against |
 |---|---|---|
-| Accounts: passwords of 10 characters or more, kept as PBKDF2-HMAC-SHA256 hashes (600,000 rounds, a salt each); 10 failed sign-ins a minute from one address, then that address waits | a stolen data folder giving passwords away quickly; guessing from one address | guessing spread over many addresses; a weak password that is long enough. There is no single sign-on and no second factor yet |
+| Accounts: passwords of 10 characters or more, kept as PBKDF2-HMAC-SHA256 hashes (600,000 rounds, a salt each); 10 failed sign-ins a minute from one address, then that address waits | a stolen data folder giving passwords away quickly; guessing from one address | guessing spread over many addresses; a weak password that is long enough, unless two-factor sign-in is on |
+| Two-factor sign-in after the studio's password: an authenticator app's code (RFC 6238), each time step taken once, or one of ten recovery codes kept as SHA-256; five wrong codes lock the person for 15 minutes, doubling up to a day; a workspace's admins may ask it of everyone ([two-factor sign-in](studio/two-factor-sign-in.md)) | a stolen or guessed password alone; a code seen over a shoulder used again | a phone and its password both taken; a person signed in through an identity provider is asked for a second factor there, as the organisation sets it |
+| Signing in through an identity provider - OpenID Connect, Entra ID, SAML 2.0, LDAP - named in `--sign-in-file`, its secrets in files of their own ([signing in with an identity provider](studio/sign-in.md#the-defaults-for-security)) | a forged, replayed or wrapped answer; another browser's sign-in; an account taken over by an address the provider did not vouch for; access kept after the provider's groups no longer give it | a provider that signs in whom it should not: the provider's own security is its own |
+| Signing in through a proxy in front of the studio: a signed token checked on every request against the proxy's keys, or plain headers believed only from the proxy's addresses (`trusted_proxies`, required); a session bound to the identity it was made for ([through a proxy](studio/sign-in.md#through-a-proxy)) | a made-up or old token; headers sent by anyone who reaches the studio without the proxy; one person's session used under another's identity | a proxy that passes on a client's own copy of a header, or a studio reachable from the proxy's addresses by others: [forged headers](studio/sign-in.md#forged-headers-the-risk-and-what-closes-it) |
 | Sessions: a signed cookie, `HttpOnly` and `SameSite=Strict`, good for 7 days; `Secure` with `--studio-secure-cookies` | a script on the page reading the cookie; another site sending it along | a cookie sent over plain HTTP, when the studio is reached without TLS |
 | A token with every change (`x-openduct-csrf`), and changes taken only as JSON | another site a signed-in person has open acting for them | - |
 | The `Host` of every request must be `localhost`, the listen address or a `--studio-host` | a site that points a name of its own at this machine (DNS rebinding) | - |
 | Roles per workspace (admin, editor, viewer), and the installation's admin | a member reading or changing another workspace, or more than their role | what an editor's workflow does with the credentials of its workspace: an editor can use them, never read them |
-| Credentials sealed with AES-256-GCM under a key in the data folder - or in a file given with `--studio-key-file`, kept elsewhere; in a cluster, in a topic, sealed with a key derived from the cluster secret - never shown again by the API | a copy of the broker's records without the key | whoever reads the data folder, unless the key is given with `--studio-key-file` and kept elsewhere ([unattended setup](studio/unattended-setup.md)) |
+| Credentials sealed with AES-256-GCM under a key in the workspace's `keys/` folder (`studio/` of a data directory) - or in a file given with `--studio-key-file`, kept elsewhere; in a cluster, in a topic, sealed with a key derived from the cluster secret - never shown again by the API | a copy of the broker's records without the key | whoever reads the data folder, unless the key is given with `--studio-key-file` and kept elsewhere ([unattended setup](studio/unattended-setup.md)) |
 | A setup token for the first account, when the studio listens beyond this machine ([below](#the-first-account)) | someone else reaching a new studio first and making themselves its admin | - |
 | Answers carry a `Content-Security-Policy` (scripts from the studio itself only, no framing; a chat's page names the sites that may frame it), `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer` | the page framed by another site, or made to run a script from elsewhere | - |
 | Embedding: only the sites a workspace's admins name may frame the studio, its person signed in by a one-time code their server asks for with an API token; the framed session (`openduct_embed`: `Secure`, `SameSite=None`, `Partitioned`) reaches that workspace alone, at most the role given, 8 hours unless set ([embedding](studio/embedding.md)) | another site framing the studio, or a framed session reaching more than it was given | what the naming site's own server does with its token |
@@ -38,7 +42,8 @@ by. By default it listens on `127.0.0.1:5480`: this machine only.
   webhook bodies - then crosses the network readable unless a proxy or a load balancer ends TLS in front of it. Give
   it a certificate, or put one there, name the studio's host with `--studio-host`, and turn on
   `--studio-secure-cookies`.
-- **No sign-on through an identity provider** (SAML, OIDC), no second factor, no SCIM: not yet.
+- **No second factor of its own.** A password is one factor. People who sign in through an identity provider
+  ([signing in with an identity provider](studio/sign-in.md)) pass its second factor, where it asks for one.
 - **No limit on requests** beyond failed sign-ins, each webhook's own guards and each API token's requests a minute:
   a proxy in front is where to put one.
 
@@ -88,8 +93,8 @@ in the Dockerfile start the broker with `OPENDUCT_ALLOW_INSECURE=true`. This is 
 - The Kafka port (`9092`) takes any connection that reaches it, with no TLS, no sign-in and no access rules. (The
   replication port, `9093`, asks every node for the cluster secret, with or without this setting.)
 - Whoever can connect to `9092` can read and write every topic - the studio's own records among them: workflows,
-  runs and their values, accounts (password hashes), and credentials (sealed; the key is in the data folder, not in
-  a topic).
+  runs and their values, accounts (password hashes), and credentials (sealed; the key is in the workspace's `keys/`
+  folder or the data folder, not in a topic).
 - The chart and the manifest therefore come with a `NetworkPolicy` that lets only OpenDuct's own pods reach `9092`
   and `9093`, and anyone reach the studio's port. It holds where the cluster's network plugin enforces network
   policies; where it does not, every pod in the cluster can reach the broker. The Compose file and the `docker
@@ -237,12 +242,48 @@ workflow's own (see [triggers](studio/triggers.md)):
 | A token, or a credential (`basic`, `bearer`, `header`, `jwt`) | a caller who knows the address and not the secret | a secret that leaked: replace it |
 | `allow_from:` addresses and ranges | calls from anywhere else, whatever they hold | others behind the same address (one office's NAT, a shared cloud range); a forged address behind a proxy the installation trusts but does not control |
 | Failed sign-ins limited (10 a minute from one address, then a cool-off that doubles, up to an hour) | guessing a token or a password from one address | guessing spread over many addresses, or over the nodes of a cluster (each counts its own); a sender shut out by someone sharing its address |
+| Repeats taken as one (`idempotency:`) | a call sent again - a retry, a sender's resend - running twice: a payment booked twice | a call sent again after its key's time (`keep`), or with a new key; a caller who can sign in reading another call's answer by sending its key with the same body |
+
+**Repeats** are looked at only after the caller has signed in: a refused call takes no key, and its key is not
+kept. What is kept of a key is its hash, its call's hash, the run's id and the answer the caller got - never the
+caller's token or sign-in - in a topic the workflow's runs' retention bounds, deleted with the runs' values when
+keeping is turned off ([triggers](studio/triggers.md#repeats-taken-as-one)). A caller who can sign in to the same webhook and
+knows another call's key - and its body, for a key read from a header - gets that call's answer: give each sender
+its own webhook, or a key it alone makes.
 
 **The caller's address** is the connection's. Only when the connection comes from a proxy named with
 `--trusted-proxy` is a forwarded address believed (`X-Forwarded-For`, else `Forwarded`): the right-most one that is
 not a named proxy. Without that setting, a forwarded header changes nothing - so behind a load balancer, name it, or
 every call is from the load balancer's address: one list entry lets everyone in, and one guesser shuts everyone out.
 Name only proxies you run: one that passes on a header its caller wrote would let that caller claim any address.
+
+## File links
+
+A workflow's *Share a file by link* step ([files](studio/files.md#sharing-a-file-by-link)) puts a run's file at an
+address anyone who has it can fetch, for up to 7 days. OpenDuct serves such files only when its admin turns links on
+(`--file-links`, `OPENDUCT_FILE_LINKS=true`) and gives the address they are reached at (`--studio-url`, or
+`--file-links-url`); off, a step that asks for one fails, saying so. A link through a store of the customer's own
+(`via`) is that store's presigned address and needs neither.
+
+| Guard | Protects against | Does not protect against |
+|---|---|---|
+| A token of 256 random bits in the address; only its SHA-256 kept, and the run's record shows the address with the token hidden | guessing an address; one read from the data folder, a backup or the run's history | an address its run handed on, then passed further: revoke it, and give a link a short `expires` and few `downloads` |
+| An address that does not work - expired, revoked, used up, never made, links off - answered as one never made (`404`) | telling which addresses once worked | - |
+| Each caller held to 240 requests and 20 addresses that do not work a minute; each link to 120 fetches a minute on a node; 16 files served at once on a node | guessing from one address; one link fetched over and over | guessing spread over many addresses, or over the nodes of a cluster (each counts its own) |
+| `GET` and `HEAD` only; no listing; no session read, no cookie read or set | a link's address used to reach anything else of the studio, or anyone's session | - |
+| `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; sandbox`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store` | a file that is a page or a drawing running a script, being taken for another type, or framed | a browser that ignores these headers |
+| A page (HTML), a drawing (SVG), XML, scripts and PDFs only ever saved (`Content-Disposition: attachment`); pictures, video, audio and text shown where they are opened | a file a run was sent opening as a page | what the file does once it is saved and opened |
+| At most 1,000 links and 1024 MiB of their files at once (`--file-links-disk-mib`); each file taken from the disk when its link ends | a workflow filling the disk with links | - |
+
+**A separate address is safer.** On the studio's own port, a link is served from the studio's origin, beside its
+page and its API. The headers above keep a file from running a script there; a browser bug that let one through
+would run it as the studio's own page, with a member's session behind it. Served from an origin of its own, it could
+not: `--file-links-address 0.0.0.0:5490` gives links a listener that serves them and nothing else - no page, no API,
+no webhook - and the studio's port then serves no link. Give that listener an address of its own with
+`--file-links-url`: another port is another origin; another host name is better; a name under a domain the studio's
+is not under (`files.example.net` for a studio at `flows.example.com`) is best, as the studio's cookies are never
+sent there. It is plain HTTP unless the studio serves HTTPS (`--studio-tls-cert`), whose certificate it then uses:
+put it behind the same kind of proxy as the studio, with a certificate for its own name.
 
 ## What a workflow may reach
 
@@ -259,6 +300,10 @@ IPv6 addresses that carry one of those (mapped, NAT64, 6to4) - unless OpenDuct i
 
 CAN interfaces and serial ports are devices on this machine: in the studio, a pipeline opens one only when
 OpenDuct is started with `--allow-private-network`.
+
+An e-invoice a workflow reads is XML from outside: the step that reads it refuses a DTD outright, so no external
+entity is read and no entity is expanded, fetches nothing, and limits its size, depth and number of elements
+([e-invoices](studio/e-invoices.md#safety)).
 
 ## What a model is sent
 

@@ -43,6 +43,8 @@ pub(crate) struct Kept {
     print: Option<String>,
     /// The step it undid, for a step of an `undo`.
     pub(super) undo_of: Option<String>,
+    /// For a step that failed: what its requests came to.
+    failure: Option<crate::delivery::Failure>,
     /// From a run that waited: a step that differs fails the run, rather than running again.
     strict: bool,
     origin: Option<Origin>,
@@ -79,6 +81,7 @@ impl Kept {
             place: text("place"),
             print: text("print").filter(|p| !p.is_empty()),
             undo_of: text("undo_of"),
+            failure: crate::delivery::Failure::from_json(json),
             strict: false,
             origin: None,
         })
@@ -104,6 +107,9 @@ pub(crate) fn kept_json(s: &StepRecord) -> Json {
         }
         if let Some(of) = &s.undo_of {
             fields.insert("undo_of".to_owned(), json!(of));
+        }
+        if s.error.is_some() {
+            fields.extend(crate::delivery::Failure::fields(s.failure));
         }
     }
     step
@@ -316,6 +322,12 @@ impl Run<'_> {
             self.set_aside_kept();
             return self.not_kept();
         }
+        // A step that failed there and did not go on - inside a workflow a step ran, which that step tried again - is
+        // no step that ended: it runs again, and every step after it.
+        if front.error.is_some() && !front.strict && !step.continue_on_error && !self.undoing {
+            self.set_aside_kept();
+            return self.not_kept();
+        }
         let Some(kept) = self.segment.journal.pop() else {
             return self.not_kept();
         };
@@ -369,6 +381,8 @@ impl Run<'_> {
             place: self.place.clone(),
             print,
             undo_of: kept.undo_of,
+            failure: kept.failure,
+            shape_change: None, // said when it ran
             journaled: true,
         });
         if matches!(flow, Flow::Next) {
@@ -458,6 +472,8 @@ mod tests {
             place: "each:3".to_owned(),
             print: "0123456789abcdef".to_owned(),
             undo_of: None,
+            failure: None,
+            shape_change: None,
             journaled: false,
         };
         let kept = Kept::from_json(&kept_json(&record)).unwrap();
@@ -634,6 +650,46 @@ mod tests {
         ];
         let (_, calls) = run_kept(ORDER, &given, "0-7").await;
         assert_eq!(calls.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_step_kept_as_failed_runs_again_and_one_that_went_on_is_taken() {
+        let workflow = crate::model::Workflow::parse(ORDER).unwrap();
+        let mut c = entry(&workflow, "c", "http", "");
+        c["error"] = json!("the service answered 500");
+        let given = [
+            entry(&workflow, "a", "http", ""),
+            entry(&workflow, "b", "set", ""),
+            c,
+        ];
+        let (record, calls) = run_kept(ORDER, &given, "0-7").await;
+        assert_eq!(
+            calls.iter().map(|c| c.0.as_str()).collect::<Vec<_>>(),
+            ["c"],
+            "c failed: it is sent again, a is not"
+        );
+        assert!(
+            matches!(record.outcome, crate::run::Outcome::Done),
+            "{:?}",
+            record.outcome
+        );
+        let goes_on = ORDER.replace(
+            "    http: { method: POST, url: 'http://x/c' }",
+            "    on_error: continue\n    http: { method: POST, url: 'http://x/c' }",
+        );
+        let workflow = crate::model::Workflow::parse(&goes_on).unwrap();
+        let mut c = entry(&workflow, "c", "http", "");
+        c["error"] = json!("the service answered 500");
+        let given = [
+            entry(&workflow, "a", "http", ""),
+            entry(&workflow, "b", "set", ""),
+            c,
+        ];
+        let (_, calls) = run_kept(&goes_on, &given, "0-7").await;
+        assert!(
+            calls.is_empty(),
+            "a step that goes on when it fails ended: {calls:?}"
+        );
     }
 
     #[tokio::test]

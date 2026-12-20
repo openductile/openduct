@@ -129,6 +129,18 @@ pub(crate) enum AppCommand {
     },
     /// List the apps this build of OpenDuct carries.
     List,
+    /// What an app does, from its definition: its actions with their inputs (kind, needed or not) and what they give,
+    /// the credentials it signs in with, its triggers, and a step to start from.
+    Show {
+        /// The app's id, as `openduct app list` prints it.
+        app: String,
+        /// Print JSON instead of lines for people.
+        #[arg(long)]
+        json: bool,
+        /// A folder of apps of your own (`<dir>/<id>/app.yaml`), beside those OpenDuct comes with.
+        #[arg(long, env = "OPENDUCT_APPS_DIR")]
+        apps_dir: Option<PathBuf>,
+    },
 }
 
 /// The app folders `paths` name: an app's own folder, or a folder of them; by default ./apps.
@@ -281,6 +293,13 @@ pub(crate) async fn command(command: AppCommand) -> Result<(), String> {
             }
             Ok(())
         }
+        AppCommand::Show { app, json, apps_dir } => {
+            if let Some(dir) = &apps_dir {
+                app_files::add_dir(dir)?;
+            }
+            println!("{}", crate::reference::app_text(&app, json)?);
+            Ok(())
+        }
     }
 }
 
@@ -295,6 +314,17 @@ fn check(paths: &[PathBuf], bar: Option<u32>) -> Result<(), String> {
                 let report = crate::app_gen::quality_of(app, &folder);
                 for line in report.lines() {
                     println!("    {line}");
+                }
+                // The send guard holds an action of a messaging service that marks no one, in every test workspace.
+                if openduct_flow::send_guard::raw::reaches_people(app)
+                    && !report.unmarked_recipients.is_empty()
+                {
+                    failed += 1;
+                    println!(
+                        "✕ {}: mark whom these reach (recipient: phone, email, chat or attendees): {}",
+                        app.id,
+                        report.unmarked_recipients.join("; ")
+                    );
                 }
                 if bar.is_some_and(|b| !report.meets(b)) {
                     below += 1;
@@ -314,7 +344,7 @@ fn check(paths: &[PathBuf], bar: Option<u32>) -> Result<(), String> {
     }
     if failed > 0 {
         return Err(format!(
-            "{failed} app{} could not be read",
+            "{failed} app{} could not be read or marks no recipient",
             if failed == 1 { "" } else { "s" }
         ));
     }
@@ -461,7 +491,8 @@ async fn try_one(
     }
     let credential = Credential { kind, fields };
     let inputs = Value::from_json(&serde_json::Value::Object(record));
-    let request = app_files::request(def, action, &credential, &inputs, &Value::Null)?;
+    // An action that reads a header row first shows that read: what it sends after depends on the answer.
+    let request = app_files::header_row::first_request(def, action, &credential, &inputs)?;
     println!("{} {}", request.method, masked(&request.url, &secrets));
     for (k, v) in &request.query {
         println!("  ?{k}={}", masked(v, &secrets));
@@ -471,6 +502,9 @@ async fn try_one(
     }
     if let Some((kind, body)) = &request.body {
         println!("  ({kind}) {}", masked(&String::from_utf8_lossy(body), &secrets));
+    }
+    if action.header_row.is_some() {
+        println!("(the header row read first: the row is sent after it, in the header's order)");
     }
     println!("(not sent: add --send to send it)");
     Ok(())

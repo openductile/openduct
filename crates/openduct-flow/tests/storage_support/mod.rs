@@ -31,6 +31,8 @@ pub(crate) struct S3State {
     pub(crate) objects: BTreeMap<String, (Vec<u8>, String)>,
     pub(crate) refused_signatures: usize,
     pub(crate) requests: Vec<String>,
+    /// Uploads in parts under way: each one's parts, by number.
+    pub(crate) uploads: BTreeMap<String, BTreeMap<u32, Vec<u8>>>,
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -284,7 +286,85 @@ fn serve_s3(mut stream: TcpStream, state: Arc<Mutex<S3State>>) {
             continue;
         }
         let header = |n: &str| r.headers.iter().find(|(k, _)| k == n).map(|(_, v)| v.clone());
+        let query = |n: &str| r.query.iter().find(|(k, _)| k == n).map(|(_, v)| v.clone());
         let mut s = state.lock().unwrap();
+        // Uploads in parts: started, a part, finished (the parts named, in order) or taken back.
+        if !key.is_empty() {
+            if r.method == "POST" && query("uploads").is_some() {
+                let id = format!("up-{}", s.uploads.len() + 1);
+                s.uploads.insert(id.clone(), BTreeMap::new());
+                let body = format!(
+                    "<InitiateMultipartUploadResult><UploadId>{id}</UploadId></InitiateMultipartUploadResult>"
+                );
+                answer(&mut stream, "200 OK", &[], body.as_bytes(), head);
+                continue;
+            }
+            if let Some(id) = query("uploadId") {
+                match (
+                    r.method.as_str(),
+                    query("partNumber").and_then(|n| n.parse::<u32>().ok()),
+                ) {
+                    ("PUT", Some(n)) if s.uploads.contains_key(&id) => {
+                        let etag = format!("\"{}\"", sha(&r.body));
+                        s.uploads.get_mut(&id).unwrap().insert(n, r.body.clone());
+                        answer(&mut stream, "200 OK", &[("etag", etag)], b"", head);
+                    }
+                    ("POST", None) if s.uploads.contains_key(&id) => {
+                        let parts = s.uploads.remove(&id).unwrap();
+                        let named = String::from_utf8_lossy(&r.body).matches("<PartNumber>").count();
+                        if named != parts.len() {
+                            answer(
+                                &mut stream,
+                                "400 Bad Request",
+                                &[],
+                                b"<Error><Code>InvalidPart</Code></Error>",
+                                head,
+                            );
+                        } else {
+                            let whole: Vec<u8> = parts.into_values().flatten().collect();
+                            s.objects
+                                .insert(key.to_owned(), (whole, "application/gzip".to_owned()));
+                            answer(
+                                &mut stream,
+                                "200 OK",
+                                &[],
+                                b"<CompleteMultipartUploadResult/>",
+                                head,
+                            );
+                        }
+                    }
+                    ("DELETE", None) => {
+                        s.uploads.remove(&id);
+                        answer(&mut stream, "204 No Content", &[], b"", head);
+                    }
+                    _ => answer(
+                        &mut stream,
+                        "404 Not Found",
+                        &[],
+                        b"<Error><Code>NoSuchUpload</Code></Error>",
+                        head,
+                    ),
+                }
+                continue;
+            }
+            if r.method == "GET"
+                && let (Some(range), Some((bytes, _))) = (header("range"), s.objects.get(key))
+            {
+                let (from, to) = range.trim_start_matches("bytes=").split_once('-').unwrap();
+                let from: usize = from.parse().unwrap();
+                let to: usize = to.parse::<usize>().unwrap().min(bytes.len() - 1);
+                let part = bytes[from..=to].to_vec();
+                let range = format!("bytes {from}-{to}/{}", bytes.len());
+                answer(
+                    &mut stream,
+                    "206 Partial Content",
+                    &[("content-range", range)],
+                    &part,
+                    head,
+                );
+                continue;
+            }
+        }
         match (r.method.as_str(), key.is_empty()) {
             ("GET", true) => {
                 let q = |n: &str| {

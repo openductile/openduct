@@ -10,6 +10,8 @@
 //! comes as JSON from the studio's own page; a request must name one of the studio's host names, so a site that
 //! points its own name at this machine reaches nothing; failed sign-ins slow an address down.
 
+// A run's future, reached from a workspace folder's apply through tests and cases, nests past the default of 128.
+#![recursion_limit = "256"]
 #![forbid(unsafe_code)]
 // A request that cannot go on stops at its answer: the HTTP answer is the natural error of a request's checks.
 #![allow(clippy::result_large_err)]
@@ -21,12 +23,16 @@ use std::sync::Arc;
 use tokio::net::TcpListener;
 
 pub use install::Install;
+pub use installation::TestCopy; // a restore's test copy
 pub use installation::read_token as read_installation_token; // installation
 pub use pipelines::{PipelineRun, PipelineRunner};
 pub use scripts::ScriptLimits;
 pub use setup_token::read as read_setup_token;
 pub use tls::Tls;
+mod acting; // whose credentials a workspace's effects may use
+mod addresses; // the address people reach the studio by, worked out
 mod alerts;
+mod apart; // runs a request waits for, on a task of their own
 mod api;
 mod api_tokens; // developer CI/CD
 mod app_catalog;
@@ -40,30 +46,41 @@ mod chat; // chat trigger
 mod cicd; // developer CI/CD
 mod commands; // command and SSH
 mod computer; // computer use
+mod contract; // what a workflow takes and answers, held for every way in
 mod costs; // what runs cost: the installation's price list, and each run's cost as it is read
 mod credential_check; // a credential checked, as a step would ask it
 mod credential_rename; // a credential renamed, and what names it with it
+mod credential_sharing; // credential sharing
 mod credentials;
 mod custom_apps; // app generator: a workspace's own apps
 mod dashboard;
+mod file_links; // a run's file shared by link
+pub use file_links::{DEFAULT_DISK_MIB as FILE_LINKS_DISK_MIB, Settings as FileLinkSettings};
 mod files;
+mod folder; // the workspace folder: each workflow, pipeline and lookup file as a plain file
 mod try_real; // Preview and Run in the editor: on what the trigger really gives
 // forms-and-resume
 mod caller; // webhook guards: who is calling
 mod cases; // a workflow's kept cases: run on request, and before it is turned on
+mod catcherr; // a workflow's CatchErr: its records, run again or resolved one by one
+mod devices; // the device_connect trigger
 mod form_page;
 mod forms;
 mod goals; // a workflow's goal across its runs
 mod history;
 pub mod hook_guard; // webhook guards: failed sign-ins and refusals
+mod hook_repeats; // a webhook's repeats taken as one
 mod hook_sign_in; // webhook sign-ins
 mod hook_stream; // a webhook's answer as it is written
 mod hooks;
 mod http;
 mod install; // the studio set up as it starts, without a first visit
 mod installation; // the installation's own API: its hold, usage and activity
+/// What an installation's log holds, counted: what a backup notes and a restore drill finds again.
+pub mod inventory;
 mod keeping; // Keep nothing: what the installation keeps of its runs' values
 mod keys;
+mod late; // a late press on a closed form or approval: told what it came to
 mod logs;
 mod manager;
 mod mcp; // MCP
@@ -72,26 +89,41 @@ mod model;
 mod oauth;
 mod oauth_state; // app sign-ins: the state, signed and naming the installation
 mod organise; // folders and tags
+mod outbound; // requests the studio sends itself to addresses a workspace set
 mod own_api; // the openduct step: a workflow's requests to the studio's API
 mod packages; // steps on this machine's Python and Node.js: their packages
+mod pipeline_preview; // Preview a pipeline on the newest messages of its topic
 mod pipeline_secrets;
 mod pipelines;
+mod presses; // an approval answered by a press of its button in the chat
 mod records;
-mod replays; // a kept run put through a version again, and kept as a case
+mod replays;
+mod roles; // custom roles // a kept run put through a version again, and kept as a case
 // cron-schedules: a schedule's next times, for the trigger's window.
 mod embed; // the studio framed by named sites, signed in
+mod intake_play; // a conversation played through an intake step's settings
+mod log_streams; // log streaming
+mod policies; // policies
 mod public_api; // the public API and its OpenAPI description
 mod run_files; // files
 mod run_views; // failed runs sent on, runs shown without their values, runs found by their data
 mod schedules;
 mod scripts;
+mod secret_stores; // outside stores of secrets
+mod security_report; // security report
+mod sends; // e-mail sent once: each workspace's ledger and suppression list
 mod setup_token; // the first account of a studio other machines reach
+mod shape; // the shape kept of a workflow's answers
+mod sheet; // a workflow's handover sheet
+mod sign_in; // signing in through an identity provider: OpenID Connect, Entra ID, SAML, LDAP
 mod step_text; // a part of a workflow as YAML, and read back
 mod storage; // storage
 mod studio_key; // unattended setup: the studio's key from a file
 mod tables; // data tables
 mod templates;
+mod testing; // testing safely: the send guard's settings, its checks, production accounts
 mod tls; // the studio over HTTPS
+mod two_factor; // two-factor sign-in
 mod usage; // the installation's usage, by day and workspace
 mod uses; // what uses what
 mod variables; // a workspace's variables
@@ -100,6 +132,7 @@ mod versions; // named versions, compared and restored
 /// Workflows as files in a folder: what the command line's pull, diff and push and Git sync read and write.
 pub mod workflow_files;
 mod workflows;
+pub use folder::{Folder, Part};
 mod workspaces;
 
 /// How the studio runs.
@@ -127,6 +160,8 @@ pub struct Config {
     pub cluster_secret: Option<String>,
     /// Where OpenDuct keeps its own log (OpenTelemetry records, a file a day), for the Logs page; `None`: no file.
     pub log_dir: Option<PathBuf>,
+    /// The installation's folders: the workspace folder the studio keeps its copies in, and what Settings shows.
+    pub folder: Folder,
     /// What runs the pipelines turned on in the studio; `None`: a program built without pipelines.
     pub pipelines: Option<Arc<dyn PipelineRunner>>,
     /// Whether this node runs pipelines that read a connector: one node of a cluster does, so none is read twice.
@@ -170,11 +205,21 @@ pub struct Config {
     /// The shortest time a schedule may leave between two runs, or a trigger between two looks for new items: a
     /// workflow that would start runs more often is refused when it is saved or turned on. `None`: any.
     pub fastest_schedule: Option<std::time::Duration>,
+    /// Files shared by link: off unless the admin turns them on (`--file-links`).
+    pub file_links: file_links::Settings,
+    /// A restore's test copy: every trigger paused and nothing reaching outside, until its marker is taken off.
+    pub test_copy: Option<TestCopy>,
+    /// The sign-in file (`--sign-in-file`): the identity providers people sign in with. `None`: passwords alone.
+    pub sign_in_file: Option<PathBuf>,
 }
 
 #[derive(Debug)]
 pub(crate) struct State {
     log_dir: Option<PathBuf>,
+    /// The installation's folders, and the workspace folder's copies.
+    folder: Folder,
+    /// The address the studio is reached by: what a change taken from the folder registers an app's trigger with.
+    own_url: String,
     pipeline_runner: Option<Arc<dyn PipelineRunner>>,
     runs_connector_sources: bool,
     pipes: pipelines::Pipes,
@@ -183,6 +228,8 @@ pub(crate) struct State {
     tls: Option<Tls>,
     keys: auth::Keys,
     failures: auth::Failures,
+    /// Wrong two-factor codes, by person.
+    two_factor_locks: two_factor::Locks,
     setup: tokio::sync::Mutex<()>,
     /// What the first account is made with, when the studio asks for it ([`setup_token`]).
     setup_token: Option<String>,
@@ -195,15 +242,23 @@ pub(crate) struct State {
     sign_in_return: Option<String>,
     /// The states of app sign-ins: made, signed, and taken once.
     oauth_states: oauth_state::States,
+    /// The identity providers people sign in with, if any.
+    sign_in: Option<sign_in::SignIn>,
     allow_private_network: bool,
     /// What workflows' models are sent is not masked: the installation's choice.
     model_calls_unmasked: bool,
     model: Arc<model::Model>,
     vault: Arc<credentials::Vault>,
+    /// Values read from outside stores of secrets, kept for a moment.
+    stores: Arc<secret_stores::Stores>,
+    /// log streaming: this node's queues to the places audit entries and runs are streamed to.
+    streams: Arc<log_streams::Streams>,
     broker: String,
     /// The node's connections to the cluster, shared by every workflow on it: a few, however many workflows run.
     shared: Arc<openduct_broker::client::Shared>,
     manager: manager::Manager,
+    /// Whether the studio is stopping: a caller waiting for its run's answer is told the run is kept instead.
+    stopping: tokio::sync::watch::Sender<bool>,
     scripts: Arc<scripts::Scripts>,
     /// This machine's Python and Node.js, and the steps' packages installed for them.
     runtimes: Arc<openduct_script::runtimes::Runtimes>,
@@ -215,6 +270,8 @@ pub(crate) struct State {
     chat: chat::Chats,
     /// API tokens, workspaces' delivery settings, versions' sources.
     cicd: cicd::Store,
+    /// Each workspace's send guard, as its settings are now: read at each send (testing safely).
+    testing: Arc<testing::Board>,
     // forms-and-resume: the runs that wait, and what guards forms and one-time addresses.
     waits: Arc<openduct_flow::waits::Waits>,
     forms: forms::Guard,
@@ -232,6 +289,8 @@ pub(crate) struct State {
     // webhook guards: who is calling, and the failed sign-ins and refusals counted on this node.
     trusted_proxies: Vec<openduct_flow::ip_range::IpRange>,
     hook_guard: hook_guard::Guard,
+    /// A webhook's repeats taken as one: the keys of its calls, and what repeats came to on this node.
+    hook_repeats: hook_repeats::Repeats,
     /// Keep nothing: how often what runs are done with is taken from the disk.
     trim_every: std::time::Duration,
     /// The installation's token and its hold.
@@ -240,6 +299,8 @@ pub(crate) struct State {
     usage: usage::Usage,
     /// The studio itself, once it is shared: what its runs' openduct steps ask.
     own: std::sync::OnceLock<std::sync::Weak<State>>,
+    /// Files shared by link: made, served and taken away (on or off, links that ended are taken away).
+    file_links: Arc<file_links::FileLinks>,
 }
 
 /// Lookup files read from a folder of this machine, as the studio reads its own: for `openduct workflow test`.
@@ -250,6 +311,13 @@ pub fn local_files(dir: &std::path::Path) -> Arc<dyn openduct_flow::Files> {
     })
 }
 
+/// The templates this program carries (`templates/`), each its id and its YAML: real, tested examples of every kind
+/// of step they use, for `openduct reference`.
+#[must_use]
+pub fn bundled_templates() -> &'static [(&'static str, &'static str)] {
+    templates::TEMPLATES
+}
+
 /// Where scripts run, each in a process of its own: for `openduct workflow test` as for the studio.
 #[must_use]
 pub fn script_runner() -> Arc<dyn openduct_flow::Scripts> {
@@ -257,18 +325,36 @@ pub fn script_runner() -> Arc<dyn openduct_flow::Scripts> {
 }
 
 impl State {
-    /// The effects of a workspace's runs: its own credentials and files, and nothing of any other workspace.
-    pub(crate) fn effects_for(&self, workspace: &str) -> Result<Arc<dyn openduct_flow::Effects>, String> {
+    /// Effects that reach outside - or, in a restore's test copy, refuse to: the one place the studio makes them.
+    pub(crate) fn live(&self) -> Result<openduct_flow::Live, String> {
+        let live = openduct_flow::Live::new(&self.broker, self.allow_private_network)?;
+        Ok(match self.installation.refuses_runs() {
+            Some(why) => live.with_outbound_blocked(&why),
+            None => live,
+        })
+    }
+
+    /// A workspace's effects, guarded or not, acting as `by` or as no one: asked for through `acting.rs`.
+    pub(crate) fn effects_made(
+        &self,
+        workspace: &str,
+        guarded: bool,
+        by: Option<&str>,
+    ) -> Result<Arc<dyn openduct_flow::Effects>, String> {
         let secrets = credentials::Secrets {
             vault: Arc::clone(&self.vault),
             model: Arc::clone(&self.model),
             workspace: workspace.to_owned(),
             environment: model::PRODUCTION.to_owned(),
+            by: by.map(str::to_owned),
+            stores: Arc::clone(&self.stores),
+            allow_private: self.allow_private_network,
         };
         let files = files::Files::new(Arc::clone(&self.model), &self.broker, workspace);
         // files: its runs' files, kept in the workspace's own topic.
         let run_files = Arc::new(run_files::Store::new(Arc::clone(&self.shared), workspace));
-        let live = openduct_flow::Live::new(&self.broker, self.allow_private_network)?
+        let live = self
+            .live()?
             .with_model_calls_masked(!self.model_calls_unmasked)
             .with_shared(Arc::clone(&self.shared))
             .in_workspace(workspace)
@@ -286,6 +372,7 @@ impl State {
             // forms-and-resume
             .with_waits(Arc::clone(&self.waits))
             .with_tables(self.tables_for(workspace)) // data tables
+            .with_sends(self.sends_for(workspace)) // e-mail sent once, suppressed addresses left out
             // money caps: the price list, and each workflow's spend for the day
             .with_ledger(Arc::new(costs::Ledger {
                 model: Arc::clone(&self.model),
@@ -304,6 +391,21 @@ impl State {
         }));
         // command and SSH
         let live = live.with_commands(Arc::clone(&self.commands));
+        // a run's file shared by link
+        let live = live.with_links(self.file_links.on().then(|| {
+            Arc::new(file_links::WorkspaceLinks {
+                links: Arc::clone(&self.file_links),
+                workspace: workspace.to_owned(),
+            }) as Arc<dyn openduct_flow::files::share::Links>
+        }));
+        // testing safely: a development or test workspace's runs reach only its test list.
+        let live = match guarded {
+            true => live.with_send_guard(Arc::new(testing::Watched {
+                board: Arc::clone(&self.testing),
+                workspace: workspace.to_owned(),
+            })),
+            false => live,
+        };
         Ok(Arc::new(live))
     }
 
@@ -394,19 +496,24 @@ fn checked_public_url(given: Option<&str>) -> Result<Option<String>, String> {
 /// proxy; else none, and app sign-ins say so. Never what a request names: a forged `Host` cannot send a code
 /// elsewhere.
 fn sign_in_return(public: Option<&str>, listen: SocketAddr, behind_https: bool, tls: bool) -> Option<String> {
+    return_base(public, listen, behind_https, tls).map(|base| format!("{base}/oauth/callback"))
+}
+
+/// Where a provider sends a person back to, as [`sign_in_return`] says, without the path.
+fn return_base(public: Option<&str>, listen: SocketAddr, behind_https: bool, tls: bool) -> Option<String> {
     if let Some(url) = public {
-        return Some(format!("{url}/oauth/callback"));
+        return Some(url.to_owned());
     }
     let local = listen.ip().is_loopback() || listen.ip().is_unspecified();
     let scheme = if tls { "https" } else { "http" };
-    (local && !behind_https).then(|| format!("{scheme}://localhost:{}/oauth/callback", listen.port()))
+    (local && !behind_https).then(|| format!("{scheme}://localhost:{}", listen.port()))
 }
 
 /// What the one-time addresses of runs that wait start with: the address given, else the first studio host (over
 /// HTTPS when cookies are marked Secure - a proxy's - or on the studio's own port, over HTTPS when it serves it
 /// itself), else the address the studio listens on.
 fn public_url(public: Option<&str>, config: &Config, addr: SocketAddr) -> String {
-    public_address(
+    addresses::public_address(
         public,
         &config.hosts,
         config.secure_cookies,
@@ -415,37 +522,14 @@ fn public_url(public: Option<&str>, config: &Config, addr: SocketAddr) -> String
     )
 }
 
-fn public_address(
-    given: Option<&str>,
-    hosts: &[String],
-    behind_https: bool,
-    tls: bool,
-    addr: SocketAddr,
-) -> String {
-    if let Some(url) = given.filter(|u| !u.trim().is_empty()) {
-        return url.trim().trim_end_matches('/').to_owned();
-    }
-    let scheme = if tls { "https" } else { "http" };
-    if let Some(host) = hosts.first() {
-        return if behind_https {
-            format!("https://{host}")
-        } else {
-            format!("{scheme}://{host}:{}", addr.port())
-        };
-    }
-    if addr.ip().is_unspecified() {
-        format!("{scheme}://localhost:{}", addr.port())
-    } else {
-        format!("{scheme}://{addr}")
-    }
-}
-
 /// The studio, listening and ready to serve.
 #[derive(Debug)]
 pub struct Studio {
     listener: TcpListener,
     addr: SocketAddr,
     state: Arc<State>,
+    /// The listener of file links' own, when the admin gave them one (`--file-links-address`).
+    links_listener: Option<TcpListener>,
 }
 
 impl Studio {
@@ -469,6 +553,17 @@ impl Studio {
         let addr = listener
             .local_addr()
             .map_err(|e| format!("the studio's address: {e}"))?;
+        // Signing in through an identity provider: the sign-in file read, its secrets with it, before anything starts.
+        let sign_in = sign_in::SignIn::load(
+            config.sign_in_file.as_deref(),
+            return_base(
+                public.as_deref(),
+                addr,
+                config.secure_cookies,
+                config.tls.is_some(),
+            )
+            .as_deref(),
+        )?;
         let model = Arc::new(model::Model::open(&config.broker).await?);
         // Keep nothing: the admin's choice, else the program's - before anything runs.
         openduct_flow::keep_values::set(keeping::chosen(&model.keeping, config.keep_values).await);
@@ -527,12 +622,36 @@ impl Studio {
         waits.compact_every(config.trim_every.min(std::time::Duration::from_secs(60)));
         let tables = Arc::new(tables::Store::open(&config.broker).await?); // data tables
         let cicd = cicd::Store::open(&config.broker).await?; // developer CI/CD
+        let testing = Arc::new(testing::Board::open(&config.broker).await?); // testing safely
+        testing.sync(&cicd).await; // each workspace's guard, before any run starts
         // installation: its hold, read before any workflow starts; its usage counts.
-        let installation =
-            installation::Installation::open(&config.broker, config.installation_token.as_deref()).await?;
+        let installation = installation::Installation::open(
+            &config.broker,
+            config.installation_token.as_deref(),
+            config.test_copy.clone(),
+        )
+        .await?;
         let usage = usage::Usage::open(&config.broker, config.runs_connector_sources).await?;
+        let shared = Arc::new(openduct_broker::client::Shared::new(
+            &config.broker,
+            std::time::Duration::from_secs(10),
+            &openduct_broker::client::ClientSecurity::default(),
+        ));
+        // a run's file shared by link: on its own listener, when the admin gave one.
+        let file_links =
+            file_links::FileLinks::new(Arc::clone(&shared), &config.file_links, public.as_deref())?;
+        let links_listener = match config.file_links.listen.filter(|_| file_links.on()) {
+            Some(at) => Some(
+                TcpListener::bind(at)
+                    .await
+                    .map_err(|e| format!("file links cannot listen on {at}: {e}"))?,
+            ),
+            None => None,
+        };
         let state = State {
             log_dir: config.log_dir.clone(),
+            folder: config.folder.clone(),
+            own_url: public_url(public.as_deref(), &config, addr),
             pipeline_runner: config.pipelines.clone(),
             runs_connector_sources: config.runs_connector_sources,
             pipes: pipelines::Pipes::default(),
@@ -540,6 +659,7 @@ impl Studio {
             tls: config.tls.clone(),
             keys: session_keys,
             failures: auth::Failures::default(),
+            two_factor_locks: two_factor::Locks::default(),
             setup: tokio::sync::Mutex::new(()),
             // A studio set up as it starts is never set up by a visit: it asks for no setup token.
             setup_token: if install.first_visit_sets_up() {
@@ -556,19 +676,22 @@ impl Studio {
                 config.tls.is_some(),
             ),
             oauth_states,
+            sign_in,
             install,
             fastest_schedule: config.fastest_schedule,
             allow_private_network: config.allow_private_network,
             model_calls_unmasked: config.model_calls_unmasked,
             model,
             vault,
+            stores: Arc::new(secret_stores::Stores::default()),
+            streams: Arc::new(log_streams::Streams::new(&log_streams::node_name(
+                &public_url(public.as_deref(), &config, addr),
+                addr,
+            ))),
             broker: config.broker.clone(),
-            shared: Arc::new(openduct_broker::client::Shared::new(
-                &config.broker,
-                std::time::Duration::from_secs(10),
-                &openduct_broker::client::ClientSecurity::default(),
-            )),
+            shared,
             manager: manager::Manager::default(),
+            stopping: tokio::sync::watch::Sender::default(),
             scripts: Arc::new(scripts::Scripts::with_limits(
                 &config.scripts,
                 Arc::clone(&config.runtimes),
@@ -578,6 +701,7 @@ impl Studio {
             mcp: mcp::Limits::default(),                                     // MCP
             chat: chat::Chats::default(),                                    // chat trigger
             cicd,                                                            // developer CI/CD
+            testing,                                                         // testing safely
             waits,
             forms: forms::Guard::default(),
             tables,                                 // data tables
@@ -593,10 +717,12 @@ impl Studio {
             // webhook guards
             trusted_proxies: config.trusted_proxies.clone(),
             hook_guard: hook_guard::Guard::new(config.webhook_sign_ins, workflows::now_ms()),
+            hook_repeats: hook_repeats::Repeats::default(), // a webhook's repeats taken as one
             trim_every: config.trim_every,
             installation,
             usage,
             own: std::sync::OnceLock::new(), // the openduct step
+            file_links: Arc::new(file_links),
         };
         let state = Arc::new(state);
         let _ = state.own.set(Arc::downgrade(&state)); // the openduct step
@@ -604,6 +730,7 @@ impl Studio {
             listener,
             addr,
             state,
+            links_listener,
         })
     }
 
@@ -620,6 +747,11 @@ impl Studio {
         self.state.model.users.is_empty().await.then_some(token)
     }
 
+    /// Where file links are served on a listener of their own, when they are.
+    pub fn links_addr(&self) -> Option<SocketAddr> {
+        self.links_listener.as_ref().and_then(|l| l.local_addr().ok())
+    }
+
     /// Whether it serves HTTPS.
     pub fn serves_https(&self) -> bool {
         self.state.tls.is_some()
@@ -632,40 +764,81 @@ impl Studio {
 
     /// Serves until `stop` completes, and keeps every workflow that is on running.
     pub async fn serve(self, stop: impl Future<Output = ()>) {
+        policies::sync(&self.state).await; // policies: held before any workflow is read to run
         let state = Arc::clone(&self.state);
+        // A restore's test copy runs no pipeline, sends no alert and resumes no wait: each would act on the world (or,
+        // trimming, change the copy).
+        let acts = self.state.installation.test_copy().is_none();
         // Workflows changed by another node of the cluster are picked up within a few seconds.
         let syncing = tokio::spawn(async move {
             loop {
                 keeping::sync(&state).await; // Keep nothing: a change made on another node
                 state.installation.refresh().await; // a hold set on another node
                 state.manager.sync(&state).await;
-                state.pipes.sync(&state).await;
+                if acts {
+                    state.pipes.sync(&state).await;
+                }
                 state.vault.refresh(&state.model).await;
+                state.testing.sync(&state.cicd).await; // testing safely: a guard changed on another node
                 tokio::time::sleep(std::time::Duration::from_secs(3)).await;
             }
         });
         // Each workspace's new alerts, to the messengers its admins chose.
-        let alerting = tokio::spawn(alerts::keep_alerting(Arc::clone(&self.state)));
+        let alerting = acts.then(|| tokio::spawn(alerts::keep_alerting(Arc::clone(&self.state))));
         let counting = tokio::spawn(usage::keep_counting(Arc::clone(&self.state))); // installation
+        let copying = tokio::spawn(folder::keep_copying(Arc::clone(&self.state)));
+        // log streaming: audit entries and finished runs, to the installation's places, from every node.
+        let streaming = tokio::spawn(log_streams::keep_streaming(Arc::clone(&self.state)));
         // forms-and-resume: waits whose time has come are answered, on every node (the log says who was first).
         let (stop_sweeping, sweeping_stop) = tokio::sync::watch::channel(false);
-        let sweeping = tokio::spawn(openduct_flow::waits::keep_sweeping(
-            Arc::clone(&self.state.waits),
-            sweeping_stop,
-        ));
+        let sweeping = acts.then(|| {
+            tokio::spawn(openduct_flow::waits::keep_sweeping(
+                Arc::clone(&self.state.waits),
+                sweeping_stop,
+            ))
+        });
         // Keep nothing: what runs are done with, taken from the disk.
-        let trimming = tokio::spawn(keeping::keep_trimming(
-            Arc::clone(&self.state),
-            self.state.trim_every,
+        // Nor does it take what runs are done with from the disk: it is the backup as it was.
+        let trimming = acts.then(|| {
+            tokio::spawn(keeping::keep_trimming(
+                Arc::clone(&self.state),
+                self.state.trim_every,
+                stop_sweeping.subscribe(),
+            ))
+        });
+        // a run's file shared by link: links that ended taken away, on every node; their own listener.
+        let links_sweeping = tokio::spawn(file_links::keep_sweeping(
+            Arc::clone(&self.state.file_links),
             stop_sweeping.subscribe(),
         ));
-        http::serve(self.listener, Arc::clone(&self.state), stop).await;
+        let links_serving = self.links_listener.map(|listener| {
+            let mut stopped = stop_sweeping.subscribe();
+            tokio::spawn(http::serve(listener, Arc::clone(&self.state), true, async move {
+                let _ = stopped.changed().await;
+            }))
+        });
+        http::serve(self.listener, Arc::clone(&self.state), false, stop).await;
+        // Callers waiting for a run's answer are told it is kept - it goes on at the next start - rather than cut off
+        // with the program, as if lost, and sent again.
+        self.state.stopping.send_replace(true);
+        if let Some(serving) = links_serving {
+            serving.abort();
+        }
+        links_sweeping.abort();
         syncing.abort();
-        trimming.abort();
-        alerting.abort();
+        if let Some(trimming) = trimming {
+            trimming.abort();
+        }
+        if let Some(alerting) = alerting {
+            alerting.abort();
+        }
         counting.abort();
+        copying.abort();
+        streaming.abort();
         let _ = stop_sweeping.send(true);
-        sweeping.abort();
+        if let Some(sweeping) = sweeping {
+            sweeping.abort();
+        }
         self.state.manager.stop_all().await;
         self.state.pipes.stop_all().await;
     }
@@ -675,7 +848,7 @@ impl Studio {
 mod tests {
     #![allow(clippy::unwrap_used)]
 
-    use super::public_address;
+    use super::addresses::public_address;
 
     #[test]
     fn one_time_addresses_start_with_https_when_the_studio_serves_it() {

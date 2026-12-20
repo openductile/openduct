@@ -55,9 +55,19 @@ pub(crate) struct Call {
     pub headers: Vec<(String, String)>,
     /// The name (and port) the studio was reached by, as sent: what an address back to it is built from.
     pub host: String,
+    /// Signing in through a proxy: the identity the proxy passed on with this request, checked, as a session made for
+    /// it is bound to (sign_in/proxy). `None`: the request carries none.
+    pub proxy: Option<String>,
 }
 
-pub(crate) async fn serve(listener: TcpListener, state: Arc<State>, stop: impl Future<Output = ()>) {
+/// Serves the studio on `listener` until `stop` completes - or, `links_only`, file links alone (their own listener,
+/// `--file-links-address`).
+pub(crate) async fn serve(
+    listener: TcpListener,
+    state: Arc<State>,
+    links_only: bool,
+    stop: impl Future<Output = ()>,
+) {
     let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     tokio::pin!(stop);
     loop {
@@ -84,10 +94,10 @@ pub(crate) async fn serve(listener: TcpListener, state: Arc<State>, stop: impl F
             match state.tls.clone() {
                 Some(tls) => {
                     if let Some(secured) = tls.accept(stream, HEADER_TIMEOUT).await {
-                        converse(secured, state, peer).await;
+                        converse(secured, state, peer, links_only).await;
                     }
                 }
-                None => converse(stream, state, peer).await,
+                None => converse(stream, state, peer, links_only).await,
             }
             drop(slot);
         });
@@ -95,13 +105,26 @@ pub(crate) async fn serve(listener: TcpListener, state: Arc<State>, stop: impl F
 }
 
 /// One connection's requests, over HTTP/1.1, each answered in turn.
-async fn converse<S>(stream: S, state: Arc<State>, peer: SocketAddr)
+async fn converse<S>(stream: S, state: Arc<State>, peer: SocketAddr, links_only: bool)
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     let service = hyper::service::service_fn(move |request| {
         let state = Arc::clone(&state);
-        async move { Ok::<_, Infallible>(answer(&state, peer, request).await) }
+        async move {
+            Ok::<_, Infallible>(if links_only {
+                crate::file_links::serve::serve(
+                    &state.file_links,
+                    true,
+                    &state.trusted_proxies,
+                    peer,
+                    request,
+                )
+                .await
+            } else {
+                answer(&state, peer, request).await
+            })
+        }
     });
     let connection = hyper::server::conn::http1::Builder::new()
         .timer(TokioTimer::new())
@@ -114,14 +137,47 @@ where
 }
 
 async fn answer(state: &State, peer: SocketAddr, request: Request<Incoming>) -> Streamed {
+    // a run's file shared by link: answered apart from everything else - no host check, no session, no cookie.
+    if crate::file_links::serve::is_link(request.uri().path()) {
+        let links = &state.file_links;
+        return crate::file_links::serve::serve(
+            links,
+            links.on_studio_port(),
+            &state.trusted_proxies,
+            peer,
+            request,
+        )
+        .await;
+    }
     let mut response = match checked(state, peer, request).await {
-        Ok(call) if call.path.starts_with("/chat/") => crate::chat::route(state, call).await, // chat trigger
+        // Signing in through a proxy: who the proxy says asks, before anything reads it.
+        Ok(call) => match crate::sign_in::proxy::through(state, call).await {
+            crate::sign_in::proxy::Through::Go(call, cookies) => {
+                let mut response = routed(state, *call).await;
+                for c in cookies {
+                    if let Ok(v) = HeaderValue::from_str(&c) {
+                        response.headers_mut().append(header::SET_COOKIE, v);
+                    }
+                }
+                response
+            }
+            crate::sign_in::proxy::Through::Stop(refused) => refused.map(BodyExt::boxed),
+        },
+        Err(refused) => refused.map(BodyExt::boxed),
+    };
+    secure(response.headers_mut());
+    response
+}
+
+/// A request that passed every check, answered.
+async fn routed(state: &State, call: Call) -> Streamed {
+    match call {
+        call if call.path.starts_with("/chat/") => crate::chat::route(state, call).await, // chat trigger
         // A webhook's delivery: its answer whole, or as a step writes it. A workspace's Git webhook is not a
         // workflow's: it goes on to the API's routes (developer CI/CD), which check its signature.
-        Ok(call)
-            if call.method == hyper::Method::POST
-                && call.path.starts_with("/hooks/")
-                && !crate::cicd::is_git_hook(&call.path) =>
+        call if call.method == hyper::Method::POST
+            && call.path.starts_with("/hooks/")
+            && !crate::cicd::is_git_hook(&call.path) =>
         {
             let hook = call
                 .path
@@ -132,11 +188,8 @@ async fn answer(state: &State, peer: SocketAddr, request: Request<Incoming>) -> 
                 .to_owned();
             crate::hooks::deliver(state, &call, &hook).await
         }
-        Ok(call) => crate::api::route(state, call).await.map(BodyExt::boxed),
-        Err(refused) => refused.map(BodyExt::boxed),
-    };
-    secure(response.headers_mut());
-    response
+        call => crate::api::route(state, call).await.map(BodyExt::boxed),
+    }
 }
 
 /// The request, if it passes the checks every request must; the answer refusing it if not.
@@ -170,6 +223,10 @@ async fn checked(state: &State, peer: SocketAddr, request: Request<Incoming>) ->
     let method = request.method().clone();
     let path = request.uri().path().to_owned();
     let query = request.uri().query().unwrap_or_default().to_owned();
+    // Signing in through an identity provider: SAML's answer is a form the provider's page posts here, and every
+    // step of a sign-in reads the cookies that hold it (sign_in/pending.rs).
+    let form = crate::sign_in::takes_form(&method, &path);
+    let sign_in = crate::sign_in::is_sign_in(&path);
     let content_type = request
         .headers()
         .get(header::CONTENT_TYPE)
@@ -186,6 +243,8 @@ async fn checked(state: &State, peer: SocketAddr, request: Request<Incoming>) ->
         // developer CI/CD: an API request may be signed with a token (`Authorization: Bearer odapi_...`).
         // embedding: or come from a frame of another site, with its framed session's cookie.
         // served over A2A: an agent's request says the version of the protocol it speaks.
+        // Signing in through a proxy: the headers it passes the person's identity in (a name may be UTF-8).
+        let proxy = crate::sign_in::proxy_headers(state);
         request
             .headers()
             .iter()
@@ -193,8 +252,17 @@ async fn checked(state: &State, peer: SocketAddr, request: Request<Incoming>) ->
                 *k == header::AUTHORIZATION
                     || *k == "a2a-version"
                     || (*k == header::COOKIE && v.as_bytes().windows(15).any(|w| w == b"openduct_embed="))
+                    || (*k == header::COOKIE && sign_in)
+                    || proxy.contains(&k.as_str())
             })
-            .filter_map(|(k, v)| v.to_str().ok().map(|v| (k.as_str().to_owned(), v.to_owned())))
+            .filter_map(|(k, v)| {
+                let v = if proxy.contains(&k.as_str()) {
+                    std::str::from_utf8(v.as_bytes()).ok()
+                } else {
+                    v.to_str().ok()
+                };
+                v.map(|v| (k.as_str().to_owned(), v.to_owned()))
+            })
             .collect()
     };
     let cookie = session_cookie(request.headers());
@@ -210,6 +278,17 @@ async fn checked(state: &State, peer: SocketAddr, request: Request<Incoming>) ->
         .map(str::to_owned);
     let mut raw = Bytes::new();
     let body = if method == Method::GET || method == Method::HEAD {
+        Value::Null
+    } else if form {
+        raw = match Limited::new(request.into_body(), MAX_BODY).collect().await {
+            Ok(collected) => collected.to_bytes(),
+            Err(_) => {
+                return Err(problem(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    &format!("an answer of at most {MAX_BODY} bytes"),
+                ));
+            }
+        };
         Value::Null
     } else if hook {
         // forms-and-resume: a form's answers may be larger. files: a webhook's upload may be larger, and a few such
@@ -247,7 +326,11 @@ async fn checked(state: &State, peer: SocketAddr, request: Request<Incoming>) ->
         {
             let origin_host = origin.split_once("://").map_or(origin, |(_, rest)| rest);
             if !state.hosts.allows(&host_name(origin_host)) {
-                return Err(problem(StatusCode::FORBIDDEN, "a change from another site"));
+                return Err(problem(
+                    StatusCode::FORBIDDEN,
+                    "a change from another site: a studio reached through a proxy is started with --studio-host \
+                     <the name in the browser's address bar>",
+                ));
             }
         }
         let json = request
@@ -304,6 +387,7 @@ async fn checked(state: &State, peer: SocketAddr, request: Request<Incoming>) ->
         content_type,
         headers,
         host: reached,
+        proxy: None,
     })
 }
 

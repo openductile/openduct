@@ -1,0 +1,89 @@
+format: 2
+name: A multi-step agent on OpenRouter that stops at its budget or its step limit and reports
+description: >-
+  Send a task to this workflow's address ({"task": "...", "budget_usd": 0.25, "max_steps": 6}) and a model on
+  OpenRouter works on it one step at a time - plan, work, check, finish - each step seeing what the steps before
+  wrote. After every step the stop rule is worked out by a formula, not by the model: stop when the steps are used
+  up or when what OpenRouter says the calls cost has reached the budget. The agent also stops by itself when it
+  says the task is done. The answer holds the result (or the work so far), why it stopped, the steps taken and the
+  dollars spent. Budgets and steps are capped by your settings, whatever a caller asks. Email addresses and phone
+  numbers in the task are masked before the model reads it. Needs: an OpenRouter credential called openrouter.
+category: AI
+trigger:
+  # Left empty here: each workflow made from the template is given a token of its own, for the caller to send.
+  webhook: { token: "" }
+# What a test runs on: a task as a caller sends it.
+sample:
+  task: Write a one-page returns policy for a small online shop that sells ceramics in the EU, in plain words.
+  budget_usd: 0.25
+  max_steps: 6
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the model (as OpenRouter names it), the budget and steps a task gets when it asks
+      # for none, and the most any task gets (at most 20 steps).
+      model: '{{ "anthropic/claude-haiku-4.5" }}'
+      default_budget: "{{ 0.1 }}"
+      default_steps: "{{ 5 }}"
+      most_budget: "{{ 1 }}"
+      most_steps: "{{ 12 }}"
+  - where: '{{ Len(Trim(Coalesce(value.task, ""))) > 5 }}'
+  - name: limits
+    set:
+      budget: "{{ Min(If(Coalesce(value.budget_usd, 0) > 0, value.budget_usd, steps.settings.default_budget), steps.settings.most_budget) }}"
+      max_steps: "{{ Max(1, Min(If(Coalesce(value.max_steps, 0) > 0, RoundDown(value.max_steps, 0), steps.settings.default_steps), steps.settings.most_steps)) }}"
+  - name: task
+    guard:
+      text: "{{ Left(Trim(value.task), 8000) }}"
+      mask: personal
+  - name: work
+    repeat:
+      steps:
+        # What the model is shown: its instructions, the task, and every earlier step's words.
+        - name: before
+          javascript: |
+            const earlier = (previous && previous.after) || { messages: [], spent: 0 };
+            const messages = earlier.messages.length ? earlier.messages : [
+              { role: "system", content: "You work on a task in steps. In each message do ONE step: first a short plan, then the work a part at a time, then a check of it. Keep each step under 400 words. When the task is complete, write the finished result in full, starting your message with DONE: - and only then." },
+              { role: "user", content: "The task: " + steps.task.text },
+            ];
+            return { messages, spent: earlier.spent };
+        - name: turn
+          openrouter:
+            action: chat
+            credential: openrouter
+            model: "{{ steps.settings.model }}"
+            messages: "{{ steps.before.messages }}"
+            max_tokens: 1200
+            temperature: 0.3
+          retry: { attempts: 2, wait: 10s }
+        - name: after
+          javascript: |
+            const choice = ((steps.turn.choices || [])[0] || {});
+            const said = String((choice.message || {}).content || "").trim();
+            const cost = Number((steps.turn.usage || {}).cost) || 0;
+            const done = /^\s*DONE:/i.test(said);
+            const messages = steps.before.messages.concat([
+              { role: "assistant", content: said },
+              { role: "user", content: "Go on with the next step. If the task is complete, give the finished result in full, starting with DONE:" },
+            ]);
+            return { messages, said, done, spent: Math.round((steps.before.spent + cost) * 1e6) / 1e6, steps: attempt };
+      # The stop rule: done, out of steps, or at the budget.
+      until: >-
+        {{ With({ steps: steps.after.steps, max_steps: steps.limits.max_steps, spent: steps.after.spent, budget: steps.limits.budget },
+        Or(steps.after.done, steps >= max_steps or spent >= budget)) }}
+      max: 20
+  - name: report
+    set:
+      status: '{{ If(steps.work.last.after.done, "done", "stopped") }}'
+      stopped_by: >-
+        {{ If(steps.work.last.after.done, "done", If(steps.work.last.after.spent >= steps.limits.budget, "budget", "steps")) }}
+      answer: '{{ Trim(regex_replace(steps.work.last.after.said, "^\s*(?i:DONE):\s*", "")) }}'
+      steps_taken: "{{ steps.work.tries }}"
+      max_steps: "{{ steps.limits.max_steps }}"
+      spent_usd: "{{ steps.work.last.after.spent }}"
+      budget_usd: "{{ steps.limits.budget }}"
+  - name: reply
+    respond:
+      status: 200
+      body: "{{ steps.report }}"

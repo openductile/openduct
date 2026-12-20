@@ -177,3 +177,16 @@ did to another, with any Kafka client. Work is not lost when the agent restarts,
 and what each did stays on record for people and other programs to read.
 
 - Relies on: consumer groups; durable topics; any Kafka client ([comparison](comparison.md#agent-libraries)).
+
+### Lab instruments, robots and sensors, for agents and workflows
+
+Devices on Device Connect say what they can measure and what they can adjust. An agent gets them as tools - free to
+call what only reads, anything else only when its settings name it - and what it worked out becomes a fixed
+workflow: a morning check of each instrument, an overnight watch that tells the person on call when a reading
+drifts, a run started by a device's alarm. Every value that reaches a device is held to its limits, and a person's
+approval can come before any change.
+
+- Relies on: the [Device Connect](connectors/device_connect.md) connector, step and trigger; agents' device tools
+  ([AI agents](studio/ai-agents.md)); a NATS server on the lab's network.
+- Examples: [a morning check of the lab's instruments](../templates/operations-morning-check-of-the-lab-instruments.yaml),
+  [an overnight run with an alert when a reading drifts](../templates/operations-overnight-bioreactor-run-alert-when-a-reading-drifts.yaml).

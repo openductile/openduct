@@ -61,6 +61,22 @@ struct Found {
     chat: Chat,
 }
 
+impl Found {
+    /// A run's details, with the chat trigger's name when the workflow has several triggers.
+    fn named(&self, details: Value) -> Value {
+        let name = chat_of(&self.workflow).and_then(|(_, name)| name);
+        openduct_flow::runner::named_json(details, name)
+    }
+}
+
+/// A workflow's chat trigger (it has one at most), and its name of several.
+pub(crate) fn chat_of(workflow: &Workflow) -> Option<(&Chat, Option<&str>)> {
+    workflow.triggers.iter().find_map(|t| match &t.trigger {
+        Trigger::Chat(chat) => Some((&**chat, t.name.as_deref())),
+        _ => None,
+    })
+}
+
 pub(crate) fn boxed(answer: Whole) -> Streamed {
     answer.map(BodyExt::boxed)
 }
@@ -129,10 +145,7 @@ async fn find(state: &State, hook: &str) -> Option<Found> {
         .find(|w| w.hook == hook && w.deleted.is_none())?;
     let definition = definition_of(state, &record).await;
     let workflow = crate::custom_apps::workflow(&record.workspace, &definition, Some(&record.id)).ok()?;
-    let Trigger::Chat(chat) = &workflow.trigger else {
-        return None;
-    };
-    let chat = (**chat).clone();
+    let chat = chat_of(&workflow)?.0.clone();
     Some(Found {
         record,
         workflow,
@@ -189,7 +202,7 @@ fn same(a: &[u8], b: &[u8]) -> bool {
 pub(crate) fn address(definition: &Value, record: &WorkflowRecord) -> Option<String> {
     crate::custom_apps::workflow(&record.workspace, definition, Some(&record.id))
         .ok()
-        .filter(|w| matches!(w.trigger, Trigger::Chat(_)))
+        .filter(|w| chat_of(w).is_some())
         .map(|_| format!("/chat/{}", record.hook))
 }
 
@@ -212,7 +225,7 @@ pub(crate) async fn try_it(state: &State, call: &Call, id: &str) -> Whole {
         Ok(w) => w,
         Err(e) => return problem(StatusCode::UNPROCESSABLE_ENTITY, &e),
     };
-    let Trigger::Chat(chat) = &workflow.trigger else {
+    let Some((chat, name)) = chat_of(&workflow) else {
         return problem(
             StatusCode::UNPROCESSABLE_ENTITY,
             "this workflow does not start with a chat",
@@ -233,7 +246,8 @@ pub(crate) async fn try_it(state: &State, call: &Call, id: &str) -> Whole {
         _ => format!("try-{}", new_id()),
     };
     let at = openduct_flow::runner::iso(crate::workflows::now_ms());
-    let mut details = chat::event_details(&session, &new_id(), None, &at);
+    let mut details =
+        openduct_flow::runner::named_json(chat::event_details(&session, &new_id(), None, &at), name);
     if let Some(fields) = details.as_object_mut() {
         fields.insert("try".to_owned(), json!(true));
     }
@@ -241,12 +255,20 @@ pub(crate) async fn try_it(state: &State, call: &Call, id: &str) -> Whole {
         value: openduct_expr::Value::from_json(&chat::event_value(&message, &session, &history, &person)),
         details: openduct_expr::Value::from_json(&details),
     };
-    let live = match state.effects_for(&access.workspace.id) {
+    let live = match state.effects_as(&access.workspace.id, Some(&access.user.id)) {
         Ok(e) => e,
         Err(e) => return problem(StatusCode::SERVICE_UNAVAILABLE, &e),
     };
     let effects = openduct_flow::Preview::new(live);
-    let ran = openduct_flow::run(&workflow, &event, &effects).await.to_json();
+    // The chat's words still borrow the workflow: the run takes its own copy to its task.
+    let running = workflow.clone();
+    let ran =
+        crate::apart::apart(async move { openduct_flow::run(&running, &event, &effects).await.to_json() })
+            .await;
+    let ran = match ran {
+        Ok(ran) => ran,
+        Err(e) => return problem(StatusCode::INTERNAL_SERVER_ERROR, &e),
+    };
     let (answer, failed) = match chat::answer_of(&ran) {
         Answer::Said { text, .. } => (Some(text), false),
         Answer::Nothing => (None, false),

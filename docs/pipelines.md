@@ -106,11 +106,17 @@ topic's partitions between them. Copies of one pipeline form one consumer group,
 
 ## In the studio
 
-With `openduct start`, each workspace has a **Pipelines** page. A pipeline is written there, checked as it is typed,
-and tried over sample messages (nothing is sent). Turned on, OpenDuct runs it on every node, the copies sharing the
-topic's partitions as one group; one that reads from a connector runs on the first node only. The topics it names are
-made if they are not there yet, with one partition each. Its counts (read, written, rejected) are shown as it runs,
-and a run that stops is tried again by itself, the reason shown.
+With `openduct start`, each workspace has a **Pipelines** page. A pipeline is written there and checked as it is
+typed. **Preview** runs it, as it is being edited, on the newest messages of the topic it reads (the last five), read
+only: each message as it came in, and what it would write - or that its `where` leaves it out, or why it would go to
+`on_error` - with nothing written. With no message on the topic yet, it says so; one that reads from a connector has
+no kept messages to preview on. In the API: `POST /api/pipelines/preview` with `{"source": ...}`; a script may still
+try messages of its own with `POST /api/pipelines/test` (`{"source": ..., "input": "one message per line"}`).
+
+Turned on, OpenDuct runs it on every node, the copies sharing the topic's partitions as one group; one that reads
+from a connector runs on the first node only. The topics it names are made if they are not there yet, with one
+partition each. Its counts (read, written, rejected) are shown as it runs, and a run that stops is tried again by
+itself, the reason shown.
 
 A workspace's topics are its own. In the studio they are written and shown by their plain names (`orders`); on the
 broker they are named `w.<workspace>.<name>` (in workspace `6f1c…`, `orders` is `w.6f1c….orders`), so two workspaces may each

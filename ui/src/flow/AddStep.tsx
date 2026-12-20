@@ -32,7 +32,9 @@ const WORDS: Record<string, string> = {
   transcribe: "transcribe transcription speech to text audio recording voice call dictation subtitles stt",
   make_image: "image picture generate create draw illustration art photo generation",
   speak: "speech text to speech tts voice audio read aloud say narrate spoken",
+  make_video: "video clip movie generate create animate image to video text to video ad product reel short",
   guard: "guard guardrail guardrails safety pii personal data mask redact secret key moderation jailbreak topic refuse filter",
+  intake: "intake conversation fill in fields form collect details questions ask whatsapp chatbot slot filling request report booking lead qualify",
   memory: "memory conversation history chat remember forget clear reset turns messages agent",
   split_text: "split chunk chunks splitter text document loader pieces paragraphs markdown html rag", // retrieval
   vector_store: "vector store pgvector embeddings index similarity search nearest knowledge base rag upsert delete qdrant weaviate milvus zilliz chroma pinecone redis mongodb atlas memory", // retrieval, vector stores
@@ -76,6 +78,9 @@ const WORDS: Record<string, string> = {
   extract_file: "file read parse csv json xlsx xls excel spreadsheet sheet pdf text html upload attachment binary import",
   convert: "file write make csv json xlsx excel spreadsheet text export report base64 download attachment binary",
   file_details: "file name rename type size mime extension binary",
+  share_file: "file share link url public address temporary expires download publish image video presign host",
+  picture: "picture image photo resize crop thumbnail convert jpeg jpg png webp gif compress shrink smaller logo watermark rotate exif metadata gps location instagram bluesky linkedin facebook social", // pictures
+  read_einvoice: "e-invoice einvoice invoice xrechnung zugferd factur-x facturx peppol ubl cii en16931 xml pdf bill supplier credit note vat",
   computer: "computer use desktop screen mouse keyboard click vnc windows linux program legacy application gui rpa", // computer use
   // storage
   storage: "file files folder disk sftp ftp ftps s3 bucket minio r2 wasabi backblaze upload download list move copy delete local on-premise share azure blob container gcs google cloud storage dropbox box onedrive sharepoint drive google drive docs", // storage places
@@ -88,7 +93,7 @@ const WORDS: Record<string, string> = {
   ssh: "ssh remote server command terminal shell script run execute bash linux host", // command and SSH
   jwt: "jwt json web token sign verify check decode bearer jws claims hs256 rs256 es256 key auth", // data steps
   markdown: "markdown html convert md rich text format newsletter body", // data steps
-  compare: "compare datasets diff difference changes sync reconcile two lists missing changed", // data steps
+  compare: "compare datasets diff difference changes sync reconcile two lists missing changed since last time snapshot drift monitor watch price changes what changed", // data steps
   only_new: "only new remove duplicates dedupe deduplicate seen before processed previous runs once unique history", // data steps
   run_data: "save run data label tag find search runs execution custom data order customer id", // a run's own data
   chat_message: "chat message say reply ask question wait answer conversation bot human in the loop", // chat during a run

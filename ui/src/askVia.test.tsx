@@ -7,8 +7,8 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { useState } from "react";
-import { AskVia } from "./AskVia";
-import { FormStepBody } from "./FormBuilder";
+import { AskVia, shownFields } from "./AskVia";
+import { FormStepBody, remindersOf, remindersShown } from "./FormBuilder";
 
 afterEach(cleanup);
 
@@ -60,3 +60,70 @@ describe("asking in a messenger", () => {
     expect(seen.at(-1)).toEqual({ title: "Refund?", via: { app: "telegram" } });
   });
 });
+
+describe("reminders before it expires", () => {
+  it("reads and writes the plain whiles, and leaves one that says more to the workflow file", () => {
+    expect(remindersOf("4h, 24h")).toEqual([{ after: "4h" }, { after: "24h" }]);
+    expect(remindersOf(" ")).toBeUndefined();
+    expect(remindersShown([{ after: "4h" }, { after: "24h" }])).toBe("4h, 24h");
+    expect(remindersShown(undefined)).toBe("");
+    expect(remindersShown([{ after: "4h", to: { app: "slack" } }])).toBeUndefined();
+    expect(remindersShown([{ after: "{{ If(x, \"4h\", \"1d\") }}" }])).toBeUndefined();
+  });
+
+  it("are set in an approval's window, with working hours", () => {
+    const seen: unknown[] = [];
+    render(<FormStepBody kind="approval" fields={{ title: "Refund?", via: { app: "slack", credential: "c", to: "#a", update: false } }} setBody={(v) => seen.push(v)} />);
+    fireEvent.change(screen.getByLabelText("Remind after"), { target: { value: "4h, 1d" } });
+    expect(seen.at(-1)).toEqual({ title: "Refund?", via: { app: "slack", credential: "c", to: "#a", update: false }, remind: [{ after: "4h" }, { after: "1d" }] });
+    fireEvent.click(screen.getByLabelText("Working hours only"));
+    expect((seen.at(-1) as Record<string, unknown>).hours).toBe("business");
+  });
+});
+
+describe("asking in the same chat", () => {
+  it("is offered for an approval in a messenger whose buttons call back, with a Change button and fields shown", () => {
+    const seen: unknown[] = [];
+    render(<Held approval seen={seen} />);
+    fireEvent.change(screen.getByLabelText("Messenger"), { target: { value: "telegram" } });
+    fireEvent.change(screen.getByLabelText("To"), { target: { value: "{{ value.chat_id }}" } });
+    fireEvent.change(screen.getByLabelText("Answered"), { target: { value: "in_chat" } });
+    fireEvent.click(screen.getByLabelText("Change button"));
+    fireEvent.change(screen.getByLabelText("Fields shown"), { target: { value: "total, delivery" } });
+    expect(seen.at(-1)).toEqual({ app: "telegram", to: "{{ value.chat_id }}", answer: "in_chat", change: true, show: ["total", "delivery"] });
+    fireEvent.change(screen.getByLabelText("Answered"), { target: { value: "page" } });
+    expect((seen.at(-1) as Record<string, unknown>).answer).toBeUndefined();
+  });
+
+  it("is not offered where the buttons open the page, nor for a form", () => {
+    render(<Held approval seen={[]} />);
+    fireEvent.change(screen.getByLabelText("Messenger"), { target: { value: "email" } });
+    expect(screen.queryByLabelText("Answered")).toBeNull();
+    cleanup();
+    render(<Held approval={false} seen={[]} />);
+    fireEvent.change(screen.getByLabelText("Messenger"), { target: { value: "telegram" } });
+    expect(screen.queryByLabelText("Answered")).toBeNull();
+    expect(screen.queryByLabelText("Fields shown")).toBeNull();
+  });
+
+  it("sends an approval's files with its question, a form's none", () => {
+    const seen: unknown[] = [];
+    render(<Held approval seen={seen} />);
+    fireEvent.change(screen.getByLabelText("Messenger"), { target: { value: "telegram" } });
+    fireEvent.change(screen.getByLabelText("Files"), { target: { value: "{{ steps.render.file }}" } });
+    expect(seen.at(-1)).toEqual({ app: "telegram", files: "{{ steps.render.file }}" });
+    fireEvent.change(screen.getByLabelText("Files"), { target: { value: " " } });
+    expect((seen.at(-1) as Record<string, unknown>).files).toBeUndefined();
+    cleanup();
+    render(<Held approval={false} seen={[]} />);
+    fireEvent.change(screen.getByLabelText("Messenger"), { target: { value: "telegram" } });
+    expect(screen.queryByLabelText("Files")).toBeNull();
+  });
+
+  it("leaves fields shown with labels to the workflow file", () => {
+    expect(shownFields(["total"])).toBe("total");
+    expect(shownFields(undefined)).toBe("");
+    expect(shownFields([{ field: "total", label: "Total" }])).toBeUndefined();
+  });
+});
+

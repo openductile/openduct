@@ -1,0 +1,147 @@
+format: 2
+name: A first e-mail to a new lead, citing your past work, approved before Gmail sends it
+description: >-
+  A cold first e-mail is read when it shows you have solved the same problem for someone like the reader - and
+  writing that by hand for every new lead, finding the right past project each time, does not keep up. Each new lead
+  in your Leads table in Airtable gets a draft: the past projects closest to the lead's company and role are found by
+  meaning (kept by "Your past projects kept searchable by meaning, for outreach"), and a model writes a short first
+  e-mail that cites the most relevant one and its outcome, inventing nothing. You get the draft by e-mail as a form,
+  with the subject and text ready to change, and choose Send or Do not send; only what you approved goes out, from
+  your Gmail, with the greeting and your signature added. The lead's row keeps its status (Drafting, Waiting for
+  you, Sent or Not sent), the text that was sent, the project cited and when. What reaches the models: the lead's
+  company and role - for the search and for the draft - and your own projects' titles, industries, summaries and
+  outcomes; never the lead's name or e-mail address, which are added after. Needs: an Airtable credential called
+  airtable (a Leads table with Name, Email, Company, Role, Status, Sent text, Project cited and Sent at), a PostgreSQL
+  credential called projects-db with pgvector, an AI credential called model (with an embedding model), a mail
+  server credential called mail for the approval form, and a Gmail credential called gmail.
+category: Sales
+trigger:
+  airtable: { when: new_record, credential: airtable, base_id: appL34dsS4l3s0001, table: Leads }
+# What a test runs on: a record as the trigger gives it.
+sample:
+  id: recL34dGr33nl3af1
+  createdTime: "2026-12-13T11:20:00.000Z"
+  fields:
+    Name: Dana Whitfield
+    Email: dana.whitfield@northwind-hotels.example
+    Company: Northwind Hotels
+    Role: Head of Operations
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the base and table, who approves each e-mail, and your signature.
+      base: '{{ "appL34dsS4l3s0001" }}'
+      table: '{{ "Leads" }}'
+      approver: '{{ "sales@pots.example" }}'
+      signature: '{{ "Sam Carter" & Char(10) & "Pots & Co - planters for hotels and offices" & Char(10) & "pots.example" }}'
+  - name: lead
+    set:
+      company: '{{ Trim(Coalesce(value.fields.Company, "")) }}'
+      role: '{{ Trim(Coalesce(value.fields.Role, "")) }}'
+      first_name: '{{ First(Split(Trim(Coalesce(value.fields.Name, "")), " ")) }}'
+  - name: new_lead
+    where: >-
+      {{ And(Not(IsBlank(steps.lead.company)), IsMatch(Coalesce(value.fields.Email, ""), "^[^@\s]+@[^@\s]+\.[^@\s]+$"),
+      IsBlank(value.fields.Status)) }}
+  - name: drafting
+    airtable:
+      action: update_record
+      credential: airtable
+      base_id: "{{ steps.settings.base }}"
+      table: "{{ steps.settings.table }}"
+      record_id: "{{ value.id }}"
+      fields: { Status: Drafting }
+    retry: { attempts: 3, wait: 30s }
+  # Only the company and the role are made a vector: the search sends nothing else.
+  - name: closest
+    vector_store:
+      action: search
+      credential: projects-db
+      table: past_projects
+      embed_with: model
+      query: '{{ "Company: " & steps.lead.company & ". Role: " & Coalesce(steps.lead.role, "not given") & "." }}'
+      top_k: 3
+    retry: { attempts: 3, wait: 30s }
+  - name: draft
+    ai:
+      credential: model
+      max_tokens: 1200
+      system: >-
+        You write a short first sales e-mail to someone who has not heard of the sender. Cite the one past project
+        that fits the reader best, with its outcome, in one or two sentences. Use only the facts given: never invent a
+        result, a client's name or a number. At most 110 words, plain and polite, one clear question at the end. No
+        greeting and no signature: they are added for you.
+      prompt: >-
+        {{ "The reader works at: " & steps.lead.company & Char(10) & "Their role: " & Coalesce(steps.lead.role, "not given")
+        & Char(10) & Char(10) & "Past projects:" & Char(10) & Concat(Coalesce(steps.closest.matches, []), "- " &
+        metadata.title & " (client industry: " & metadata.industry & "): " & metadata.summary & " Outcome: " &
+        metadata.outcome, Char(10)) }}
+      schema:
+        type: object
+        properties:
+          subject: { type: string, maxLength: 80 }
+          body: { type: string, maxLength: 900 }
+          project: { type: string, description: "the title of the project cited" }
+        required: [subject, body, project]
+    retry: { attempts: 2, wait: 30s }
+  - name: waiting
+    airtable:
+      action: update_record
+      credential: airtable
+      base_id: "{{ steps.settings.base }}"
+      table: "{{ steps.settings.table }}"
+      record_id: "{{ value.id }}"
+      fields: { Status: Waiting for you }
+    retry: { attempts: 3, wait: 30s }
+  - name: review
+    form:
+      title: '{{ "First e-mail to " & steps.lead.company }}'
+      description: '{{ "To " & Coalesce(value.fields.Name, "the lead") & ", " & steps.lead.role & ". Cites: " & steps.draft.json.project }}'
+      fields:
+        - { name: subject, label: Subject, type: text, required: true, max_length: 120, default: "{{ steps.draft.json.subject }}" }
+        - { name: body, label: "The e-mail (the greeting and your signature are added)", type: long_text, required: true, max_length: 3000, default: "{{ steps.draft.json.body }}" }
+        - { name: decision, label: "Send it?", type: dropdown, options: [Send, Do not send], required: true }
+      via: { app: email, credential: mail, to: "{{ steps.settings.approver }}", subject: '{{ "Approve: first e-mail to " & steps.lead.company }}', button: Read and decide }
+      timeout: 5d
+      on_timeout: continue
+  - name: decided
+    if:
+      when: '{{ Or(Coalesce(steps.review.timed_out, false), steps.review.decision <> "Send") }}'
+      then:
+        - name: not_sent
+          airtable:
+            action: update_record
+            credential: airtable
+            base_id: "{{ steps.settings.base }}"
+            table: "{{ steps.settings.table }}"
+            record_id: "{{ value.id }}"
+            fields:
+              Status: '{{ If(Coalesce(steps.review.timed_out, false), "Not sent: not answered", "Not sent") }}'
+          retry: { attempts: 3, wait: 30s }
+        - stop: {}
+  - name: text
+    set:
+      whole: >-
+        {{ If(IsBlank(steps.lead.first_name), "Hello,", "Hi " & steps.lead.first_name & ",") & Char(10) & Char(10) &
+        Trim(steps.review.body) & Char(10) & Char(10) & steps.settings.signature }}
+  # Sent once: a send is not tried again on its own, since Gmail takes no idempotency key.
+  - name: sent
+    gmail:
+      action: send_email
+      credential: gmail
+      to: "{{ value.fields.Email }}"
+      subject: "{{ steps.review.subject }}"
+      text: "{{ steps.text.whole }}"
+  - name: kept
+    airtable:
+      action: update_record
+      credential: airtable
+      base_id: "{{ steps.settings.base }}"
+      table: "{{ steps.settings.table }}"
+      record_id: "{{ value.id }}"
+      fields:
+        Status: Sent
+        Sent text: '{{ steps.review.subject & Char(10) & Char(10) & steps.text.whole }}'
+        Project cited: "{{ steps.draft.json.project }}"
+        Sent at: "{{ Now() }}"
+    retry: { attempts: 3, wait: 30s }

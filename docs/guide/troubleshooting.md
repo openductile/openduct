@@ -119,7 +119,10 @@ it with `--studio-host flows.example.com` for the name people use ([reference](r
 **`a change is sent as application/json`, or `a change from another site`**
 
 A program's request that changes something must say `Content-Type: application/json`, and a browser's must come
-from the studio's own pages ([the API](../api.md)).
+from the studio's own pages ([the API](../api.md)). Behind a proxy, pages that load while every change says
+`a change from another site` mean the browser names an address the studio was not started with: start it with
+`--studio-host` and the name in the browser's address bar
+([behind a proxy](../studio/sign-in.md#the-studio-behind-a-proxy)).
 
 ## Getting help
 

@@ -20,7 +20,7 @@ pub(super) enum Mode {
 }
 
 #[derive(Debug)]
-pub struct ServiceNowSink {
+pub(crate) struct ServiceNowSink {
     pub(super) shown: String,
     pub(super) session: Session,
     pub(super) table: String,

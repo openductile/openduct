@@ -1,0 +1,210 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Amazon SES: written by hand from the Amazon SES API v2 reference, read 2026-12-14:
+# https://docs.aws.amazon.com/ses/latest/APIReference-V2/ - SendEmail (POST /v2/email/outbound-emails: Simple content
+# with Attachments, or a Template; EmailTags; ConfigurationSetName; up to 50 recipients), SendBulkEmail
+# (POST /v2/email/outbound-bulk-emails: a template and up to 50 entries), GetSuppressedDestination,
+# PutSuppressedDestination, DeleteSuppressedDestination and ListSuppressedDestinations (/v2/email/suppression/addresses);
+# and the event publishing format (eventType Send, Delivery, Bounce, Complaint, DeliveryDelay, Reject, Open, Click,
+# Subscription) as an EventBridge rule hands it on (detail-type, time, detail). Signed with Signature Version 4.
+format: 2
+app: amazon_ses
+name: Amazon SES
+category: email
+description: Email sent through Amazon SES from your own AWS account, its suppression list, and what became of each email.
+docs: https://docs.aws.amazon.com/ses/latest/APIReference-V2/
+hosts:  # SES's API in each region it is in
+  - email.us-east-1.amazonaws.com
+  - email.us-east-2.amazonaws.com
+  - email.us-west-1.amazonaws.com
+  - email.us-west-2.amazonaws.com
+  - email.af-south-1.amazonaws.com
+  - email.ap-south-1.amazonaws.com
+  - email.ap-south-2.amazonaws.com
+  - email.ap-northeast-1.amazonaws.com
+  - email.ap-northeast-2.amazonaws.com
+  - email.ap-northeast-3.amazonaws.com
+  - email.ap-southeast-1.amazonaws.com
+  - email.ap-southeast-2.amazonaws.com
+  - email.ap-southeast-3.amazonaws.com
+  - email.ap-southeast-5.amazonaws.com
+  - email.ca-central-1.amazonaws.com
+  - email.ca-west-1.amazonaws.com
+  - email.eu-central-1.amazonaws.com
+  - email.eu-central-2.amazonaws.com
+  - email.eu-west-1.amazonaws.com
+  - email.eu-west-2.amazonaws.com
+  - email.eu-west-3.amazonaws.com
+  - email.eu-south-1.amazonaws.com
+  - email.eu-north-1.amazonaws.com
+  - email.il-central-1.amazonaws.com
+  - email.me-south-1.amazonaws.com
+  - email.me-central-1.amazonaws.com
+  - email.sa-east-1.amazonaws.com
+  - email.us-gov-east-1.amazonaws.com
+  - email.us-gov-west-1.amazonaws.com
+base_url: "https://email.{{ credential.region }}.amazonaws.com"
+sign_in:
+  - id: amazon_ses
+    label: An access key
+    fields:
+      - { name: access_key_id, label: "Access key ID (of an IAM user or role allowed ses:SendEmail and the rest)" }
+      - { name: secret_access_key, label: Secret access key, secret: true }
+      - { name: session_token, label: Session token (temporary keys only), secret: true, optional: true }
+      - { name: region, label: "Region (us-east-1, eu-west-1, ...)" }
+      - { name: webhook_secret, label: "A token for the X-OpenDuct-Token header of an EventBridge API destination, for email events", secret: true, optional: true }
+    aws:
+      service: ses
+      region: "{{ credential.region }}"
+      access_key: "{{ credential.access_key_id }}"
+      secret: "{{ credential.secret_access_key }}"
+      session_token: "{{ credential.session_token }}"
+error: "status < 400 ? null : (has(value.message) ? value.message : (has(value.Message) ? value.Message : null))"
+default_action: send_email
+actions:
+  send_email:
+    label: Send an email
+    description: >-
+      One email from an address or domain verified in SES, to up to 50 people across To, Cc and Bcc: written here (text,
+      HTML or both, with files), or one of your SES templates filled with values; with tags and a configuration set,
+      which say where its events go. Gives back its MessageId.
+    write: true
+    sends: email
+    method: POST
+    path: /v2/email/outbound-emails
+    inputs:
+      - { name: from, label: "From (an address or domain verified in SES), such as Shop <orders@mail.example.com>", required: true }
+      - { name: to, label: "To (addresses, separated by commas)", required: true, recipient: email }
+      - { name: subject, label: Subject }
+      - { name: text, label: The message as plain text }
+      - { name: html, label: The message as HTML }
+      - { name: cc, label: "Cc (separated by commas)", recipient: email }
+      - { name: bcc, label: "Bcc (separated by commas)", recipient: email }
+      - { name: reply_to, label: "Replies go to (separated by commas)" }
+      - { name: template_name, label: "Or an SES template (its name)" }
+      - { name: template_data, label: "The template's values, as JSON text, such as {\"name\": \"Ann\"}" }
+      - { name: configuration_set, label: "A configuration set (where its events are sent; which IP pool)" }
+      - { name: tags, label: "Tags, each a record of Name and Value, to tell its events apart", kind: list }
+      - { name: attachments, label: "Files, each a record of FileName, RawContent (in Base64) and ContentType", kind: list }
+    refuse: >-
+      (input.template_name == null || input.template_name == '') && (input.subject == null || input.subject == '')
+      ? 'a subject, or a template' : null
+    send:
+      FromEmailAddress: "{{ input.from }}"
+      Destination:
+        ToAddresses: '{{ If(IsBlank(input.to), Blank(), ForAll(Split(input.to, ",") As e, TrimEnds(e))) }}'
+        CcAddresses: '{{ If(IsBlank(input.cc), Blank(), ForAll(Split(input.cc, ",") As e, TrimEnds(e))) }}'
+        BccAddresses: '{{ If(IsBlank(input.bcc), Blank(), ForAll(Split(input.bcc, ",") As e, TrimEnds(e))) }}'
+      ReplyToAddresses: '{{ If(IsBlank(input.reply_to), Blank(), ForAll(Split(input.reply_to, ",") As e, TrimEnds(e))) }}'
+      Content: '{{ If(IsBlank(input.template_name), { Simple: { Subject: { Data: input.subject, Charset: "UTF-8" }, Body: { Text: If(IsBlank(input.text), Blank(), { Data: input.text, Charset: "UTF-8" }), Html: If(IsBlank(input.html), Blank(), { Data: input.html, Charset: "UTF-8" }) }, Attachments: input.attachments } }, { Template: { TemplateName: input.template_name, TemplateData: If(IsBlank(input.template_data), "{}", input.template_data) } }) }}'
+      ConfigurationSetName: "{{ input.configuration_set }}"
+      EmailTags: "{{ input.tags }}"
+    output: { MessageId: text }
+  send_bulk:
+    label: Send an SES template to many
+    description: >-
+      One SES template to up to 50 people in one call, each filled with their own values: each a record of email and
+      data (the template's values for them, a record). Gives back each one's status and MessageId, in the same order.
+    write: true
+    method: POST
+    path: /v2/email/outbound-bulk-emails
+    inputs:
+      - { name: from, label: "From (an address or domain verified in SES)", required: true }
+      - { name: template_name, label: "The SES template (its name)", required: true }
+      - { name: recipients, label: "The people, each a record of email and data", required: true, kind: list }
+      - { name: default_data, label: "The template's values for anyone given none, as JSON text", required: true }
+      - { name: configuration_set, label: "A configuration set (where its events are sent)" }
+      - { name: tags, label: "Tags, each a record of Name and Value", kind: list }
+    refuse: "size(input.recipients) > 50 ? 'at most 50 people a call' : null"
+    send:
+      FromEmailAddress: "{{ input.from }}"
+      DefaultContent: { Template: { TemplateName: "{{ input.template_name }}", TemplateData: "{{ input.default_data }}" } }
+      BulkEmailEntries: '{{ ForAll(input.recipients As r, { Destination: { ToAddresses: [r.email] }, ReplacementEmailContent: { ReplacementTemplate: { ReplacementTemplateData: JSON(r.data) } } }) }}'
+      ConfigurationSetName: "{{ input.configuration_set }}"
+      DefaultEmailTags: "{{ input.tags }}"
+    result: "{'sent': value.BulkEmailEntryResults.filter(r, r.Status == 'SUCCESS').size(), 'results': value.BulkEmailEntryResults}"
+    output: { sent: number, results: list }
+  get_suppressed:
+    label: Read an address on the suppression list
+    description: >-
+      Whether SES keeps an address off its sends, and why (BOUNCE or COMPLAINT) and since when; not found when it is
+      not on the list.
+    method: GET
+    path: "/v2/email/suppression/addresses/{{ input.email }}"
+    inputs: [{ name: email, label: The email address, required: true }]
+    result: value.SuppressedDestination
+    output: { EmailAddress: text, Reason: text, LastUpdateTime: text, Attributes: record }
+  list_suppressed:
+    label: List the suppression list
+    description: Addresses SES keeps off its sends, of one reason or since a time; every page.
+    method: GET
+    path: /v2/email/suppression/addresses
+    inputs:
+      - { name: reason, label: "Only BOUNCE or COMPLAINT" }
+      - { name: since, label: "Only those added since (2026-12-01T00:00:00Z)" }
+    query: { Reason: "{{ input.reason }}", StartDate: "{{ input.since }}", PageSize: "1000" }
+    items: value.SuppressedDestinationSummaries
+    next: "has(value.NextToken) && value.NextToken != null && value.NextToken != '' ? {'NextToken': value.NextToken} : null"
+    output: { EmailAddress: text, Reason: text, LastUpdateTime: text }
+  put_suppressed:
+    label: Add an address to the suppression list
+    description: An address SES sends nothing more to, for a reason (BOUNCE or COMPLAINT), until it is taken off.
+    write: true
+    method: PUT
+    path: /v2/email/suppression/addresses
+    inputs:
+      - { name: email, label: The email address, required: true }
+      - { name: reason, label: "Why: BOUNCE or COMPLAINT", required: true }
+    refuse: "input.reason in ['BOUNCE', 'COMPLAINT'] ? null : 'the reason is BOUNCE or COMPLAINT'"
+    send: { EmailAddress: "{{ input.email }}", Reason: "{{ input.reason }}" }
+    result: "{'added': true}"
+    output: { added: boolean }
+  delete_suppressed:
+    label: Take an address off the suppression list
+    description: An address SES sends to again - only once the reason it was put there is gone.
+    write: true
+    method: DELETE
+    path: "/v2/email/suppression/addresses/{{ input.email }}"
+    inputs: [{ name: email, label: The email address, required: true }]
+    result: "{'removed': true}"
+    output: { removed: boolean }
+triggers:
+  email_event:
+    label: An email delivered, bounced, complained about, delayed, opened or clicked
+    description: >-
+      Each event of the emails a configuration set publishes to EventBridge, handed on by a rule to the workflow's
+      address (an API destination with the credential's token in its X-OpenDuct-Token header), in one shape: event
+      (sent, delivered, delayed, bounced, soft_bounced, complained, unsubscribed, opened, clicked or other), to,
+      message_id, provider, reason, at; and SES's own as record.
+    inputs:
+      - { name: events, label: "Only these, separated by commas: Send, Delivery, Bounce, Complaint, DeliveryDelay, Reject, Open, Click, Subscription", description: "all of them when empty" }
+    webhook:
+      signature: { header: x-openduct-token, algorithm: token }
+      secret: webhook_secret
+      id: "value.id"
+      only: "has(value.detail) && has(value.detail.eventType) && (input.events == null || input.events == '' || input.events.contains(value.detail.eventType))"
+      event: >-
+        {'event': value.detail.eventType == 'Send' ? 'sent'
+          : value.detail.eventType == 'Delivery' ? 'delivered'
+          : value.detail.eventType == 'DeliveryDelay' ? 'delayed'
+          : value.detail.eventType == 'Bounce' ? (value.detail.bounce.bounceType == 'Permanent' ? 'bounced' : 'soft_bounced')
+          : value.detail.eventType == 'Complaint' ? 'complained'
+          : value.detail.eventType == 'Subscription' ? 'unsubscribed'
+          : value.detail.eventType == 'Open' ? 'opened'
+          : value.detail.eventType == 'Click' ? 'clicked'
+          : 'other',
+         'to': value.detail.eventType == 'Bounce' ? value.detail.bounce.bouncedRecipients.map(r, r.emailAddress)
+           : value.detail.eventType == 'Complaint' ? value.detail.complaint.complainedRecipients.map(r, r.emailAddress)
+           : value.detail.eventType == 'Delivery' ? value.detail.delivery.recipients
+           : value.detail.mail.destination,
+         'message_id': value.detail.mail.messageId,
+         'provider': 'amazon_ses',
+         'reason': value.detail.eventType == 'Bounce' ? value.detail.bounce.bounceType + '/' + value.detail.bounce.bounceSubType
+           : (value.detail.eventType == 'Complaint' && has(value.detail.complaint.complaintFeedbackType) ? value.detail.complaint.complaintFeedbackType : ''),
+         'at': value.time,
+         'record': value.detail}
+      setup: >-
+        In AWS: a configuration set with an event destination to Amazon EventBridge (the events to send), and every
+        send naming it; then in EventBridge an API destination - the workflow's address, POST, a connection of API key
+        authorization with X-OpenDuct-Token as the key's name and the credential's webhook token as its value - and a
+        rule on the default bus (source aws.ses) whose target it is.

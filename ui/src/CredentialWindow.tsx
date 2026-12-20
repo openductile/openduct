@@ -11,7 +11,7 @@ import { Grow } from "./Grow";
 import { useState, type FormEvent, type ReactNode } from "react";
 import { PROVIDERS, filledBy, type Provider } from "./aiProviders";
 import { api, type CredentialKind } from "./api";
-import { KEPT_FIELDS, kindLook, fieldLook } from "./credentialLook";
+import { KEPT_FIELDS, kindLook, fieldLook, STORE_HINT } from "./credentialLook";
 import { BrandIcon, Icon } from "./flow/Icon";
 import { Popup } from "./flow/Popup";
 import { Copy } from "./Trigger";
@@ -35,6 +35,7 @@ export function CredentialWindow(props: {
   signIn?: (name: string) => { go: (url: string) => void; cancel: () => void };
 }) {
   const [name, setName] = useState(props.editing.name);
+  const [personal, setPersonal] = useState(false); // credential sharing
   const [kind, setKind] = useState<string | null>(props.editing.kind);
   const [provider, setProvider] = useState<Provider | null>(null);
   const [fields, setFields] = useState<Record<string, string>>({});
@@ -69,7 +70,7 @@ export function CredentialWindow(props: {
     const signs = kind === "oauth2" && fields.grant === "authorization_code";
     const way = signs ? (props.signIn?.(name) ?? { go: goThere, cancel: () => undefined }) : null;
     try {
-      if (props.editing.fresh) await api.addCredential(name, kind, fields);
+      if (props.editing.fresh) await api.addCredential(name, kind, fields, personal);
       else await api.changeCredential(name, Object.fromEntries(Object.entries(fields).filter(([, v]) => v !== "")));
       // A person signs in for its token: off to the service, now it is kept.
       if (way) {
@@ -153,6 +154,12 @@ export function CredentialWindow(props: {
                   required
                 />
               </label>
+              {!spec?.connect && (
+                <label className="switch-line wide" title="A personal credential is used only by workflows you saved, and those of the people you share it with. Only you change it.">
+                  <input type="checkbox" checked={personal} onChange={(e) => setPersonal(e.target.checked)} />
+                  Personal: only you use it in a workflow, and the people you share it with
+                </label>
+              )}
               <p className="chosen wide">
                 <span className={`kind-chip family-${look!.family}`}>
                   <span className="icon">{provider?.brand ? <BrandIcon slug={provider.brand} /> : <Icon kind={look!.icon} />}</span>
@@ -302,6 +309,8 @@ function Field(props: {
 }) {
   const f = props.spec;
   const l = fieldLook(props.kind, f.name);
+  // outside stores of secrets: a secret may be kept in one and read from it when it is used.
+  const fromStore = f.secret && !kindLook(props.kind).blurb.includes("store of secrets") && props.kind !== "onepassword_connect";
   return (
     <label className={l.wide || l.multiline ? "wide" : ""}>
       <span className="field-label">
@@ -329,7 +338,8 @@ function Field(props: {
           name={`${props.kind}-${f.name}`}
           autoComplete={f.secret ? "new-password" : "off"}
           spellCheck={false}
-          placeholder={l.placeholder}
+          placeholder={l.placeholder ?? (fromStore ? "the value, or secret://<store>/<path>#<key>" : undefined)}
+          title={fromStore ? STORE_HINT : undefined}
           value={props.value}
           onChange={(e) => props.onChange(e.target.value)}
           required={props.required}

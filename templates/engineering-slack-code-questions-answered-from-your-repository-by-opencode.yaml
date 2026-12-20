@@ -1,0 +1,80 @@
+format: 2
+name: Code questions in Slack answered from your repository by OpenCode, with files and lines
+description: >-
+  Mention the bot in a Slack channel with a question about your code - "where do we round prices, and who calls it?"
+  - and OpenCode reads the repository on your own server and answers in the thread, naming the files and lines it
+  read (checkout/total.js:41), so the answer can be checked. It only reads: it is told to change, run and push
+  nothing. Email addresses, phone numbers and keys in the question are masked before OpenCode's model reads it.
+  Needs: a Slack credential called slack (a bot in the channel, with its signing secret and events pointed at this
+  workflow), and an OpenCode credential called opencode (opencode serve on a machine with the repository cloned).
+category: Engineering
+trigger:
+  slack: { when: message, credential: slack }
+# What a test runs on: a mention as Slack sends it.
+sample:
+  type: event_callback
+  team_id: T01EXAMPLE
+  event:
+    type: app_mention
+    channel: C05ENGINEERING
+    user: U04ABC123
+    text: "<@U07BOTEXAMPLE> where do we round prices,   and what calls it? "
+    ts: "1796461200.001200"
+steps:
+  - name: settings
+    set:
+      # Change this to your own: the repository's folder on the OpenCode server.
+      folder: '{{ "/srv/repos/shop" }}'
+  - where: '{{ And(IsBlank(event.bot_id), contains(Coalesce(event.text, ""), "<@")) }}'
+  # The question without the mention.
+  - name: question
+    set:
+      text: '{{ trim(regex_replace(event.text, "<@[A-Z0-9]+>", "")) }}'
+      thread: "{{ Coalesce(event.thread_ts, event.ts) }}"
+  - where: "{{ Len(steps.question.text) >= 8 }}"
+  - name: asked
+    guard:
+      text: "{{ Left(steps.question.text, 2000) }}"
+      mask: all
+  - name: session
+    opencode:
+      action: create_session
+      credential: opencode
+      title: "Slack question: {{ Left(steps.asked.text, 60) }}"
+      directory: "{{ steps.settings.folder }}"
+    retry: { attempts: 3, wait: 15s }
+  - name: task
+    opencode:
+      action: send_message
+      credential: opencode
+      session_id: "{{ steps.session.id }}"
+      text: >-
+        {{ "Answer this question about the repository in this folder. Only read: change no file, run nothing that
+        writes, commit and push nothing. Answer in at most ten lines of plain text, and after each statement name the
+        file and line it rests on, as path/to/file.js:41. If the repository does not say, answer that it does not." &
+        Char(10) & Char(10) & "Question: " & steps.asked.text }}
+    retry: { attempts: 1 }
+  - name: finished
+    repeat:
+      steps:
+        - name: waited
+          opencode: { action: wait_for_session, credential: opencode, session_id: "{{ steps.session.id }}" }
+          retry: { attempts: 3, wait: 15s }
+      until: "{{ steps.waited.idle }}"
+      max: 2
+  - name: said
+    opencode: { action: list_messages, credential: opencode, session_id: "{{ steps.session.id }}", type: assistant, order: desc, limit: 1 }
+    retry: { attempts: 3, wait: 15s }
+  - name: answer
+    set:
+      text: '{{ Left(Concat(Filter(Coalesce(First(steps.said).content, []), type = "text"), text, Char(10)), 3500) }}'
+  - name: reply
+    slack:
+      action: reply
+      credential: slack
+      channel: "{{ event.channel }}"
+      thread_ts: "{{ steps.question.thread }}"
+      text: >-
+        {{ If(Or(Not(steps.finished.met), IsBlank(steps.answer.text)),
+        "OpenCode did not finish reading in time - ask again, or ask something narrower.", steps.answer.text) }}
+    retry: { attempts: 3, wait: 15s }

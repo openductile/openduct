@@ -30,13 +30,20 @@ pub(crate) fn test_effects(state: &State, workspace: &str) -> DryRun {
 }
 
 /// The cases `workflow` carries, run in `workspace`.
-async fn run_all(state: &State, workspace: &str, workflow: &Workflow, definition: &Value) -> Vec<CaseRun> {
-    cases::run_all(
-        workflow,
-        &workflow.runs.cases,
-        &test_effects(state, workspace),
-        definition.get("sample"),
-    )
+async fn run_all(
+    state: &State,
+    workspace: &str,
+    workflow: &Workflow,
+    definition: &Value,
+) -> Result<Vec<CaseRun>, String> {
+    let (workflow, effects, sample) = (
+        workflow.clone(),
+        test_effects(state, workspace),
+        definition.get("sample").cloned(),
+    );
+    crate::apart::apart(async move {
+        cases::run_all(&workflow, &workflow.runs.cases, &effects, sample.as_ref()).await
+    })
     .await
 }
 
@@ -69,8 +76,10 @@ pub(crate) async fn run(state: &State, call: &Call, id: &str) -> Answer {
         Ok(w) => w,
         Err(e) => return problem(StatusCode::UNPROCESSABLE_ENTITY, &e),
     };
-    let runs = run_all(state, &access.workspace.id, &workflow, &definition).await;
-    json(StatusCode::OK, &shown(&runs))
+    match run_all(state, &access.workspace.id, &workflow, &definition).await {
+        Ok(runs) => json(StatusCode::OK, &shown(&runs)),
+        Err(e) => problem(StatusCode::INTERNAL_SERVER_ERROR, &e),
+    }
 }
 
 /// Whether `call` is a person's, signed in to the studio - not a token's.
@@ -94,7 +103,9 @@ pub(crate) async fn before_turning_on(
     if workflow.runs.cases.is_empty() {
         return Ok(());
     }
-    let runs = run_all(state, workspace, workflow, definition).await;
+    let runs = run_all(state, workspace, workflow, definition)
+        .await
+        .map_err(|e| problem(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
     let failing: Vec<&CaseRun> = runs.iter().filter(|r| !r.passed).collect();
     if failing.is_empty() {
         return Ok(());
@@ -162,7 +173,13 @@ pub(crate) async fn before_push(
         if workflow.runs.cases.is_empty() {
             continue;
         }
-        let runs = run_all(state, workspace, &workflow, definition).await;
+        let runs = match run_all(state, workspace, &workflow, definition).await {
+            Ok(runs) => runs,
+            Err(e) => {
+                problems.push(json!({ "file": p.file, "name": p.name, "problem": e }));
+                continue;
+            }
+        };
         let failing: Vec<&CaseRun> = runs.iter().filter(|r| !r.passed).collect();
         if let Some(first) = failing.first() {
             problems.push(json!({

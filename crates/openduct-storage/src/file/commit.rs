@@ -9,14 +9,15 @@
 //! written so far; the others wait for it, and whoever is left over leads the next one. A batch becomes visible to
 //! readers (`durable_next`) only once it is on the device: nothing is read, or acknowledged, before it is safe.
 //!
-//! Unflushed writes are only ever in the active segment: a segment is flushed before the next one is started
-//! ([`Commits::rolled`]). A flush that fails stops the partition: its later appends are refused (the page cache can no
+//! Unflushed writes are only ever in the active segment: a segment is flushed before the next one is created
+//! ([`Commits::flush`]), also where flushing is otherwise left to the operating system, so a crash can leave an
+//! unfinished end only in the newest segment - the one place recovery cuts one off. A flush that fails stops the partition: its later appends are refused (the page cache can no
 //! longer be trusted to hold what was written), and a restart reads back what the device really has.
 
 use std::collections::VecDeque;
 use std::fs::File;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 
 use parking_lot::{Condvar, Mutex};
 
@@ -41,6 +42,8 @@ pub(super) struct Commits {
     flushed: Condvar,
     /// The offset after the last batch on the device: what readers may read up to.
     durable_next: AtomicI64,
+    /// Whether the active segment holds writes whose flushing was left to the operating system.
+    loose: AtomicBool,
     /// Flushes made, for the tests and the logs.
     flushes: AtomicI64,
 }
@@ -64,6 +67,7 @@ impl Commits {
             }),
             flushed: Condvar::new(),
             durable_next: AtomicI64::new(durable_next),
+            loose: AtomicBool::new(false),
             flushes: AtomicI64::new(0),
         }
     }
@@ -96,6 +100,7 @@ impl Commits {
 
     /// A batch written with flushing left to the operating system: visible at once.
     pub(super) fn visible(&self, next: i64) {
+        self.loose.store(true, Ordering::Release);
         self.durable_next.fetch_max(next, Ordering::AcqRel);
     }
 
@@ -104,10 +109,27 @@ impl Commits {
         self.state.lock().written
     }
 
+    /// Everything written to the active segment so far goes to the device, with or without a ticket: called before
+    /// the next segment is created, under the partition's lock (so nothing is written meanwhile).
+    pub(super) fn flush(&self) -> Result<(), StoreError> {
+        self.flush_held(self.state.lock()).map(drop)
+    }
+
     /// The partition starts a new active segment: everything written to the old one is flushed first.
     pub(super) fn rolled(&self, new: Arc<File>) -> Result<(), StoreError> {
-        let mut st = self.state.lock();
-        if st.written > st.synced {
+        let mut st = self.flush_held(self.state.lock())?;
+        st.file = Some(new);
+        drop(st);
+        self.flushed.notify_all();
+        Ok(())
+    }
+
+    fn flush_held<'a>(
+        &self,
+        mut st: parking_lot::MutexGuard<'a, State>,
+    ) -> Result<parking_lot::MutexGuard<'a, State>, StoreError> {
+        let loose = self.loose.swap(false, Ordering::AcqRel);
+        if st.written > st.synced || loose {
             if let Some(old) = st.file.clone() {
                 if let Err(e) = old.sync_data() {
                     st.failed = Some(e.to_string());
@@ -120,10 +142,7 @@ impl Commits {
             let upto = st.written;
             self.settle(&mut st, upto);
         }
-        st.file = Some(new);
-        drop(st);
-        self.flushed.notify_all();
-        Ok(())
+        Ok(st)
     }
 
     /// Everything up to `upto` is on the device: it becomes readable.

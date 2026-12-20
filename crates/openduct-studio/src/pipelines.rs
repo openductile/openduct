@@ -1,7 +1,8 @@
 // Copyright 2026 Ductile AI, Inc
 // SPDX-License-Identifier: Apache-2.0
 
-//! Pipelines in the studio: a workspace's pipeline files, written and checked here, tried over sample messages, and -
+//! Pipelines in the studio: a workspace's pipeline files, written and checked here, previewed on the newest messages
+//! of their topic ([`crate::pipeline_preview`]; `POST /api/pipelines/test` tries messages a script gives), and -
 //! once turned on - run inside OpenDuct by the program's own run loop (a [`PipelineRunner`]), each with a group of
 //! its own so no two workspaces' pipelines share their progress. In a cluster every node runs each pipeline that reads
 //! a topic, and the copies share its partitions as one group; one that reads a connector (an HTTP endpoint, a
@@ -283,6 +284,9 @@ pub(crate) async fn route(state: &State, call: &Call) -> Option<Answer> {
         (&Method::POST, ["api", "pipelines"]) => create(state, call).await,
         (&Method::POST, ["api", "pipelines", "check"]) => check(state, call).await,
         (&Method::POST, ["api", "pipelines", "test"]) => test(state, call).await,
+        (&Method::POST, ["api", "pipelines", "preview"]) => {
+            crate::pipeline_preview::preview(state, call).await
+        }
         (&Method::GET, ["api", "pipelines", id]) => get(state, call, id).await,
         (&Method::PUT, ["api", "pipelines", id]) => update(state, call, id).await,
         (&Method::DELETE, ["api", "pipelines", id]) => remove(state, call, id).await,
@@ -293,15 +297,20 @@ pub(crate) async fn route(state: &State, call: &Call) -> Option<Answer> {
 
 /// A pipeline file, read and checked: its expressions compiled, its connectors' settings known, and no secret it may
 /// not use here (`env:`, `file:`): a workspace's secrets are its credentials.
-fn parsed(source: &str) -> Result<Pipeline, Answer> {
-    let p = Pipeline::parse(source).map_err(|e| problem(StatusCode::UNPROCESSABLE_ENTITY, &e))?;
+pub(crate) fn parsed(source: &str) -> Result<Pipeline, Answer> {
+    checked(source).map_err(|e| problem(StatusCode::UNPROCESSABLE_ENTITY, &e))
+}
+
+/// A pipeline file read and checked, as one is before it is kept.
+pub(crate) fn checked(source: &str) -> Result<Pipeline, String> {
+    let p = Pipeline::parse(source)?;
     if let Some(why) = openduct_pipeline::secrets::first_refused(&p, false) {
-        return Err(problem(StatusCode::UNPROCESSABLE_ENTITY, &why));
+        return Err(why);
     }
     Ok(p)
 }
 
-fn source_of(call: &Call) -> Result<String, Answer> {
+pub(crate) fn source_of(call: &Call) -> Result<String, Answer> {
     call.body
         .get("source")
         .and_then(Value::as_str)
@@ -430,6 +439,10 @@ async fn update(state: &State, call: &Call, id: &str) -> Answer {
         Ok(p) => p,
         Err(answer) => return answer,
     };
+    // custom roles: a pipeline that is on runs what is saved - changing or removing it is publishing.
+    if let Err(answer) = crate::roles::publishing(&access, record.active) {
+        return answer;
+    }
     let source = match source_of(call) {
         Ok(s) => s,
         Err(answer) => return answer,
@@ -470,6 +483,10 @@ async fn remove(state: &State, call: &Call, id: &str) -> Answer {
         Ok(p) => p,
         Err(answer) => return answer,
     };
+    // custom roles: a pipeline that is on runs what is saved - changing or removing it is publishing.
+    if let Err(answer) = crate::roles::publishing(&access, record.active) {
+        return answer;
+    }
     record.active = false;
     record.deleted = Some(now());
     match state.model.pipelines.put(&record.id, &record).await {
@@ -483,7 +500,7 @@ async fn remove(state: &State, call: &Call, id: &str) -> Answer {
 
 /// The topics a pipeline names, made if they are not there yet (one partition each): it can run from the moment it is
 /// turned on.
-async fn make_topics(state: &State, workspace: &str, p: &Pipeline) -> Result<(), String> {
+pub(crate) async fn make_topics(state: &State, workspace: &str, p: &Pipeline) -> Result<(), String> {
     let mut topics: Vec<String> = Vec::new();
     if p.source.is_none() {
         topics.push(p.from_topic.clone());

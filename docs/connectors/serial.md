@@ -89,6 +89,10 @@ more within `timeout` (flow control holding it, say), the pipeline stops.
 |---|---|---|
 | `timeout` | `30s` | How long writing may wait for the port. |
 
+`limits` keeps what is written within bounds: a field's range or allowed values, and how many messages a second,
+minute or hour ([limits](../connectors.md#limits-on-what-reaches-a-device)). A message outside them goes to
+`on_error.topic`.
+
 A message that is not base64 or hex when `encoding` says it is, or not `length` bytes with `framing: length`, goes
 to `on_error.topic` with the reason.
 

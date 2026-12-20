@@ -33,7 +33,7 @@ actions:
     path: /chat.postMessage
     inputs:
       - { name: text, label: The message, required: true }
-      - { name: channel, label: The channel, description: "Its id, or #name (with a bot token)" }
+      - { name: channel, label: The channel, description: "Its id, or #name (with a bot token)", recipient: chat }
       - { name: blocks, label: "Block Kit blocks (as JSON)", kind: list }
     send:
       channel: "{{ input.channel }}"
@@ -53,15 +53,17 @@ actions:
     method: POST
     path: /chat.postMessage
     inputs:
-      - { name: channel, label: "The channel's id", required: true }
+      - { name: channel, label: "The channel's id", required: true, recipient: chat }
       - { name: thread_ts, label: "The ts of the message it answers", required: true }
       - { name: text, label: The reply, required: true }
       - { name: also_in_channel, label: Shown in the channel too, kind: boolean }
+      - { name: blocks, label: "Block Kit blocks (as JSON)", kind: list }
     send:
       channel: "{{ input.channel }}"
       thread_ts: "{{ input.thread_ts }}"
       text: "{{ input.text }}"
       reply_broadcast: "{{ input.also_in_channel }}"
+      blocks: "{{ input.blocks }}"
     error: "value.ok == false ? value.error : null"
     output: { ok: boolean, channel: text, ts: text, message: record }
   update:
@@ -71,7 +73,7 @@ actions:
     method: POST
     path: /chat.update
     inputs:
-      - { name: channel, label: "The channel's id", required: true }
+      - { name: channel, label: "The channel's id", required: true, recipient: chat }
       - { name: ts, label: "The message's ts", required: true }
       - { name: text, label: The new text, required: true }
       - { name: blocks, label: "Block Kit blocks (as JSON)", kind: list }
@@ -89,7 +91,7 @@ actions:
     method: POST
     path: /chat.delete
     inputs:
-      - { name: channel, label: "The channel's id", required: true }
+      - { name: channel, label: "The channel's id", required: true, recipient: chat }
       - { name: ts, label: "The message's ts", required: true }
     send: { channel: "{{ input.channel }}", ts: "{{ input.ts }}" }
     error: "value.ok == false ? value.error : null"
@@ -101,7 +103,7 @@ actions:
     method: POST
     path: /reactions.add
     inputs:
-      - { name: channel, label: "The channel's id", required: true }
+      - { name: channel, label: "The channel's id", required: true, recipient: chat }
       - { name: ts, label: "The message's ts", required: true }
       - { name: emoji, label: "The emoji's name, such as thumbsup", required: true }
     send:
@@ -121,7 +123,7 @@ actions:
     path: /files.getUploadURLExternal
     body: form
     inputs:
-      - { name: channel, label: "The channel's id", required: true }
+      - { name: channel, label: "The channel's id", required: true, recipient: chat }
       - { name: file, label: "The file (a run's, from an earlier step)", kind: record }
       - { name: content, label: "Or the text it holds (a CSV, a report)" }
       - { name: filename, label: "Its name, such as report.csv (the file's own by default)" }
@@ -154,7 +156,7 @@ actions:
     method: POST
     path: /conversations.open
     inputs:
-      - { name: users, label: "The people's user ids (U...), separated by commas", required: true }
+      - { name: users, label: "The people's user ids (U...), separated by commas", required: true, recipient: chat }
     send: { users: "{{ input.users }}" }
     error: "value.ok == false ? value.error : null"
     result: value.channel
@@ -237,7 +239,7 @@ actions:
     method: POST
     path: /chat.scheduleMessage
     inputs:
-      - { name: channel, label: "The channel's id", required: true }
+      - { name: channel, label: "The channel's id", required: true, recipient: chat }
       - { name: at, label: "When, as 2026-12-01T09:00:00Z", required: true }
       - { name: text, label: The message, required: true }
       - { name: thread_ts, label: "The ts of a message, to post in its thread" }
@@ -252,6 +254,8 @@ triggers:
   new_message:
     label: A new message in a channel
     description: Each message posted in a channel the bot is in, asked for every minute.
+    key: "has(value.user) ? value.user : ''"
+    text: "has(value.text) ? value.text : ''"
     inputs:
       - { name: channel, label: "The channel's id (C..., in the channel's details)", required: true }
     poll:
@@ -271,6 +275,8 @@ triggers:
     description: >-
       Slack sends each message to the workflow's address through its Events API, signed with the app's signing
       secret (which the credential needs).
+    key: "value.channel + ':' + (has(value.user) ? value.user : '')"
+    text: "has(value.text) ? value.text : ''"
     webhook:
       signature: { header: x-slack-signature, prefix: "v0=", time_header: x-slack-request-timestamp, signed: "v0:{time}:{body}" }
       secret: signing_secret

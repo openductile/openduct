@@ -25,9 +25,22 @@ pub(crate) fn of(vault: &Vault, workspace: &str, source: &str) -> Result<BTreeMa
             Some((c, f)) => (c, Some(f)),
             None => (name.as_str(), None),
         };
-        let found = vault.get(workspace, PRODUCTION, credential).ok_or_else(|| {
-            format!("secret:{name}: no credential {credential} in this workspace: add it in Credentials")
-        })?;
+        // credential sharing: a pipeline acts as no one, so it uses the workspace's credentials, no one's own.
+        let found = vault
+            .usable(workspace, PRODUCTION, credential, None)
+            .ok_or_else(|| {
+                format!("secret:{name}: no credential {credential} in this workspace: add it in Credentials")
+            })?;
+        if let Some(why) = crate::policies::credential_refused(workspace, &found.kind) {
+            return Err(format!("secret:{name}: {why}")); // policies
+        }
+        // outside stores of secrets: read by workflows when they run; a pipeline is given its values at its start.
+        if crate::secret_stores::refers(&found) {
+            return Err(format!(
+                "secret:{name}: the credential {credential} keeps a value in an outside store of secrets, which \
+                 pipelines do not read: give the pipeline a credential that holds its value"
+            ));
+        }
         let fields = || found.fields.keys().cloned().collect::<Vec<_>>().join(", ");
         let value = match field {
             Some(f) => found.fields.get(f).cloned().ok_or_else(|| {
@@ -63,7 +76,7 @@ pub(crate) fn missing(vault: &Vault, workspace: &str, source: &str) -> Vec<Strin
         .into_iter()
         .filter(|name| {
             let credential = name.split_once('.').map_or(name.as_str(), |(c, _)| c);
-            vault.get(workspace, PRODUCTION, credential).is_none()
+            vault.usable(workspace, PRODUCTION, credential, None).is_none()
         })
         .collect()
 }

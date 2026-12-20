@@ -1,0 +1,55 @@
+format: 2
+name: Offer a workflow to OpenCode and other agents as an MCP tool, every call logged
+description: >-
+  Turns a workflow into a tool your coding agent can call. This one looks an order up in your orders table by its
+  number and answers with its status and tracking link - "not shipped yet" when there is none - but the pattern is
+  the point: name the tool, say what it takes (typed inputs, checked before anything runs), do the work in steps,
+  and end with the answer. Every call is written to a log table with the tool, the token that called and what was
+  asked, so you can see what your agents do. To use it from OpenCode, turn the workflow on, make a token under
+  Settings (Tools for AI assistants), and add the workspace's MCP address to the mcp section of OpenCode's
+  opencode.json as a remote server with the header Authorization: Bearer <the token>; any other assistant that
+  speaks MCP connects the same way. Needs: a data table called orders (columns number, status, tracking_url), and a
+  data table called tool_calls (columns at, tool, token, asked, found).
+category: AI
+trigger: manual
+# Offered to AI assistants through the workspace's MCP server.
+tool:
+  name: order_status
+  description: >-
+    The status of an order by its number (1042 or #1042): where it is in fulfilment, and its tracking link once it
+    has shipped.
+  input:
+    order_number: { type: string, description: "The order's number, such as 1042", required: true }
+  timeout: 30s
+# What a test runs on: the arguments an assistant sends.
+sample:
+  order_number: " #1042 "
+steps:
+  - name: asked
+    set:
+      number: '{{ regex_replace(Trim(Coalesce(value.order_number, "")), "[^0-9A-Za-z-]", "") }}'
+  - where: "{{ Len(steps.asked.number) > 0 }}"
+  - name: rows
+    table: { name: orders, action: get, where: { number: "{{ steps.asked.number }}" }, limit: 1 }
+  - name: order
+    set:
+      found: "{{ CountRows(steps.rows) > 0 }}"
+      row: "{{ First(steps.rows) }}"
+  - name: log
+    table:
+      name: tool_calls
+      action: insert
+      row:
+        at: "{{ Now() }}"
+        tool: '{{ Coalesce(trigger.tool, "order_status") }}'
+        token: '{{ Coalesce(trigger.token, "") }}'
+        asked: "{{ steps.asked.number }}"
+        found: "{{ steps.order.found }}"
+  # The answer the agent gets: the last step's result.
+  - name: answer
+    set:
+      order: "{{ steps.asked.number }}"
+      found: "{{ steps.order.found }}"
+      result: >-
+        {{ If(steps.order.found, With({ status: steps.order.row.status, tracking_url: steps.order.row.tracking_url },
+        {status: status, tracking: coalesce(tracking_url, "not shipped yet")}), { status: "unknown", tracking: "no order has that number" }) }}

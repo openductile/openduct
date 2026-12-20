@@ -1,0 +1,134 @@
+format: 2
+name: An ideal customer profile for a company, researched with sources, in Airtable
+description: >-
+  Before a pitch or a campaign you need to know who a company sells to - which industries and sizes, who decides,
+  what hurts them, what makes them start looking, what holds them back, and where they look - and an afternoon of
+  reading its website and the press is too long. Add the company's name and website to the Companies table in
+  Airtable, and Perplexity researches it on the web, with a numbered source for each finding; a model then turns that
+  research into a profile with fixed fields - industry, company size, buyers and their roles, pains, buying triggers,
+  objections, channels - saying "not found" where the research is silent rather than guessing. The profile goes to
+  the Profiles table with the research and its sources kept beside it, so every line can be checked, and the
+  company's row says Researching, then Done (or Failed). What reaches Perplexity and the model: the company's name
+  and website, and the research's public pages and answer; nothing about a person. Needs: an Airtable credential
+  called airtable (a Companies table with Company, Website and Status; a Profiles table with Company, Website,
+  Industry, Company size, Buyers, Pains, Buying triggers, Objections, Channels, Summary, Research and Sources), a
+  Perplexity credential called perplexity and an AI credential called model.
+category: Sales
+trigger:
+  airtable: { when: new_record, credential: airtable, base_id: appIcPR3s34rch0001, table: Companies }
+# What a test runs on: a record as the trigger gives it.
+sample:
+  id: recC0mp4nyGr33n01
+  createdTime: "2026-12-13T09:12:00.000Z"
+  fields:
+    Company: Greenleaf Cafe Supplies
+    Website: https://greenleaf-supplies.example
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the base (app..., in its address) and the two tables.
+      base: '{{ "appIcPR3s34rch0001" }}'
+      companies: '{{ "Companies" }}'
+      profiles: '{{ "Profiles" }}'
+  - name: company
+    set:
+      name: '{{ Trim(Coalesce(value.fields.Company, "")) }}'
+      website: '{{ Trim(Coalesce(value.fields.Website, "")) }}'
+  - name: something_to_research
+    where: "{{ And(Not(IsBlank(steps.company.name)), Not(IsBlank(steps.company.website)), IsBlank(value.fields.Status)) }}"
+  - name: started
+    airtable:
+      action: update_record
+      credential: airtable
+      base_id: "{{ steps.settings.base }}"
+      table: "{{ steps.settings.companies }}"
+      record_id: "{{ value.id }}"
+      fields: { Status: Researching }
+    retry: { attempts: 3, wait: 30s }
+    undo:
+      - name: marked_failed
+        airtable:
+          action: update_record
+          credential: airtable
+          base_id: "{{ steps.settings.base }}"
+          table: "{{ steps.settings.companies }}"
+          record_id: "{{ value.id }}"
+          fields: { Status: Failed }
+  - name: research
+    perplexity:
+      action: research
+      credential: perplexity
+      effort: medium
+      question: >-
+        {{ "Who are the customers of " & steps.company.name & " (" & steps.company.website & ")? What does it sell,
+        to which industries and sizes of organisation, who in those organisations decides to buy and who uses it,
+        what problems make them buy, what events make them start looking, what makes them hesitate or choose
+        someone else, and where they look for and hear about suppliers like it." }}
+      instructions: >-
+        Start from the company's own website, then case studies, reviews, job posts and press. Mark each finding with
+        its source. Say plainly what you could not find.
+    retry: { attempts: 2, wait: 1m }
+  - name: profile
+    ai:
+      credential: model
+      max_tokens: 2500
+      system: >-
+        You build an ideal customer profile from research you are given. Use only what the research says. Where it
+        says nothing on a field, write "not found" - never guess. Keep the research's source marks, such as [web:3],
+        beside each point that rests on a source.
+      prompt: >-
+        {{ "Company: " & steps.company.name & " (" & steps.company.website & ")" & Char(10) & Char(10) & "Research:" &
+        Char(10) & steps.research.answer }}
+      schema:
+        type: object
+        properties:
+          industry: { type: string, description: "the industries its customers are in" }
+          company_size: { type: string, description: "how big its customers are: employees, revenue or locations" }
+          buyers:
+            type: array
+            items:
+              type: object
+              properties: { role: { type: string }, part: { type: string, description: "decides, uses, pays or advises" }, cares_about: { type: string } }
+              required: [role, part, cares_about]
+          pains: { type: array, items: { type: string } }
+          buying_triggers: { type: array, items: { type: string } }
+          objections: { type: array, items: { type: string } }
+          channels: { type: array, items: { type: string } }
+          summary: { type: string, description: "the profile in two or three sentences" }
+        required: [industry, company_size, buyers, pains, buying_triggers, objections, channels, summary]
+    retry: { attempts: 2, wait: 30s }
+  - name: lines
+    set:
+      buyers: '{{ Concat(steps.profile.json.buyers, role & " (" & part & "): " & cares_about, Char(10)) }}'
+      # Each source as Perplexity numbered it, so a mark such as [web:3] in the profile leads to its page.
+      sources: >-
+        {{ Concat(Coalesce(steps.research.sources, []), "[web:" & id & "] " & Coalesce(title, "") & " - " & url, Char(10)) }}
+  - name: kept
+    airtable:
+      action: add_record
+      credential: airtable
+      base_id: "{{ steps.settings.base }}"
+      table: "{{ steps.settings.profiles }}"
+      fields:
+        Company: "{{ steps.company.name }}"
+        Website: "{{ steps.company.website }}"
+        Industry: "{{ steps.profile.json.industry }}"
+        Company size: "{{ steps.profile.json.company_size }}"
+        Buyers: "{{ steps.lines.buyers }}"
+        Pains: '{{ Concat(steps.profile.json.pains, "- " & Value, Char(10)) }}'
+        Buying triggers: '{{ Concat(steps.profile.json.buying_triggers, "- " & Value, Char(10)) }}'
+        Objections: '{{ Concat(steps.profile.json.objections, "- " & Value, Char(10)) }}'
+        Channels: '{{ Concat(steps.profile.json.channels, "- " & Value, Char(10)) }}'
+        Summary: "{{ steps.profile.json.summary }}"
+        Research: "{{ Left(steps.research.answer, 90000) }}"
+        Sources: "{{ steps.lines.sources }}"
+    retry: { attempts: 3, wait: 30s }
+  - name: done
+    airtable:
+      action: update_record
+      credential: airtable
+      base_id: "{{ steps.settings.base }}"
+      table: "{{ steps.settings.companies }}"
+      record_id: "{{ value.id }}"
+      fields: { Status: Done }
+    retry: { attempts: 3, wait: 30s }

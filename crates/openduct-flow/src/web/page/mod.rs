@@ -3,14 +3,15 @@
 
 //! A web page read as a person reads it, in OpenDuct's own code: its markup built into a tree as a browser builds it
 //! ([`dom`]), the part a person reads found ([`read`]) and written as Markdown or text ([`write`]), what it says of
-//! itself and its links and pictures ([`meta`]), and elements picked out by CSS selectors ([`select`]). Not a browser:
-//! a page that builds itself with scripts gives what its HTML holds.
+//! itself and its links and pictures ([`meta`]), elements picked out by CSS selectors ([`select`]), and its tables read
+//! as rows ([`tables`]). Not a browser: a page that builds itself with scripts gives what its HTML holds.
 
 pub(crate) mod dom;
 mod entities;
 pub(crate) mod meta;
 mod read;
 pub(crate) mod select;
+pub(crate) mod tables;
 mod tokens;
 mod write;
 

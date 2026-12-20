@@ -87,6 +87,17 @@ fn iso_ms(text: &str) -> Option<i64> {
         .map(|t| t.timestamp_millis())
 }
 
+/// The next `part` bytes of a file, fewer at its end.
+async fn read_part(file: &mut tokio::fs::File, part: usize) -> Result<Vec<u8>, String> {
+    use tokio::io::AsyncReadExt as _;
+    let mut buf = Vec::with_capacity(part);
+    file.take(part as u64)
+        .read_to_end(&mut buf)
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(buf)
+}
+
 /// The status and headers of an answer, and its body.
 struct Answer {
     status: u16,
@@ -440,6 +451,160 @@ impl<'a> Session<'a> {
             return Err(answer.refusal(&format!("delete {key}")));
         }
         Ok(true)
+    }
+
+    /// The file `local` written whole to `rel`, read a part at a time: one request when it is small, else an upload
+    /// in parts of `part` bytes (S3 takes parts of 5 MiB and more), taken back should a part fail.
+    pub(crate) async fn put_file(
+        &self,
+        rel: &Rel,
+        local: &std::path::Path,
+        part: usize,
+    ) -> Result<(), String> {
+        let key = Self::key(rel);
+        let mut file = tokio::fs::File::open(local)
+            .await
+            .map_err(|e| format!("{}: {e}", local.display()))?;
+        let size = file.metadata().await.map_err(|e| e.to_string())?.len();
+        let kind = "application/gzip".to_owned();
+        if size <= part as u64 {
+            let body = read_part(&mut file, part).await?;
+            let answer = self
+                .send("PUT", &key, &[], Vec::new(), Some((kind, body)))
+                .await?;
+            if answer.status >= 300 {
+                return Err(answer.refusal(&format!("write {key}")));
+            }
+            return Ok(());
+        }
+        let started = self
+            .send(
+                "POST",
+                &key,
+                &[("uploads".to_owned(), String::new())],
+                Vec::new(),
+                Some((kind, Vec::new())),
+            )
+            .await?;
+        if started.status >= 300 {
+            return Err(started.refusal(&format!("start writing {key}")));
+        }
+        let id = tag(&String::from_utf8_lossy(&started.body), "UploadId").ok_or("S3 gave no upload id")?;
+        let mut done = Vec::new();
+        let sent: Result<(), String> = async {
+            for number in 1u32.. {
+                let body = read_part(&mut file, part).await?;
+                if body.is_empty() {
+                    break;
+                }
+                let query = [
+                    ("partNumber".to_owned(), number.to_string()),
+                    ("uploadId".to_owned(), id.clone()),
+                ];
+                let answer = self
+                    .send(
+                        "PUT",
+                        &key,
+                        &query,
+                        Vec::new(),
+                        Some(("application/octet-stream".to_owned(), body)),
+                    )
+                    .await?;
+                if answer.status >= 300 {
+                    return Err(answer.refusal(&format!("write part {number} of {key}")));
+                }
+                let etag = answer
+                    .header("etag")
+                    .ok_or("S3 gave no ETag for a part")?
+                    .to_owned();
+                done.push((number, etag));
+            }
+            let parts: String = done
+                .iter()
+                .map(|(n, e)| format!("<Part><PartNumber>{n}</PartNumber><ETag>{e}</ETag></Part>"))
+                .collect();
+            let body = format!("<CompleteMultipartUpload>{parts}</CompleteMultipartUpload>").into_bytes();
+            let answer = self
+                .send(
+                    "POST",
+                    &key,
+                    &[("uploadId".to_owned(), id.clone())],
+                    Vec::new(),
+                    Some(("application/xml".to_owned(), body)),
+                )
+                .await?;
+            // S3 can answer 200 with an error in the body.
+            if answer.status >= 300 || String::from_utf8_lossy(&answer.body).contains("<Error>") {
+                return Err(answer.refusal(&format!("finish writing {key}")));
+            }
+            Ok(())
+        }
+        .await;
+        if sent.is_err() {
+            let _ = self
+                .send(
+                    "DELETE",
+                    &key,
+                    &[("uploadId".to_owned(), id.clone())],
+                    Vec::new(),
+                    None,
+                )
+                .await;
+        }
+        sent
+    }
+
+    /// `rel` read whole into the new file `local`, a range of `part` bytes at a time.
+    pub(crate) async fn get_file(
+        &self,
+        rel: &Rel,
+        local: &std::path::Path,
+        part: usize,
+    ) -> Result<u64, String> {
+        use tokio::io::AsyncWriteExt as _;
+        let key = Self::key(rel);
+        let size = self.size_of(&key).await?;
+        let mut out = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(local)
+            .await
+            .map_err(|e| format!("{}: {e}", local.display()))?;
+        let mut at = 0u64;
+        while at < size {
+            let end = (at + part as u64).min(size) - 1;
+            let answer = self
+                .send(
+                    "GET",
+                    &key,
+                    &[],
+                    vec![("range".to_owned(), format!("bytes={at}-{end}"))],
+                    None,
+                )
+                .await?;
+            if answer.status >= 300 {
+                return Err(answer.refusal(&format!("read {key}")));
+            }
+            let body = if answer.status == 200 {
+                // A store that sends it all: the range wanted, taken from it.
+                let from = usize::try_from(at).unwrap_or(usize::MAX);
+                let to = usize::try_from(end + 1).unwrap_or(usize::MAX);
+                answer
+                    .body
+                    .get(from..to.min(answer.body.len()))
+                    .unwrap_or_default()
+                    .to_vec()
+            } else {
+                answer.body
+            };
+            if body.is_empty() {
+                return Err(format!("{key} ended at {at} bytes of {size}"));
+            }
+            out.write_all(&body).await.map_err(|e| e.to_string())?;
+            at += body.len() as u64;
+        }
+        out.sync_all().await.map_err(|e| e.to_string())?;
+        Ok(size)
     }
 
     /// A folder, as S3 keeps one: an empty object named `folder/`.

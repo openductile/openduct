@@ -15,8 +15,8 @@ use serde_json::Value as Json;
 pub enum Stand {
     /// The step's result.
     Gives(Value),
-    /// The step fails, in these words.
-    Fails(String),
+    /// The step fails, in these words - its request not sent, answered, or one that may have arrived, when said.
+    Fails(String, Option<crate::delivery::Delivery>),
 }
 
 /// How a step's stand-ins are given.
@@ -34,6 +34,8 @@ pub struct Answers {
     by_step: BTreeMap<String, Given>,
     /// The model's recorded turns, by the agent step they are for.
     turns: BTreeMap<String, std::sync::Arc<Vec<crate::agent::recorded::Turn>>>,
+    /// The records intake steps keep while the case plays a conversation, and the recorded answers they have used.
+    held: crate::intake::Held,
 }
 
 impl Answers {
@@ -44,7 +46,8 @@ impl Answers {
             answers.always(step, Stand::Gives(Value::from_json(value)));
         }
         for (step, why) in &case.fails {
-            answers.always(step, Stand::Fails(why.clone()));
+            let kind = case.fails_as.get(step).copied();
+            answers.always(step, Stand::Fails(why.clone(), kind));
         }
         // What a kept run recorded for a step, each time it ran, in order.
         for (step, results) in &case.recorded {
@@ -75,6 +78,11 @@ impl Answers {
         self.turns.remove(step);
     }
 
+    /// Where the case's intake steps hold their records, from one message of a conversation to the next.
+    pub fn held(&self) -> &crate::intake::Held {
+        &self.held
+    }
+
     /// The model's recorded turns for the agent step `step`.
     pub fn turns(&self, step: &str) -> Option<std::sync::Arc<Vec<crate::agent::recorded::Turn>>> {
         self.turns.get(step).cloned()
@@ -100,9 +108,12 @@ impl Answers {
                     .ok()
                     .and_then(|mut q| q.pop_front())
                     .unwrap_or_else(|| {
-                        Stand::Fails(format!(
-                            "the recording has no more answers for the step {step}: it ran more often than when it was recorded"
-                        ))
+                        Stand::Fails(
+                            format!(
+                                "the recording has no more answers for the step {step}: it ran more often than when it was recorded"
+                            ),
+                            None,
+                        )
                     }),
             ),
         }

@@ -1,8 +1,8 @@
 // Copyright 2026 Ductile AI, Inc
 // SPDX-License-Identifier: Apache-2.0
 
-//! Data tables: a workspace's own named tables, each with typed columns (text, number, boolean, date-time, JSON),
-//! that runs read and write - and each workflow's own state, a record of names and values its runs keep between
+//! Data tables: a workspace's own named tables, each with typed columns (text, number, boolean, date-time, JSON,
+//! vector), that runs read and write - and each workflow's own state, a record of names and values its runs keep between
 //! them. Steps reach them through [`Tables`]; the studio keeps them in the broker's log, the same on every node.
 //!
 //! A change is planned on the table as it is, while the table's **write turn** is held: no other run, on this node
@@ -20,9 +20,11 @@ use openduct_expr::{Record, Value};
 use rust_decimal::Decimal;
 
 mod memory;
+pub mod vectors;
 pub mod wanted; // test runs and needs
 
 pub use memory::MemoryTables;
+pub use vectors::MAX_DIMENSIONS;
 
 /// The most tables a workspace has.
 pub const MAX_TABLES: usize = 100;
@@ -57,19 +59,44 @@ pub enum ColumnType {
     Boolean,
     DateTime,
     Json,
+    /// A vector - an embedding: a list of numbers, each as long as the column says; or, when it says no length, as
+    /// long as the vectors it holds (see [`vectors`]).
+    Vector(Option<u16>),
 }
 
 impl ColumnType {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Text,
         Self::Number,
         Self::Boolean,
         Self::DateTime,
         Self::Json,
+        Self::Vector(None),
     ];
 
+    /// The type called `name`; a vector, with no length.
     pub fn parse(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|t| t.name() == name)
+    }
+
+    /// The type called `name`, with a vector's length (`dimensions`), or why there is none: a length is a vector's
+    /// alone, from 1 to [`MAX_DIMENSIONS`].
+    pub fn with_dimensions(name: &str, dimensions: Option<u64>) -> Result<Self, String> {
+        let kind = Self::parse(name).ok_or_else(|| {
+            format!("the type text, number, boolean, datetime, json or vector, not {name:?}")
+        })?;
+        match (kind, dimensions) {
+            (_, None) => Ok(kind),
+            (Self::Vector(_), Some(n)) => u16::try_from(n)
+                .ok()
+                .filter(|n| (1..=MAX_DIMENSIONS).contains(n))
+                .map(|n| Self::Vector(Some(n)))
+                .ok_or_else(|| format!("dimensions: a vector's length, from 1 to {MAX_DIMENSIONS}, not {n}")),
+            (other, Some(_)) => Err(format!(
+                "dimensions: a vector's length; a {} column has none",
+                other.name()
+            )),
+        }
     }
 
     pub const fn name(self) -> &'static str {
@@ -79,6 +106,23 @@ impl ColumnType {
             Self::Boolean => "boolean",
             Self::DateTime => "datetime",
             Self::Json => "json",
+            Self::Vector(_) => "vector",
+        }
+    }
+
+    /// The length a vector column's vectors have, when it says one.
+    pub const fn dimensions(self) -> Option<u16> {
+        match self {
+            Self::Vector(d) => d,
+            _ => None,
+        }
+    }
+
+    /// The type in a few words: `number`, `vector of 1536`.
+    pub fn said(self) -> String {
+        match self {
+            Self::Vector(Some(d)) => format!("vector of {d}"),
+            other => other.name().to_owned(),
         }
     }
 }
@@ -113,13 +157,48 @@ impl Row {
         Value::record(out)
     }
 
-    /// Roughly its size, in bytes as JSON.
+    /// Roughly its size, in bytes as JSON: each number as long as it is written.
     pub fn size(&self) -> usize {
         self.values
             .iter()
-            .map(|(k, v)| k.len() + 4 + v.size())
+            .map(|(k, v)| k.len() + 4 + written(v))
             .sum::<usize>()
             + 64
+    }
+}
+
+/// Roughly how many bytes `value` takes as JSON, as [`Value::size`] says - but a number counts as long as it is
+/// written (`0.0123` is 6), not as the longest a number can be: a vector of 1,536 numbers is the size it is kept at.
+fn written(value: &Value) -> usize {
+    match value {
+        Value::Number(n) => number_length(n),
+        Value::List(items) => items.iter().map(|v| written(v) + 1).sum::<usize>() + 2,
+        Value::Record(fields) => {
+            fields
+                .iter()
+                .map(|(k, v)| k.len() + 4 + written(v))
+                .sum::<usize>()
+                + 2
+        }
+        other => other.size(),
+    }
+}
+
+/// How many characters a number is written with (as [`Value::to_json`] writes it): its digits, a sign, a point, and
+/// the zeros after the point that come before its digits.
+fn number_length(n: &Decimal) -> usize {
+    let n = n.normalize();
+    let digits = n
+        .mantissa()
+        .unsigned_abs()
+        .checked_ilog10()
+        .map_or(1, |d| d as usize + 1);
+    let scale = n.scale() as usize;
+    let sign = usize::from(n.is_sign_negative() && !n.is_zero());
+    sign + match scale {
+        0 => digits,
+        s if s >= digits => s + 2,
+        _ => digits + 1,
     }
 }
 
@@ -289,12 +368,15 @@ pub fn columns_problem(columns: &[Column]) -> Option<String> {
 
 /// `value` as a column of `kind` holds it, or why it cannot be: text from anything; a number from a number or text
 /// that reads as one; true or false from a boolean, `true`/`false`/`yes`/`no`/`1`/`0`; a date-time from a time or
-/// ISO 8601 text (`2026-11-27`, `2026-11-27T09:30:00Z`); JSON as it is. Null, and empty text in a column that is not
-/// text, is empty.
+/// ISO 8601 text (`2026-11-27`, `2026-11-27T09:30:00Z`); JSON as it is; a vector from a list of numbers, or text
+/// holding one (see [`vectors::coerce`]). Null, and empty text in a column that is not text, is empty.
 pub fn coerce(kind: ColumnType, value: &Value) -> Result<Value, String> {
     let blank = matches!(value, Value::Text(t) if t.trim().is_empty());
     if value.is_null() || (blank && !matches!(kind, ColumnType::Text | ColumnType::Json)) {
         return Ok(Value::Null);
+    }
+    if let ColumnType::Vector(dimensions) = kind {
+        return vectors::coerce(dimensions, value);
     }
     let refused = || format!("{} is not {}", value.describe(), article(kind));
     Ok(match (kind, value) {
@@ -333,13 +415,15 @@ fn number(text: &str) -> Option<Decimal> {
         .or_else(|| Decimal::from_scientific(text).ok())
 }
 
-fn article(kind: ColumnType) -> &'static str {
+fn article(kind: ColumnType) -> String {
     match kind {
-        ColumnType::Text => "text",
-        ColumnType::Number => "a number",
-        ColumnType::Boolean => "true or false",
-        ColumnType::DateTime => "a date and time",
-        ColumnType::Json => "JSON",
+        ColumnType::Text => "text".to_owned(),
+        ColumnType::Number => "a number".to_owned(),
+        ColumnType::Boolean => "true or false".to_owned(),
+        ColumnType::DateTime => "a date and time".to_owned(),
+        ColumnType::Json => "JSON".to_owned(),
+        ColumnType::Vector(Some(d)) => format!("a vector of {d} numbers"),
+        ColumnType::Vector(None) => "a vector (a list of numbers)".to_owned(),
     }
 }
 
@@ -417,17 +501,12 @@ pub fn check_changes(table: &TableData, changes: &Changes) -> Result<(), String>
         }
         for (name, value) in row.values.iter() {
             let kind = table.column(name)?;
-            if coerce(kind, value).is_err() {
-                return Err(format!(
-                    "row {}: {name}: {} is not {}",
-                    row.id,
-                    value.describe(),
-                    article(kind)
-                ));
+            if let Err(why) = coerce(kind, value) {
+                return Err(format!("row {}: {name}: {why}", row.id));
             }
         }
     }
-    Ok(())
+    vectors::lengths_agree(table, changes)
 }
 
 /// Whether a workflow's new state is within its limits.

@@ -11,6 +11,7 @@
 //!   invoices: { status: 200, body: { invoices: [] } }
 //! fails:                                            # a step that fails in this case, in these words
 //!   payments: the bank feed timed out
+//!   post: { error: no answer in time, kind: may_have_arrived }   # and its request may have arrived
 //! expect:                                           # left out, or `finishes`: the run ends well
 //!   ends: done                                      # done, skipped or failed
 //!   goal: met                                       # met, missed or not_measured
@@ -25,6 +26,10 @@
 //!     - calls: [{ tool: order_status, args: { id: "1182" } }]
 //!     - says: Order 1182 was sent on Monday.
 //! ```
+//!
+//! A case may play a conversation instead of one input: `conversation` is the messages, each a run in turn, an
+//! `intake` step's record held from one to the next (and its model's recorded answers, in `turns`, used one for each
+//! message it reads). `expect` and `checks` are of the last message's run; an earlier one that fails is said.
 //!
 //! A case lives in a file of a folder beside the workflow's file (`<workflow>.cases/<name>.yaml`) or in the workflow
 //! itself (`cases:`, a list, each with a `name`), where it is versioned with the workflow.
@@ -51,8 +56,19 @@ pub const MAX_CASES: usize = 50;
 pub const MAX_SIZE: usize = 256 * 1024;
 /// The settings a case takes.
 const SETTINGS: &[&str] = &[
-    "name", "input", "answers", "fails", "expect", "checks", "models", "turns", "recorded",
+    "name",
+    "input",
+    "answers",
+    "fails",
+    "expect",
+    "checks",
+    "models",
+    "turns",
+    "recorded",
+    "conversation",
 ];
+/// The most messages a case's conversation plays.
+pub const MAX_CONVERSATION: usize = 50;
 
 /// How a case's run is expected to end.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -92,6 +108,8 @@ pub struct Case {
     pub answers: BTreeMap<String, Json>,
     /// A named step that fails, and why.
     pub fails: BTreeMap<String, String>,
+    /// What a step that fails sent came to, where the case says: not sent, answered, or may have arrived.
+    pub fails_as: BTreeMap<String, crate::delivery::Delivery>,
     pub expect: Expect,
     /// Checks in code on what a step gave - an AI step's answer above all - by the step's name.
     pub checks: Vec<(String, checks::Check)>,
@@ -103,6 +121,8 @@ pub struct Case {
     pub turns: BTreeMap<String, Vec<crate::agent::recorded::Turn>>,
     /// What a kept run recorded for a step each time it ran, in order: a case made from a run ([`replay`]).
     pub recorded: BTreeMap<String, Vec<Json>>,
+    /// A conversation played in place of one input: each message's input, in order ([`crate::intake`]).
+    pub conversation: Vec<Json>,
 }
 
 /// A case's name: letters, digits, `-` and `_`, at most 64.
@@ -151,14 +171,13 @@ impl Case {
             }
         };
         let answers = by_step("answers")?.into_iter().collect();
-        let mut fails = BTreeMap::new();
-        for (step, why) in by_step("fails")? {
-            let why = why
-                .as_str()
-                .map(str::trim)
-                .filter(|w| !w.is_empty())
-                .ok_or_else(|| format!("{at}: fails.{step}: why the step fails, in words"))?;
-            fails.insert(step, why.to_owned());
+        let (mut fails, mut fails_as) = (BTreeMap::new(), BTreeMap::new());
+        for (step, given) in by_step("fails")? {
+            let (why, kind) = failing(&given, &format!("{at}: fails.{step}"))?;
+            if let Some(kind) = kind {
+                fails_as.insert(step.clone(), kind);
+            }
+            fails.insert(step, why);
         }
         let mut checks = Vec::new();
         for (step, check) in by_step("checks")? {
@@ -194,14 +213,30 @@ impl Case {
             })?;
             recorded.insert(step, results.clone());
         }
+        let conversation = match s.get("conversation") {
+            None | Some(Json::Null) => Vec::new(),
+            Some(Json::Array(list)) if !list.is_empty() && list.len() <= MAX_CONVERSATION => list.clone(),
+            Some(_) => {
+                return Err(format!(
+                    "{at}: conversation: the messages it plays, in order - 1 to {MAX_CONVERSATION}, each what starts a run"
+                ));
+            }
+        };
+        if !conversation.is_empty() && s.get("input").is_some_and(|i| !i.is_null()) {
+            return Err(format!(
+                "{at}: input or conversation: a conversation's messages are each a run's input"
+            ));
+        }
         Ok(Self {
             name,
             models,
             turns,
             recorded,
+            conversation,
             input: s.get("input").filter(|v| !v.is_null()).cloned(),
             answers,
             fails,
+            fails_as,
             expect: expect(s.get("expect"), &at)?,
             checks,
         })
@@ -226,6 +261,48 @@ impl Case {
             .chain(self.turns.keys().map(|s| ("turns", s.as_str())))
             .chain(self.recorded.keys().map(|s| ("recorded", s.as_str())))
     }
+}
+
+/// A step a case makes fail: in words (`no answer in time`), or with what its request came to too
+/// (`{error: no answer in time, kind: may_have_arrived}`; `kind: answered` with its `status`).
+fn failing(given: &Json, at: &str) -> Result<(String, Option<crate::delivery::Delivery>), String> {
+    let words = |w: Option<&Json>| {
+        w.and_then(Json::as_str)
+            .map(str::trim)
+            .filter(|w| !w.is_empty())
+            .map(str::to_owned)
+    };
+    if let Some(why) = words(Some(given)) {
+        return Ok((why, None));
+    }
+    let wrong = || {
+        format!(
+            "{at}: why the step fails, in words - or {{error, kind, status}}, kind not_sent, answered (with its \
+             status) or may_have_arrived"
+        )
+    };
+    let fields = given.as_object().ok_or_else(wrong)?;
+    if fields
+        .keys()
+        .any(|k| !matches!(k.as_str(), "error" | "kind" | "status"))
+    {
+        return Err(wrong());
+    }
+    let why = words(fields.get("error")).ok_or_else(wrong)?;
+    let status = match fields.get("status") {
+        None => None,
+        Some(s) => Some(
+            s.as_u64()
+                .and_then(|s| u16::try_from(s).ok())
+                .filter(|s| (100..=599).contains(s))
+                .ok_or_else(wrong)?,
+        ),
+    };
+    let kind = match fields.get("kind").and_then(Json::as_str) {
+        None | Some("failed") => None,
+        Some(k) => Some(crate::delivery::Delivery::of_word(k, status).ok_or_else(wrong)?),
+    };
+    Ok((why, kind))
 }
 
 fn expect(source: Option<&Json>, at: &str) -> Result<Expect, String> {
@@ -366,14 +443,43 @@ pub async fn run_case(workflow: &Workflow, case: &Case, base: &DryRun, sample: O
 }
 
 /// Runs `case` on `workflow` with `effects` as they are - the case's answers already in them, or not - and holds the
-/// run to what the case expects.
+/// run to what the case expects. A conversation's messages but the last run first, in order, on the same effects: one
+/// that fails is said.
 pub async fn run_with(
     workflow: &Workflow,
     case: &Case,
     effects: &dyn crate::run::Effects,
     sample: Option<&Json>,
 ) -> CaseRun {
-    let Some(input) = case.input.as_ref().or(sample) else {
+    let inputs: Vec<&Json> = if case.conversation.is_empty() {
+        case.input.as_ref().or(sample).into_iter().collect()
+    } else {
+        case.conversation.iter().collect()
+    };
+    let event = |input: &Json| Event {
+        value: Value::from_json(input),
+        details: Value::from_json(&serde_json::json!({ "trigger": "test", "case": case.name })),
+    };
+    let mut differed = Vec::new();
+    for (n, input) in inputs.iter().enumerate().take(inputs.len().saturating_sub(1)) {
+        // Boxed: a run's future is large, and a second one held in this one would double it on the caller's stack.
+        let run = Box::pin(crate::run::run(workflow, &event(input), effects))
+            .await
+            .to_json();
+        let text = |name: &str| run.get(name).and_then(Json::as_str);
+        // A message whose run ends at a filter is a conversation going on: only a failed one is said.
+        if let Some(ended) = text("status").filter(|s| *s == "failed") {
+            let why = text("error")
+                .map(|e| format!(" at {}: {e}", text("at").unwrap_or("a step")))
+                .unwrap_or_default();
+            differed.push(format!(
+                "message {} of {}: the run ended {ended}{why}",
+                n + 1,
+                inputs.len()
+            ));
+        }
+    }
+    let Some(input) = inputs.last().copied() else {
         return CaseRun {
             name: case.name.clone(),
             passed: false,
@@ -382,13 +488,8 @@ pub async fn run_with(
             goal: None,
         };
     };
-    let event = Event {
-        value: Value::from_json(input),
-        details: Value::from_json(&serde_json::json!({ "trigger": "test", "case": case.name })),
-    };
-    let record = crate::run::run(workflow, &event, effects).await;
+    let record = crate::run::run(workflow, &event(input), effects).await;
     let run = record.to_json();
-    let mut differed = Vec::new();
     let text = |name: &str| run.get(name).and_then(Json::as_str);
     let ended = text("status").unwrap_or_default();
     if ended != case.expect.ends.word() {

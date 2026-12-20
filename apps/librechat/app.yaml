@@ -1,0 +1,90 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# LibreChat: written by hand from LibreChat's documentation of its Agents API (Beta)
+# (https://www.librechat.ai/docs/features/agents_api, read 2026-12-19 in https://www.librechat.ai/llms-full.txt): an
+# Agent API key as a bearer token, GET /api/agents/v1/models and /models/{model}, POST
+# /api/agents/v1/chat/completions (the OpenAI Chat Completions format, with an agent's id as the model), POST
+# /api/agents/v1/responses and GET /responses/{id} (the Open Responses specification, whose reference at
+# https://www.openresponses.org/reference gives the request's and the answer's fields). The addresses the app had
+# before (/api/ask, /api/convos, /api/messages, /api/models) are the web app's own and are documented nowhere as an
+# API for other programs. The page shows no answer of the two model lists and no refusal's body. Labels and
+# descriptions are our own words.
+format: 2
+app: librechat
+name: LibreChat
+category: ai
+description: "The agents of a LibreChat server of your own, asked from a workflow: a message answered by an agent with its instructions, tools and files, and the agents a key may call."
+docs: "https://www.librechat.ai/docs/features/agents_api"
+base_url_field: url
+sign_in:
+  - id: librechat
+    label: "A LibreChat server and an Agent API key"
+    fields:
+      - { name: url, label: "Your LibreChat server's address, such as https://chat.example.com" }
+      - { name: api_key, label: "An Agent API key (Settings, Data & Privacy, Agent API Keys)", secret: true }
+    headers:
+      Authorization: "Bearer {{ credential.api_key }}"
+# An answer in either format may carry an error: {error: {code, message}}.
+error: >-
+  type(value) == map && has(value.error) && value.error != null
+  ? (type(value.error) == map && has(value.error.message) ? string(value.error.message) : string(value.error))
+  : null
+check: list_agents
+default_action: respond
+actions:
+  respond:
+    label: Ask an agent
+    description: >-
+      A message, or a list of items, answered by one of your LibreChat agents with its instructions, tools and
+      files (the Open Responses format, which LibreChat's documentation prefers for new work). The answer has an
+      id, a status, the output - a list whose message items hold the text in content - and the tokens used.
+    write: true
+    method: POST
+    path: /api/agents/v1/responses
+    timeout: 300
+    inputs:
+      - { name: model, label: "The agent's id (agent_..., under Advanced Settings in the Agent Builder)", required: true }
+      - { name: input, label: "The message", required: true }
+      - { name: previous_response_id, label: "The id of the answer before, to go on from it" }
+    send:
+      model: "{{ input.model }}"
+      input: "{{ input.input }}"
+      previous_response_id: "{{ input.previous_response_id }}"
+    output: { id: text, object: text, created_at: number, completed_at: number, status: text, model: text, output: list, usage: record, error: record }
+  get_response:
+    label: Look up an answer
+    description: "A stored answer of Ask an agent by its id: its status, its output and the tokens used."
+    method: GET
+    path: "/api/agents/v1/responses/{{ input.response_id }}"
+    inputs:
+      - { name: response_id, label: "The answer's id", required: true }
+    output: { id: text, object: text, created_at: number, completed_at: number, status: text, model: text, output: list, usage: record, error: record }
+  chat:
+    label: Ask an agent with a conversation
+    description: >-
+      The messages so far, answered by one of your LibreChat agents (the OpenAI Chat Completions format): the
+      reply is in choices, with the tokens used.
+    write: true
+    method: POST
+    path: /api/agents/v1/chat/completions
+    timeout: 300
+    inputs:
+      - { name: model, label: "The agent's id (agent_..., under Advanced Settings in the Agent Builder)", required: true }
+      - { name: messages, label: "The messages so far, each a record with role (system, user, assistant) and content", required: true, kind: list }
+    send:
+      model: "{{ input.model }}"
+      messages: "{{ input.messages }}"
+      stream: false
+    output: { id: text, object: text, created: number, model: text, choices: list, usage: record }
+  list_agents:
+    label: List the agents this key may call
+    description: "The agents the key can call - those you own or may share, and those whose owner gave you remote access - as LibreChat answers."
+    method: GET
+    path: /api/agents/v1/models
+  get_agent:
+    label: Look up an agent
+    description: "One agent the key can call, by its id, as LibreChat answers."
+    method: GET
+    path: "/api/agents/v1/models/{{ input.model }}"
+    inputs:
+      - { name: model, label: "The agent's id (agent_...)", required: true }

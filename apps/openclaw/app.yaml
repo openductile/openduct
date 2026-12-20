@@ -1,0 +1,88 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# OpenClaw: written by hand from OpenClaw's Gateway documentation, read 2026-12-19: OpenAI-compatible Chat Completions
+# (https://docs.openclaw.ai/gateway/openai-http-api: POST /v1/chat/completions, off until
+# gateway.http.endpoints.chatCompletions.enabled is set, GET /v1/models, the model names that choose an agent, the
+# user field and the x-openclaw-session-key and x-openclaw-model headers, the error object), Tools Invoke
+# (https://docs.openclaw.ai/gateway/tools-invoke-http-api: POST /tools/invoke, its fields and answers) and the Gateway
+# page (https://docs.openclaw.ai/gateway: port 18789, loopback, gateway.auth.token). Labels and descriptions are our
+# own words.
+format: 2
+app: openclaw
+name: OpenClaw
+category: ai
+description: "The agents of your own OpenClaw Gateway: an agent asked in words, with a conversation it remembers, and one of the Gateway's tools run."
+docs: https://docs.openclaw.ai/gateway/openai-http-api
+base_url_field: address
+sign_in:
+  - id: openclaw
+    label: "Your Gateway's address and token"
+    fields:
+      - { name: address, label: "Your OpenClaw Gateway's address, such as http://127.0.0.1:18789" }
+      - { name: token, label: "The Gateway's token or password (gateway.auth.token, or OPENCLAW_GATEWAY_TOKEN)", secret: true }
+    headers: { Authorization: "Bearer {{ credential.token }}" }
+default_action: ask_agent
+check: list_agents
+# A refusal is {error: {message, type}}; a tool's is {ok: false, error: {type, message}}, which may come with 200.
+error: >-
+  status < 400 && !(type(value) == map && has(value.ok) && value.ok == false) ? null
+  : (type(value) == map && has(value.error)
+    ? (type(value.error) == map && has(value.error.message) ? string(value.error.message) : string(value.error))
+    : null)
+actions:
+  list_agents:
+    label: List agents
+    description: "The agents the Gateway offers, by the names a request chooses them with (openclaw/default, openclaw/<agent>). Served when the Gateway's Chat Completions or Responses endpoint is turned on."
+    method: GET
+    path: /v1/models
+    items: value.data
+    output: { id: text, object: text, owned_by: text }
+  ask_agent:
+    label: Ask an agent
+    description: >-
+      Sends an agent a message and gives its answer when the run is done, in the chat completions shape (its words
+      under choices). With a conversation name, the same conversation goes on each time; without one, every request
+      stands alone. It runs the agent with an operator's rights and spends its model's tokens. The Gateway's Chat
+      Completions endpoint must be turned on.
+    write: true
+    method: POST
+    path: /v1/chat/completions
+    timeout: 300
+    inputs:
+      - { name: message, label: "What to ask, in words", required: true }
+      - { name: agent, label: "The agent's id (empty: the default agent)" }
+      - { name: conversation, label: "A name for the conversation, such as conv:issue-42: asked again with it, the agent remembers" }
+      - { name: session_key, label: "A session key of your own, instead of a conversation name" }
+      - { name: model, label: "Another model for this request, such as openai/gpt-5.4 (empty: the agent's own)" }
+    headers:
+      x-openclaw-session-key: "{{ input.session_key }}"
+      x-openclaw-model: "{{ input.model }}"
+    send:
+      model: '{{ If(IsBlank(input.agent), "openclaw/default", "openclaw/" & input.agent) }}'
+      user: "{{ input.conversation }}"
+      messages: [{ role: user, content: "{{ input.message }}" }]
+    output: { id: text, object: text, created: number, model: text, choices: list, usage: record }
+  invoke_tool:
+    label: Run a tool
+    description: >-
+      Runs one of the Gateway's tools by its name, with its arguments, in an agent's session (the main one unless
+      said), and gives what the tool gave. A tool that is not there, or that the Gateway's policy holds back, is
+      refused.
+    write: true
+    method: POST
+    path: /tools/invoke
+    inputs:
+      - { name: tool, label: "The tool's name, such as sessions_list", required: true }
+      - { name: tool_action, label: "The tool's action, for a tool that has several" }
+      - { name: args, label: "The tool's arguments", kind: record }
+      - { name: session_key, label: "The session to run it in (empty: the agent's main session)" }
+      - { name: agent_id, label: "The agent whose session it runs in (not with a session key of another agent)" }
+      - { name: idempotency_key, label: "A key of your own for this call, the same when it is tried again" }
+    send:
+      tool: "{{ input.tool }}"
+      action: "{{ input.tool_action }}"
+      args: "{{ input.args }}"
+      sessionKey: "{{ input.session_key }}"
+      agentId: "{{ input.agent_id }}"
+      idempotencyKey: "{{ input.idempotency_key }}"
+    output: { ok: boolean, result: record }

@@ -119,6 +119,43 @@ fn body_value(d: &Delivery<'_>) -> Value {
     Value::text(text.as_ref())
 }
 
+/// The delivery's body as JSON: its JSON, or a form's fields (none for anything else).
+pub fn body_json(d: &Delivery<'_>) -> Json {
+    if let Ok(json) = serde_json::from_slice::<Json>(d.body) {
+        return json;
+    }
+    if d.content_type.starts_with("application/x-www-form-urlencoded") {
+        return Json::Object(form(&String::from_utf8_lossy(d.body)));
+    }
+    Json::Null
+}
+
+/// Whether a delivery to `trigger`'s address is signed as its app signs (`secret`: its signing secret): what a press
+/// of a button the studio answers itself must be before anything in it is believed ([`crate::messenger_wait`]).
+pub fn verified(
+    trigger: &TriggerDef,
+    secret: Option<&str>,
+    settings: &Json,
+    d: &Delivery<'_>,
+    now_ms: i64,
+) -> Result<(), Refused> {
+    let hook = trigger
+        .hook()
+        .ok_or_else(|| refused(404, "this trigger takes no deliveries"))?;
+    let value = body_value(d);
+    let names = names(d, &trigger.settings_of(settings));
+    let env = Env {
+        value: &value,
+        message: &Value::Null,
+        names: &names,
+    };
+    let secret = secret.ok_or_else(|| refused(401, "the trigger has no signing secret yet"))?;
+    match &hook.signature.token {
+        Some(token) if hook.signature.algorithm == Algorithm::BodyToken => body_token(token, secret, &env),
+        _ => super::signing::signed(hook, secret, d, now_ms, &env),
+    }
+}
+
 fn names(d: &Delivery<'_>, settings: &Json) -> Vec<(String, Value)> {
     let headers: serde_json::Map<String, Json> = d
         .headers
@@ -604,6 +641,15 @@ async fn requests(
         previous = super::answer(app, action, credential, &inputs, &answer, &Value::Null)?.result;
     }
     Ok(previous)
+}
+
+/// What a workflow's app trigger is registered with the app as - what it keeps on registering is kept under, and its
+/// deliveries are told apart by: the workflow's id, or `<id>.<trigger>` for one of several triggers.
+pub fn registered_as(workflow: &str, trigger: Option<&str>) -> String {
+    match trigger {
+        Some(name) => format!("{workflow}.{name}"),
+        None => workflow.to_owned(),
+    }
 }
 
 // messaging

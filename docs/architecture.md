@@ -55,6 +55,7 @@ broken input by the hostile-input tests (`openduct-hostile`).
 | | [`can`](connectors/can.md) | A CAN bus through Linux SocketCAN; classic and CAN FD frames | yes | yes |
 | | [`serial`](connectors/serial.md) | A serial line: RS-232, or RS-485 through an adapter | yes | yes |
 | Robots | [`ros2`](connectors/ros2.md) | ROS 2 topics through rosbridge (protocol 2, JSON over a WebSocket): subscribes, or advertises and publishes | yes | yes |
+| Devices for agents | [`device_connect`](connectors/device_connect.md) | Device Connect over NATS (JSON-RPC 2.0): devices' events and heartbeats; calls to their functions, answered | yes | yes |
 | Messaging and APIs | [`kafka`](connectors/kafka.md) | Another Kafka cluster | yes | yes |
 | | [`http`](connectors/http.md), [`webhook`](connectors/webhook.md) | An HTTP API asked again and again; calls another system makes to OpenDuct | yes | |
 | Databases' changes | [`postgres_cdc`](connectors/postgres_cdc.md), [`mysql_cdc`](connectors/mysql_cdc.md), [`mongodb_cdc`](connectors/mongodb_cdc.md) | Every change to tables or collections, as it is made | yes | |
@@ -107,7 +108,7 @@ new `Store`, with no change to the protocol side.
 | `openduct-value` | The values a message carries: JSON in and out, numbers, times. |
 | `openduct-expr` | CEL expressions with OpenDuct's limits on time, size and depth, and the reader of `{{ }}` formulas into the same tree ([expressions](expressions.md)). |
 | `openduct-pipeline` | Pipeline files: what each message becomes; secrets named as `secret:NAME` ([pipelines](pipelines.md)). |
-| `openduct-connect` | The connectors, each a source, a sink or both: devices (`mqtt` with MQTT 3.1.1 and 5, `opcua`, `modbus`, `bacnet`, `can`, `serial`), robots (`ros2`, through rosbridge), `kafka`, `http`, `webhook`, databases' changes (`postgres_cdc`, `mysql_cdc`, `mongodb_cdc`), business systems (`salesforce`, `servicenow`, `snowflake`), `elasticsearch` and `s3`; and the private-network rule (`reach`) ([where events come from](#where-events-come-from), [connectors](connectors.md)). |
+| `openduct-connect` | The connectors, each a source, a sink or both: devices (`mqtt` with MQTT 3.1.1 and 5, `opcua`, `modbus`, `bacnet`, `can`, `serial`), robots (`ros2`, through rosbridge), devices on Device Connect (`device_connect`, over NATS, with its own NATS client), `kafka`, `http`, `webhook`, databases' changes (`postgres_cdc`, `mysql_cdc`, `mongodb_cdc`), business systems (`salesforce`, `servicenow`, `snowflake`), `elasticsearch` and `s3`; `limits:` on every connector that writes to a device (`device_limits`), and the private-network rule (`reach`) ([where events come from](#where-events-come-from), [connectors](connectors.md)). |
 | `openduct-flow` | Workflows: triggers and steps, read, checked and run; the runner that reads a workflow's topic, each run's journal and history; AI steps and agents, with masking and money caps; kept cases and goals; traces and lineage; and the apps' engine (`app_files`) that runs every [app](apps.md) from its definition. |
 | `openduct-script` | Code steps: built-in JavaScript and Python (pure Rust; Python runs in `openduct-python`), each script in a process with no files, network or credentials; and steps on the machine's own Python and Node.js with their packages (`runtimes/`), kept from OpenDuct's files on Linux ([code steps](studio/code-steps.md)). |
 | `openduct-studio` | The studio's HTTP(S) server and API: accounts, workspaces, roles and API tokens, credentials sealed with the cluster's key, webhooks, forms and chats (also served over A2A), runs and their history, the installation's API, embedding, and the apps' sign-ins ([studio](studio.md)). |
@@ -216,11 +217,13 @@ each ticked five times a second before.
 
 ## Shutdown
 
-On SIGTERM or Ctrl-C, `openduct start` stops the studio first: every workflow lets its runs finish (10 s at most),
-commits how far it got and leaves its group, while the broker still answers. In a cluster the broker then gives each
-partition it leads to a follower (10 s at most), still answering. Then it stops accepting connections and wakes every
-waiting Fetch. It lets requests in flight finish (5 s at most), stops the coordinator and retention tasks, and closes
-the store. That releases the data directory's lock for the next process.
+On SIGTERM or Ctrl-C, `openduct start` stops the studio first: callers waiting for a run's answer are told it is kept
+(202), and every workflow hands its runs over - the steps going end (10 s at most), each run stops before its next step
+with what it did in its journal, to go on there at the next start - then commits how far it got and leaves its group,
+while the broker still answers. In a cluster the broker then gives each partition it leads to a follower (10 s at most),
+still answering. Then it stops accepting connections and wakes every waiting Fetch. It lets requests in flight finish
+(5 s at most), stops the coordinator and retention tasks, and closes the store. That releases the data directory's lock
+for the next process.
 
 ## Rules the code keeps
 

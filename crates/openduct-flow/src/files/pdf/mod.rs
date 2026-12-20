@@ -9,6 +9,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+pub(crate) mod attached; // the files a PDF carries: an e-invoice's XML among them
 mod content;
 mod filters;
 mod fonts;
@@ -240,10 +241,9 @@ impl<'a> Document<'a> {
         }
     }
 
-    /// Each page's dictionary, in order, with the resources it inherits.
-    fn pages(&self) -> Vec<(Object, Object)> {
-        let root = self
-            .trailers
+    /// The document's catalog: the one its trailer names, or the first object that says it is one.
+    fn root(&self) -> Option<Object> {
+        self.trailers
             .iter()
             .rev()
             .find_map(|t| t.get(b"Root").cloned())
@@ -254,7 +254,12 @@ impl<'a> Document<'a> {
                     .values()
                     .find(|h| h.object.get(b"Type").and_then(Object::name) == Some(b"Catalog"))
                     .map(|h| h.object.clone())
-            });
+            })
+    }
+
+    /// Each page's dictionary, in order, with the resources it inherits.
+    fn pages(&self) -> Vec<(Object, Object)> {
+        let root = self.root();
         let mut out = Vec::new();
         let mut seen = HashSet::new();
         if let Some(pages) = root.as_ref().and_then(|r| r.get(b"Pages")) {

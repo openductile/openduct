@@ -453,16 +453,27 @@ async fn a_trigger_whose_credential_is_renamed_goes_on_where_it_was_and_passes_n
     let held = openduct_flow::runner::hold_polls(&workflow.id).await;
     let kept = {
         let mut client = shared.lend().await.unwrap();
-        openduct_flow::runner::carry_seen(&mut client, &workflow.id, &workflow.trigger, &renamed.trigger)
-            .await
+        openduct_flow::runner::carry_seen(
+            &mut client,
+            &workflow.id,
+            None,
+            &workflow.triggers[0].trigger,
+            &renamed.triggers[0].trigger,
+        )
+        .await
     };
     assert_eq!(kept, Ok(true));
     drop(held);
     // Done again, it has nothing more to do: the record already says the new name.
     let mut client = shared.lend().await.unwrap();
-    let again =
-        openduct_flow::runner::carry_seen(&mut client, &workflow.id, &workflow.trigger, &renamed.trigger)
-            .await;
+    let again = openduct_flow::runner::carry_seen(
+        &mut client,
+        &workflow.id,
+        None,
+        &workflow.triggers[0].trigger,
+        &renamed.triggers[0].trigger,
+    )
+    .await;
     assert_eq!(again, Ok(false));
     drop(client);
 

@@ -3,10 +3,11 @@
 
 //! A page as a tree of elements and text, built as a browser builds it from markup that is often not well formed:
 //! elements that never hold others (`<br>`, `<img>`) stay empty; a paragraph, a list item, a table cell or row ends
-//! where the next begins or a block starts (`<p>one<p>two`); a closing tag with nothing open to close is passed over,
-//! and one that closes an element further out closes those inside it too. Nodes are kept in the order they come, so
-//! their numbers are the document's order. Bounded: at most [`MAX_NODES`] nodes and [`MAX_DEPTH`] levels, beyond
-//! which what follows is laid in at the deepest level, or left out.
+//! where the next begins or a block starts (`<p>one<p>two`), and a table's cell with no row open gets one; a closing
+//! tag with nothing open to close is passed over, and one that closes an element further out closes those inside it
+//! too. Nodes are kept in the order they come, so their numbers are the document's order. Bounded: at most
+//! [`MAX_NODES`] nodes and [`MAX_DEPTH`] levels, beyond which what follows is laid in at the deepest level, or left
+//! out.
 
 use super::tokens::{Token, Tokens};
 
@@ -232,6 +233,21 @@ impl Builder {
                 *kept = Some(self.page.nodes.len());
             }
             self.ends_before(&name);
+            // A cell with no row open gets one, as a browser gives it: `<table><td>`, or a cell after a `</tr>`
+            // that a page forgot to start its next row with.
+            if matches!(name.as_str(), "td" | "th")
+                && matches!(
+                    self.name_of(self.current()),
+                    "table" | "thead" | "tbody" | "tfoot"
+                )
+                && let Some(row) = self.add(Data::Element {
+                    name: "tr".to_owned(),
+                    attributes: Vec::new(),
+                })
+                && self.open.len() <= MAX_DEPTH
+            {
+                self.open.push(row);
+            }
         }
         let empty = if self.xml {
             closed
@@ -487,6 +503,19 @@ mod tests {
             shape(&page, 0),
             "#(html(body(p(t),p(t),div(t),ul(li(t),li(t,ul(li(t))),li(t)),table(tr(td(t),td(t)),tr(td(t))),img,br,br,\
              h1(t),h2(t),t)))"
+        );
+    }
+
+    #[test]
+    fn a_cell_with_no_row_open_gets_one_as_in_a_browser() {
+        let page = Page::parse(
+            "<table><td>a<td>b</table><table><tr><td>1</td></tr><th>Memo</th></tr><th>x</th><td>y</td></tr>\
+             <tbody><td>z</tbody></table>",
+            false,
+        );
+        assert_eq!(
+            shape(&page, 0),
+            "#(table(tr(td(t),td(t))),table(tr(td(t)),tr(th(t)),tr(th(t),td(t)),tbody(tr(td(t)))))"
         );
     }
 

@@ -1,0 +1,56 @@
+format: 2
+name: "Order piece: write the stock movements"
+description: >-
+  One piece of "An order in pieces: paid, stocked and confirmed, in one run", which calls it with "Run a workflow":
+  each line of the order becomes a row of your Stock movements table in Airtable - the order, the SKU and the change
+  (minus what was sold) - so stock on hand, a rollup of the movements on your Products table, goes down. It is safe to
+  run again: it first reads the movements already written for the order and writes only the lines that are missing,
+  so a Run again after a failure halfway never takes stock off twice. Airtable that is busy (it allows five requests a
+  second) is asked again after a wait. It answers with how many lines it wrote and how many were there already.
+  Nothing is sent to a model. Needs: an Airtable credential called airtable; a Stock movements table with fields
+  Order, SKU, Change and Reason.
+category: E-commerce
+trigger: manual
+# What a test runs on: what the order workflow gives it.
+sample:
+  order: A-1042
+  lines:
+    - { sku: POT-TERRA-20, name: "Terracotta pot, 20 cm", qty: 12, price: 6.5 }
+    - { sku: SAUCER-20, name: "Saucer, 20 cm", qty: 12, price: 1.9 }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the base (app..., in its address) and the movements table.
+      base: '{{ "appSt0ckM0v3m3nts" }}'
+      table: '{{ "Stock movements" }}'
+  # What an earlier try of this order already wrote.
+  - name: written_before
+    airtable:
+      action: list_records
+      credential: airtable
+      base_id: "{{ steps.settings.base }}"
+      table: "{{ steps.settings.table }}"
+      formula: '{{ "{Order} = ''" & Substitute(value.order, "''", "\''") & "''" }}'
+    retry: { attempts: 3, wait: 30s }
+  - name: missing
+    set:
+      lines: >-
+        {{ Filter(value.lines As l, CountIf(Coalesce(steps.written_before, []) As m, m.fields.SKU = l.sku) = 0) }}
+  - name: written
+    for_each:
+      items: "{{ steps.missing.lines }}"
+      steps:
+        - name: movement
+          airtable:
+            action: add_record
+            credential: airtable
+            base_id: "{{ steps.settings.base }}"
+            table: "{{ steps.settings.table }}"
+            fields: { Order: "{{ value.order }}", SKU: "{{ item.sku }}", Change: "{{ 0 - item.qty }}", Reason: '{{ "Order " & value.order }}' }
+          retry: { attempts: 4, wait: 30s }
+  # What the order workflow reads as steps.stock.result.
+  - name: stocked
+    set:
+      order: "{{ value.order }}"
+      written: "{{ CountRows(steps.missing.lines) }}"
+      there_already: "{{ CountRows(value.lines) - CountRows(steps.missing.lines) }}"

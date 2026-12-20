@@ -1,0 +1,57 @@
+format: 2
+name: "Order pieces: when one fails, tell the team and log it"
+description: >-
+  The one workflow that looks after the failures of "An order in pieces: paid, stocked and confirmed, in one run" and
+  its pieces - or of any workflow that chooses it under When a run fails, also send it to. Each failed run is written
+  to the order_failures data table (when, the workflow, the run, the piece it stopped at, the order and why), the
+  log to look back on, and your orders channel in Slack hears which order stopped where, in plain words, with what to
+  do: fix the cause, then Run again in the workflow's CatchErr, which goes on from the piece that failed - a payment
+  already taken is not taken again. Nothing is sent to a model. Needs: a Slack credential called slack; the data
+  table order_failures (columns at, workflow, run, piece, order and error) is made on the Tables page.
+category: E-commerce
+trigger: failed
+# What a test runs on: the record of the order whose run failed, as it came.
+sample:
+  order: A-1042
+  email: buyer@greenleaf-cafe.example
+  name: Greenleaf Cafe
+  stripe_customer: cus_RkP3q9Lm2
+  payment_method: pm_1QfAz82eZvKYlo2C
+  currency: eur
+  lines:
+    - { sku: POT-TERRA-20, name: "Terracotta pot, 20 cm", qty: 12, price: 6.5 }
+steps:
+  - name: failure
+    set:
+      workflow: '{{ Coalesce(trigger.name, "a workflow") }}'
+      run: '{{ Coalesce(trigger.run, "") }}'
+      piece: '{{ Coalesce(trigger.step, "") }}'
+      error: '{{ Left(Coalesce(trigger.error, "the run failed, saying no more"), 1000) }}'
+      order: '{{ Coalesce(value.order, "") }}'
+      # What was done before the piece that failed, in the order workflow's terms.
+      done_before: >-
+        {{ Switch(Coalesce(trigger.step, ""), "payment", "Nothing was charged.", "stock", "The payment was taken; no
+        stock was written twice.", "confirmation", "The payment was taken and the stock written; the customer has no
+        e-mail yet.", "") }}
+  - name: logged
+    table:
+      name: order_failures
+      action: insert
+      row:
+        at: "{{ Now() }}"
+        workflow: "{{ steps.failure.workflow }}"
+        run: "{{ steps.failure.run }}"
+        piece: "{{ steps.failure.piece }}"
+        order: "{{ steps.failure.order }}"
+        error: "{{ steps.failure.error }}"
+  - name: told
+    slack:
+      action: send
+      credential: slack
+      channel: "#orders"
+      text: >-
+        {{ ":warning: " & If(IsBlank(steps.failure.order), steps.failure.workflow, "Order " & steps.failure.order) &
+        " stopped at " & If(IsBlank(steps.failure.piece), "a step", "the " & steps.failure.piece & " piece") & ": " &
+        Left(steps.failure.error, 300) & Char(10) & steps.failure.done_before & Char(10) &
+        "Fix the cause, then Run again in the workflow's CatchErr: it goes on from this piece. Run " & steps.failure.run }}
+    retry: { attempts: 3, wait: 15s }

@@ -8,7 +8,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { useState } from "react";
-import { FormFields, FormPreview, FormStepBody, FormTriggerSettings, WaitBody, WaitingRuns, type FormField } from "./FormBuilder";
+import { FormFields, FormPreview, FormStepBody, FormTriggerSettings, WaitBody, WaitingRuns, choicesOf, choicesText, type FormField } from "./FormBuilder";
 import { summaryOf, triggerSummary } from "./flow/look";
 
 afterEach(() => {
@@ -113,6 +113,25 @@ describe("the steps that wait", () => {
     expect(seen.at(-1)).toEqual({ title: "Deploy?", approvers: "{{ settings.approvers }}" });
     fireEvent.change(box, { target: { value: "" } });
     expect(seen.at(-1)).toEqual({ title: "Deploy?" });
+  });
+
+  it("an approval's own choices and what it is about are set in its window, and shown in its preview", () => {
+    const seen: unknown[] = [];
+    render(
+      <Holding start={{ title: "Post this video?" } as unknown} seen={seen}>
+        {(body, set) => <FormStepBody kind="approval" fields={body as Record<string, unknown>} setBody={set} />}
+      </Holding>,
+    );
+    fireEvent.change(screen.getByLabelText(/Its own choices/), { target: { value: "Post it, Change*, Drop" } });
+    expect(seen.at(-1)).toEqual({ title: "Post this video?", choices: ["Post it", { name: "Change", comment: "required" }, "Drop"] });
+    // Its own choices take the place of approve and reject, in the window and on the page.
+    expect(screen.queryByLabelText(/Approve button/)).toBeNull();
+    expect(screen.getByRole("button", { name: "Change" })).toBeTruthy();
+    expect(screen.getByText("Comment (optional)")).toBeTruthy();
+    fireEvent.change(screen.getByLabelText(/What it is about/), { target: { value: "version {{ steps.render.version }}" } });
+    expect((seen.at(-1) as Record<string, unknown>).about).toBe("version {{ steps.render.version }}");
+    expect(choicesText([{ name: "Drop", comment: false }])).toBeUndefined();
+    expect(choicesOf("")).toBeUndefined();
   });
 
   it("a wait is a while, a time or a call to its address", () => {

@@ -1,0 +1,125 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Langflow: written by hand from Langflow's own documentation (https://docs.langflow.org, its source
+# langflow-ai/langflow docs/docs/API-Reference, read 2026-12-19): Get started with the Langflow API (the x-api-key
+# header, http://localhost:7860, GET /health_check, GET /api/v1/version), Flow trigger endpoints
+# (POST /api/v1/run/$FLOW_ID, its parameters and its answer), Flow management endpoints (GET /api/v1/flows/,
+# GET /api/v1/flows/$FLOW_ID) and Files endpoints (POST /api/v2/files as a form, GET /api/v2/files,
+# DELETE /api/v2/files/$FILE_ID, a file's path passed to a flow in tweaks). That GET /api/v1/flows/ with
+# get_all=true answers a plain list, and a refusal's {detail}, are from its code
+# (src/backend/base/langflow/api/v1/flows.py). Labels are our own words.
+format: 2
+app: langflow
+name: Langflow
+category: ai
+description: "The flows built in your Langflow: one run with an input and its answer read, the flows listed, and files uploaded for a flow to read."
+docs: "https://docs.langflow.org/api-reference-api-examples"
+base_url_field: url
+sign_in:
+  - id: langflow
+    label: "A Langflow API key"
+    fields:
+      - { name: url, label: "Your Langflow's address, such as http://localhost:7860" }
+      - { name: api_key, label: "A Langflow API key (sk-...), from Settings > Langflow API Keys", secret: true }
+    headers: { x-api-key: "{{ credential.api_key }}" }
+# Langflow's refusals: {detail: "..."}, or {detail: [{msg}]} for a request it cannot read.
+error: >-
+  status >= 400 && type(value) == map && 'detail' in value
+  ? (type(value.detail) == string ? value.detail
+    : (type(value.detail) == list && size(value.detail) > 0 && type(value.detail[0]) == map && 'msg' in value.detail[0] ? string(value.detail[0].msg)
+    : (type(value.detail) == map && 'message' in value.detail ? string(value.detail.message) : 'Langflow refused it')))
+  : null
+check: list_files
+default_action: run_flow
+actions:
+  run_flow:
+    label: Run a flow
+    description: >-
+      A flow run with an input, by its id or name. The answer holds the session and the flow's outputs: for a chat
+      flow, the reply's text is at outputs[0].outputs[0].results.message.text. Tweaks change a component's settings
+      for this run alone - an uploaded file's path, for one.
+    write: true
+    method: POST
+    path: "/api/v1/run/{{ input.flow_id }}"
+    query: { stream: "false" }
+    timeout: 300
+    inputs:
+      - &flow_id { name: flow_id, label: "The flow's id (or its endpoint name)", required: true }
+      - { name: input_value, label: "The input: the message or text the flow starts from" }
+      - { name: session_id, label: "A conversation's id, for the flow to remember what was said under it" }
+      - { name: input_type, label: "chat (when empty) or text" }
+      - { name: output_type, label: "chat (when empty), any or debug" }
+      - { name: output_component, label: "The component whose output to give, when the flow has several" }
+      - { name: tweaks, label: "Settings to change for this run: a record of component ids, each a record of settings", kind: record }
+    send:
+      input_value: "{{ input.input_value }}"
+      session_id: "{{ input.session_id }}"
+      input_type: '{{ Coalesce(input.input_type, "chat") }}'
+      output_type: '{{ Coalesce(input.output_type, "chat") }}'
+      output_component: "{{ input.output_component }}"
+      tweaks: "{{ input.tweaks }}"
+    output: { session_id: text, outputs: list }
+  list_flows:
+    label: List flows
+    description: "The flows in your Langflow, each with its id, name, description and endpoint name; one project's, when you name it. Langflow's sample flows are left out."
+    method: GET
+    path: /api/v1/flows/
+    inputs:
+      - { name: project_id, label: "Only the flows of this project, by its id" }
+    query:
+      remove_example_flows: "true"
+      components_only: "false"
+      get_all: "true"
+      header_flows: "false"
+      project_id: "{{ input.project_id }}"
+    items: "type(value) == list ? value : value.items"
+    max_pages: 1
+    output: { id: text, name: text, description: text, endpoint_name: text, is_component: boolean, updated_at: text, webhook: boolean, tags: list, locked: boolean, user_id: text, project_id: text }
+  get_flow:
+    label: Get a flow
+    description: "One flow by its id: its name, description and its components (data.nodes), where a component's id for tweaks is found."
+    method: GET
+    path: "/api/v1/flows/{{ input.flow_id }}"
+    inputs: [*flow_id]
+    output: { name: text, description: text, icon: text, data: record }
+  upload_file:
+    label: Upload a file
+    description: "A file of the run uploaded to your Langflow account. Its path is what a flow's Read File component takes: pass it in Run a flow's tweaks."
+    write: true
+    method: POST
+    path: /api/v2/files
+    body: multipart
+    timeout: 120
+    inputs:
+      - { name: file, label: "The file (a run's file, from an earlier step)", required: true, kind: record }
+    send: { file: "{{ input.file }}" }
+    output: { id: text, name: text, path: text, size: number, provider: text }
+  list_files:
+    label: List files
+    description: "The files uploaded to your Langflow account, each with its id, name, path and size."
+    method: GET
+    path: /api/v2/files
+    items: value
+    max_pages: 1
+    output: { id: text, name: text, path: text, size: number, provider: text }
+  delete_file:
+    label: Delete a file
+    description: "One uploaded file deleted, by its id."
+    write: true
+    method: DELETE
+    path: "/api/v2/files/{{ input.file_id }}"
+    inputs:
+      - { name: file_id, label: "The file's id, as Upload a file or List files gives it", required: true }
+    output: { message: text }
+  version:
+    label: Langflow's version
+    description: "The version of Langflow the server runs."
+    method: GET
+    path: /api/v1/version
+    output: { version: text, main_version: text, package: text }
+  health_check:
+    label: Is Langflow up
+    description: "Whether Langflow, its chat service and its database are up."
+    method: GET
+    path: /health_check
+    output: { status: text, chat: text, db: text }

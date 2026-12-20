@@ -188,7 +188,8 @@ fn incoming_of(body: &Value) -> Result<Vec<Incoming>, Answer> {
     Ok(out)
 }
 
-/// `POST /api/cicd/push`: `{workflows: [{file, definition, on}], activate, prune, dry_run}`.
+/// `POST /api/cicd/push`: `{workflows: [{file, definition, on}], activate, prune, dry_run, draft}`. With `draft`, every
+/// workflow is saved switched off and one that runs is refused; it takes neither `activate` nor `prune`.
 pub(crate) async fn push(state: &State, call: &Call) -> Answer {
     let flag = |name: &str| call.body.get(name).and_then(Value::as_bool).unwrap_or(false);
     let dry_run = flag("dry_run");
@@ -200,10 +201,19 @@ pub(crate) async fn push(state: &State, call: &Call) -> Answer {
         Ok(i) => i,
         Err(answer) => return answer,
     };
+    let draft = flag("draft");
+    if draft && (flag("activate") || flag("prune")) {
+        return problem(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "draft: a draft push turns no workflow on (activate) or off (prune)",
+        );
+    }
     let options = Options {
         activate: flag("activate"),
         prune: flag("prune"),
         scopes: scopes_of(state, &access).await,
+        draft,
+        workspace: access.workspace.id.clone(), // policies
     };
     let source = Source {
         kind: "push",
@@ -255,8 +265,12 @@ pub(crate) async fn plan_and_apply(
     if let Err(refusal) = crate::cases::before_push(state, &access.workspace.id, &here, &planned).await {
         return (StatusCode::UNPROCESSABLE_ENTITY, refusal.body());
     }
+    let mut warned = warnings(&planned);
+    // The send guard: production accounts held by a development or test workspace, whose steps it refuses.
+    let environment = state.cicd.delivery(&access.workspace.id).await.environment;
+    warned.extend(crate::testing::api::warnings(state, &access.workspace.id, environment.as_deref()).await);
     let shown = json!({
-        "workflows": planned, "summary": summary(&planned), "dry_run": dry_run, "warnings": warnings(&planned),
+        "workflows": planned, "summary": summary(&planned), "dry_run": dry_run, "warnings": warned,
     });
     if dry_run {
         return (StatusCode::OK, shown);

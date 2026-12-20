@@ -5,8 +5,9 @@
 
 import { call } from "./api";
 
-export type ColumnType = "text" | "number" | "boolean" | "datetime" | "json";
-export type TableColumn = { name: string; type: ColumnType };
+export type ColumnType = "text" | "number" | "boolean" | "datetime" | "json" | "vector";
+/** A column: a vector's `dimensions` is the length of its vectors, when it says one. */
+export type TableColumn = { name: string; type: ColumnType; dimensions?: number };
 export type TableSummary = { id: string; name: string; columns: TableColumn[]; rows: number; bytes: number; created: number; updated: number };
 export type TableLimits = {
   tables: number;

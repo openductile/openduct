@@ -1,0 +1,134 @@
+format: 2
+name: A short promo video of each new Shopify product, made from its photo by Runway
+description: >-
+  When a product is added to your Shopify store as active, its first photo becomes a five-second video clip: Runway
+  starts from the photo as the first frame and moves the camera around the product - a slow push in, a turn, light
+  moving across it - as a model describes from the product's title, type and text. The clip is saved in a Google
+  Drive folder, tall for Reels, TikTok and Shorts or wide for your site (you choose once), and your team gets a
+  message in Slack with the product, the clip and its link, ready to post. Products added as drafts or without a photo
+  are passed by. Only the product's title, type, tags and description go to the model; the photo goes to Runway. Needs:
+  a Shopify credential called shopify (products, read), an AI credential called model, a Runway credential called
+  runway (an API key; clips spend Runway credits), a Google Drive credential called google_drive, and a Slack
+  credential called slack.
+category: E-commerce
+trigger:
+  shopify: { when: new_product, credential: shopify }
+# What a test runs on: a product as Shopify sends it when it is added.
+sample:
+  id: 8123456789
+  title: Arc floor lamp, brass
+  handle: arc-floor-lamp-brass
+  body_html: "<p>A brass arc lamp that reaches over the sofa.</p><ul><li>1.9 m tall</li><li>Warm LED bulb included</li></ul>"
+  vendor: Lumen Lamps
+  product_type: Floor lamps
+  status: active
+  tags: "brass, living room"
+  images:
+    - { id: 41234567890, alt: "A brass arc floor lamp beside a grey sofa", position: 1, src: "https://cdn.shopify.example/s/files/1/arc-lamp-brass.jpg" }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: tall (720:1280) or wide (1280:720), how many seconds (2 to 10), the look you want,
+      # your store's address, the Drive folder the clips go in (its id) and the Slack channel.
+      ratio: '{{ "720:1280" }}'
+      seconds: '{{ 5 }}'
+      look: '{{ "clean studio product video, soft natural light, slow and smooth camera, no text, no people" }}'
+      store_url: '{{ "https://www.shop.example" }}'
+      folder_id: '{{ "1AbCdEfPromoClips000000000" }}'
+      channel: '{{ "#marketing" }}'
+  - where: '{{ And(Lower(Coalesce(value.status, "active")) = "active", CountRows(Coalesce(value.images, [])) > 0) }}'
+  - name: product
+    set:
+      photo: "{{ First(value.images).src }}"
+      text: >-
+        {{ Left(Trim(regex_replace(regex_replace(Coalesce(value.body_html, ""), "<[^>]*>", " "), "\s+", " ")), 600) }}
+      link: '{{ steps.settings.store_url & "/products/" & value.handle }}'
+      file_name: '{{ Coalesce(value.handle, Text(value.id)) & "-promo.mp4" }}'
+  - where: '{{ StartsWith(steps.product.photo, "https://") }}'
+  - name: motion
+    ai:
+      credential: model
+      system: >-
+        You write the prompt for an image-to-video model that animates one product photo. Describe only how the camera
+        moves and how the light and the scene change over a few seconds, keeping the product exactly as it is in the
+        photo: no new objects, no text, no logos, no people, no change to its shape or colour. One paragraph, under 500
+        characters. Answer with the prompt alone.
+      prompt: >-
+        {{ "Product: " & value.title & ". Type: " & Coalesce(value.product_type, "") & ". Tags: " & Coalesce(value.tags, "") &
+           "." & Char(10) & "About it: " & steps.product.text & Char(10) & "The look wanted: " & steps.settings.look }}
+      max_tokens: 300
+    retry: { attempts: 2, wait: 30s }
+    # A clip with the look alone is better than none.
+    on_error: continue
+  - name: prompt
+    set:
+      text: >-
+        {{ Left(If(Len(Trim(Coalesce(steps.motion.text, "-"))) > 40, Trim(steps.motion.text), "A slow push in on the product, then a gentle turn as soft light moves across it. " & steps.settings.look), 1000) }}
+  - name: started
+    runway:
+      action: image_to_video
+      credential: runway
+      prompt_image: "{{ steps.product.photo }}"
+      prompt_text: "{{ steps.prompt.text }}"
+      ratio: "{{ steps.settings.ratio }}"
+      duration: "{{ steps.settings.seconds }}"
+    retry: { attempts: 3, wait: 30s }
+  # A clip takes a minute or two: look every 30 seconds, for up to ten minutes.
+  - name: checks
+    for_each:
+      items: "{{ Sequence(20) }}"
+      steps:
+        - name: pause
+          wait: 30s
+        - name: task
+          runway: { action: get_task, credential: runway, task_id: "{{ steps.started.id }}" }
+          retry: { attempts: 3, wait: 15s }
+        - name: finished
+          if:
+            when: '{{ steps.task.status in ["SUCCEEDED", "FAILED", "CANCELLED"] }}'
+            then:
+              - stop: {}
+  - name: final
+    runway: { action: get_task, credential: runway, task_id: "{{ steps.started.id }}" }
+    retry: { attempts: 3, wait: 15s }
+  - name: made
+    if:
+      when: '{{ And(steps.final.status = "SUCCEEDED", CountRows(Coalesce(steps.final.output, [])) > 0) }}'
+      then:
+        - name: download
+          http:
+            url: "{{ First(steps.final.output) }}"
+            response: file
+            timeout: 2m
+            fail_on_status: true
+            # What a test reads instead of the video.
+            sample: "MP4 video"
+          retry: { attempts: 3, wait: 30s }
+        - name: saved
+          google_drive:
+            action: upload_file
+            credential: google_drive
+            file: "{{ steps.download.body }}"
+            name: "{{ steps.product.file_name }}"
+            folder_id: "{{ steps.settings.folder_id }}"
+          retry: { attempts: 3, wait: 30s }
+        - name: tell
+          slack:
+            action: send
+            credential: slack
+            channel: "{{ steps.settings.channel }}"
+            text: >-
+              {{ "A promo clip for the new product *" & value.title & "* is ready: " & steps.saved.webViewLink & Char(10) &
+                 "The product page: " & steps.product.link & Char(10) & "How it moves: " & steps.prompt.text }}
+          retry: { attempts: 3, wait: 30s }
+      else:
+        - name: tell_failed
+          slack:
+            action: send
+            credential: slack
+            channel: "{{ steps.settings.channel }}"
+            text: >-
+              {{ "No promo clip for *" & value.title & "*: Runway " &
+                 If(steps.final.status = "FAILED", "could not make it (" & Coalesce(steps.final.failure, "no reason given") & ").",
+                   "was not finished after ten minutes (" & Coalesce(steps.final.status, "no answer") & ").") }}
+          retry: { attempts: 3, wait: 30s }

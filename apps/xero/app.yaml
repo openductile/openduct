@@ -18,11 +18,27 @@ sign_in:
       client_auth: basic
       # The organisation the person chose: the first Xero gives for this connection.
       after_connect: { url: "https://api.xero.com/connections", keep: { tenant_id: "value[0].tenantId" } }
-    headers:
+    headers: &signed
       Authorization: "Bearer {{ credential.access_token }}"
       Xero-Tenant-Id: "{{ credential.tenant_id }}"
       Accept: application/json
+  # The same, and files attached to invoices and bills (Attach a file).
+  - id: xero_files
+    label: Sign in with Xero, to attach files too
+    oauth2:
+      authorize: https://login.xero.com/identity/connect/authorize
+      token: https://identity.xero.com/connect/token
+      scopes: [offline_access, accounting.contacts, accounting.transactions, accounting.attachments]
+      client_auth: basic
+      after_connect: { url: "https://api.xero.com/connections", keep: { tenant_id: "value[0].tenantId" } }
+    headers: *signed
 error: "value.Elements[0].ValidationErrors[0].Message == null ? (value.Detail == null ? value.Message : value.Detail) : value.Elements[0].ValidationErrors[0].Message"
+# The service does a request of the same key once (POST, PUT and PATCH take one, kept 6 minutes; OpenDuct's key
+# goes on a POST).
+idempotency_key:
+  header: Idempotency-Key
+  docs: https://developer.xero.com/documentation/guides/idempotent-requests/idempotency/
+  actions: [add_contact, create_invoice]
 actions:
   add_contact:
     label: Add a contact
@@ -121,6 +137,22 @@ actions:
           Status: '{{ If(IsBlank(input.status), "DRAFT", input.status) }}'
     result: value.Invoices[0]
     output: { InvoiceID: text, InvoiceNumber: text, Type: text, Status: text, Total: number, AmountDue: number, CurrencyCode: text, Contact: record }
+  attach_file:
+    label: Attach a file to an invoice or a bill
+    description: >-
+      A run's file - the supplier's e-invoice, its PDF, a scan - attached to an invoice or a bill, under the name given
+      (the file's own by default). Needs the sign-in that attaches files too.
+    write: true
+    method: PUT
+    path: '/Invoices/{{ input.invoice_id }}/Attachments/{{ regex_replace(If(IsBlank(input.name), input.file.name, input.name), "[^A-Za-z0-9._-]+", "-") }}'
+    body: raw
+    inputs:
+      - { name: invoice_id, label: "The invoice's or bill's id (InvoiceID)", required: true }
+      - { name: file, label: "The file (a run's, from an earlier step)", required: true, kind: record }
+      - { name: name, label: "Its name in Xero, such as invoice.pdf (the file's own by default)" }
+    send: "{{ input.file }}"
+    result: value.Attachments[0]
+    output: { AttachmentID: text, FileName: text, Url: text, MimeType: text, ContentLength: number }
   add_payment:
     label: Record a payment against an invoice
     description: >-

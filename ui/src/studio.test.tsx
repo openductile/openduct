@@ -571,47 +571,6 @@ describe("workspaces", () => {
   });
 });
 
-describe("pipelines", () => {
-  const pipe = {
-    id: "p1",
-    name: "orders-clean",
-    active: false,
-    updated: 1,
-    source: "name: orders-clean\nfrom:\n  topic: orders\nto:\n  topic: orders-clean\n",
-    from: "orders",
-    to: "orders-clean",
-    error_topic: null,
-    running: false,
-    since: null,
-    read: 0,
-    written: 0,
-    set_aside: 0,
-    error: null,
-  };
-
-  it("lists a workspace's pipelines, checks a file as it is written, tries it, and turns it on", async () => {
-    history.replaceState(null, "", "/pipelines");
-    const sent = stand_in({
-      "GET /api/status": { body: { setup: false } },
-      "GET /api/session": { body: session },
-      "GET /api/overview": { body: { workspaces: [] } },
-      "GET /api/pipelines": { body: { pipelines: [pipe] } },
-      "POST /api/pipelines/check": { body: { ok: true, name: "orders-clean", from: "orders", to: "orders-clean", error_topic: null } },
-      "POST /api/pipelines/test": { body: { lines: [{ key: "A-1", value: { total: 10 } }, { line: 3, error: "map.total: a number" }] } },
-      "POST /api/pipelines/p1/active": { body: { ...pipe, active: true, running: true, since: 1 } },
-    });
-    render(<App />);
-    expect((await screen.findAllByText("orders-clean")).length).toBeGreaterThan(0);
-    expect(await screen.findByText("✓ reads orders, writes orders-clean")).toBeTruthy();
-    fireEvent.click(screen.getByText("Test"));
-    expect(await screen.findByText("A-1")).toBeTruthy();
-    expect(screen.getByText(/map.total: a number/)).toBeTruthy();
-    fireEvent.click(screen.getByLabelText("Turn on"));
-    await waitFor(() => expect(sent.some((x) => x.route === "POST /api/pipelines/p1/active")).toBe(true));
-    expect(sent.find((x) => x.route === "POST /api/pipelines/p1/active")?.body).toEqual({ active: true });
-  });
-});
-
 describe("apps", () => {
   const shop = {
     id: "shop",
@@ -866,7 +825,7 @@ describe("the canvas", () => {
     fireEvent.click(screen.getByText("Run all 1 again from the start"));
     expect(await screen.findByText("1 queued to run again from the start: see Runs.")).toBeTruthy();
     const asked = sent.filter((s) => s.route === "POST /api/workflows/big-orders/failed/run").map((s) => s.body);
-    expect(asked).toEqual([{ from: "failed_step" }, { from: "start" }]);
+    expect(asked).toEqual([{ from: "failed_step", confirm_may_send_twice: false }, { from: "start", confirm_may_send_twice: false }]);
   });
 
   it("draws the workflow, and adds a step where it is asked for, found in the search window", async () => {

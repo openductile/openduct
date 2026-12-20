@@ -1,0 +1,203 @@
+format: 2
+name: An SEO article for a keyword, planned from the top results, approved, then researched
+description: >-
+  An article that ranks has to cover what the pages already ranking for its keyword cover, and every fact in it has
+  to stand up - and drafting one by hand from a keyword takes a day. Add a keyword to the Articles table in Airtable
+  (one of the ideas the long-tail keyword template found, or your own), and Google's top results for it are read
+  with DataForSEO: their titles, and each page's headings. The headings that come up on more than one page become the
+  subtopics; a model writes a content plan from them - a title, the angle, the outline, the questions to answer -
+  and your editor is asked by e-mail to approve it, with a comment if they like. Only an approved plan goes on:
+  Perplexity researches the outline on the web with numbered sources, a model writes the article from the plan and
+  that research alone, citing a source for each fact, and the draft is saved as a Google Doc with its sources listed
+  at the end. The keyword's row says each stage - Planning, Waiting for approval, Writing, Draft ready, or Plan
+  rejected with the editor's comment - and links the document. What reaches Perplexity and the model: the keyword,
+  the top pages' titles and headings, the editor's comment and the public research; no person's data. Needs: an
+  Airtable credential called airtable (an Articles table with Keyword, Status, Plan, Document and Comment), a
+  DataForSEO credential called dataforseo, a Perplexity credential called perplexity, an AI credential called model,
+  a mail server credential called mail for the approval, and a Google Docs credential called google-docs.
+category: Marketing
+trigger:
+  airtable: { when: new_record, credential: airtable, base_id: appR4nkS33dK3yw0d, table: Articles }
+# What a test runs on: a record as the trigger gives it.
+sample:
+  id: recArt1cl3Gl4z3d1
+  createdTime: "2026-12-13T10:02:00.000Z"
+  fields:
+    Keyword: how to repot a plant in a glazed pot
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the base and table, where and in what language Google is read, how many top pages
+      # are read, and who approves the plan.
+      base: '{{ "appR4nkS33dK3yw0d" }}'
+      table: '{{ "Articles" }}'
+      location: 2840
+      language: '{{ "en" }}'
+      pages: 6
+      editor: '{{ "editor@pots.example" }}'
+  - name: keyword
+    set:
+      text: '{{ Trim(Coalesce(value.fields.Keyword, "")) }}'
+  - name: something_to_write
+    where: "{{ And(Not(IsBlank(steps.keyword.text)), IsBlank(value.fields.Status)) }}"
+  - name: planning
+    airtable:
+      action: update_record
+      credential: airtable
+      base_id: "{{ steps.settings.base }}"
+      table: "{{ steps.settings.table }}"
+      record_id: "{{ value.id }}"
+      fields: { Status: Planning }
+    retry: { attempts: 3, wait: 30s }
+  - name: results
+    dataforseo:
+      action: google_search
+      credential: dataforseo
+      keyword: "{{ steps.keyword.text }}"
+      location_code: "{{ steps.settings.location }}"
+      language_code: "{{ steps.settings.language }}"
+      depth: 10
+    retry: { attempts: 3, wait: 1m }
+  - name: top
+    set:
+      pages: >-
+        {{ FirstN(Filter(Coalesce(steps.results, []) As r, And(r.type = "organic", Not(IsBlank(r.url)))), steps.settings.pages) }}
+  - name: read
+    for_each:
+      items: "{{ steps.top.pages }}"
+      at_once: 3
+      steps:
+        - name: page
+          dataforseo: { action: check_page, credential: dataforseo, url: "{{ item.url }}" }
+          retry: { attempts: 2, wait: 30s }
+          on_error: continue
+  - name: headings
+    set:
+      # Each page's second- and third-level headings, the same however they are spaced or capitalised.
+      each_page: >-
+        {{ ForAll(Coalesce(steps.read, []) As p, Distinct(ForAll(Filter(Flatten([Coalesce(p.page.meta.htags.h2, []),
+        Coalesce(p.page.meta.htags.h3, [])]) As h, Len(Trim(h)) >= 4) As h, Trim(RegexReplace(Lower(h), "[^\p{L}\p{N}?]+", " "))), Value)) }}
+  - name: subtopics
+    set:
+      # A heading on two pages or more is a subtopic the article should cover, the most common first.
+      common: >-
+        {{ FirstN(ForAll(SortByColumns(Filter(ForAll(GroupBy(ForAll(Flatten(steps.headings.each_page) As h, {heading: h}),
+        "heading", "Same") As g, {heading: g.heading, pages: CountRows(g.Same)}) As s, s.pages >= 2), "pages", "desc") As s,
+        s.heading & " (" & s.pages & " pages)"), 25) }}
+  - name: plan
+    ai:
+      credential: model
+      max_tokens: 2000
+      system: >-
+        You plan articles that answer a search well. Cover what the pages ranking now cover, in a clearer order, and
+        add what they leave out only when the reader needs it. Do not write the article.
+      prompt: >-
+        {{ "Keyword: " & steps.keyword.text & Char(10) & Char(10) & "Titles of the top results:" & Char(10) &
+        Concat(steps.top.pages, "- " & title, Char(10)) & Char(10) & Char(10) & "Headings found on two pages or more:" &
+        Char(10) & Concat(steps.subtopics.common, "- " & Value, Char(10)) }}
+      schema:
+        type: object
+        properties:
+          title: { type: string, maxLength: 70 }
+          angle: { type: string }
+          outline:
+            type: array
+            minItems: 3
+            items:
+              type: object
+              properties: { heading: { type: string }, points: { type: array, items: { type: string } } }
+              required: [heading, points]
+          questions: { type: array, items: { type: string } }
+        required: [title, angle, outline, questions]
+    retry: { attempts: 2, wait: 30s }
+  - name: plan_text
+    set:
+      text: >-
+        {{ steps.plan.json.title & Char(10) & steps.plan.json.angle & Char(10) & Char(10) & Concat(steps.plan.json.outline,
+        "## " & heading & Char(10) & Concat(points, "- " & Value, Char(10)), Char(10) & Char(10)) & Char(10) & Char(10) &
+        "Questions to answer:" & Char(10) & Concat(steps.plan.json.questions, "- " & Value, Char(10)) }}
+  - name: waiting
+    airtable:
+      action: update_record
+      credential: airtable
+      base_id: "{{ steps.settings.base }}"
+      table: "{{ steps.settings.table }}"
+      record_id: "{{ value.id }}"
+      fields: { Status: Waiting for approval, Plan: "{{ steps.plan_text.text }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: decide
+    approval:
+      title: '{{ "Article plan for: " & steps.keyword.text }}'
+      description: "{{ steps.plan_text.text }}"
+      comment: true
+      via: { app: email, credential: mail, to: "{{ steps.settings.editor }}", subject: '{{ "Approve the plan: " & steps.plan.json.title }}' }
+      timeout: 7d
+      on_timeout: continue
+  - name: approved
+    if:
+      when: "{{ Not(steps.decide.approved) }}"
+      then:
+        - name: rejected
+          airtable:
+            action: update_record
+            credential: airtable
+            base_id: "{{ steps.settings.base }}"
+            table: "{{ steps.settings.table }}"
+            record_id: "{{ value.id }}"
+            fields:
+              Status: '{{ If(steps.decide.decision = "timed_out", "Plan not answered", "Plan rejected") }}'
+              Comment: "{{ steps.decide.comment }}"
+          retry: { attempts: 3, wait: 30s }
+        - stop: {}
+  - name: writing
+    airtable:
+      action: update_record
+      credential: airtable
+      base_id: "{{ steps.settings.base }}"
+      table: "{{ steps.settings.table }}"
+      record_id: "{{ value.id }}"
+      fields: { Status: Writing, Comment: "{{ steps.decide.comment }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: research
+    perplexity:
+      action: research
+      credential: perplexity
+      effort: medium
+      question: >-
+        {{ "Research for an article on """ & steps.keyword.text & """. Give the facts, figures and steps a reader needs
+        for each part:" & Char(10) & Concat(steps.plan.json.outline, "- " & heading & ": " & Concat(points, Value, "; "), Char(10)) }}
+      instructions: Prefer the original source of each fact. Mark every fact with its source. Say what you could not find.
+    retry: { attempts: 2, wait: 1m }
+  - name: article
+    ai:
+      credential: model
+      max_tokens: 8000
+      system: >-
+        You write a helpful article from an approved plan and the research you are given. Every fact, figure or claim
+        comes from the research and carries its mark, such as [web:2]. Add nothing the research does not hold; where it
+        is thin, say less. Follow the plan's headings. Write in plain Markdown, without a list of sources at the end.
+      prompt: >-
+        {{ "Plan:" & Char(10) & steps.plan_text.text & Char(10) & Char(10) & "The editor's comment: " &
+        Coalesce(steps.decide.comment, "none") & Char(10) & Char(10) & "Research:" & Char(10) & steps.research.answer }}
+    retry: { attempts: 2, wait: 30s }
+  - name: draft
+    google_docs: { action: make_document, credential: google-docs, title: '{{ steps.plan.json.title & " (draft)" }}' }
+    retry: { attempts: 3, wait: 30s }
+  - name: written
+    google_docs:
+      action: add_text
+      credential: google-docs
+      document: "{{ steps.draft.id }}"
+      text: >-
+        {{ steps.article.text & Char(10) & Char(10) & "Sources" & Char(10) &
+        Concat(Coalesce(steps.research.sources, []), "[web:" & id & "] " & Coalesce(title, "") & " - " & url, Char(10)) }}
+    retry: { attempts: 3, wait: 30s }
+  - name: ready
+    airtable:
+      action: update_record
+      credential: airtable
+      base_id: "{{ steps.settings.base }}"
+      table: "{{ steps.settings.table }}"
+      record_id: "{{ value.id }}"
+      fields: { Status: Draft ready, Document: "{{ steps.draft.url }}" }
+    retry: { attempts: 3, wait: 30s }

@@ -210,7 +210,7 @@ async fn a_folders_new_files_run_once_across_two_nodes_and_a_restart() {
     std::fs::write(root.join("in/a.csv"), "id\n1\n").unwrap();
     let (broker, shared) = broker().await;
     let workflow = Arc::new(Workflow::parse(WATCH).unwrap());
-    assert!(matches!(&workflow.trigger, Trigger::Storage(_)));
+    assert!(matches!(&workflow.triggers[0].trigger, Trigger::Storage(_)));
     prepare(&mut shared.lend().await.unwrap(), &workflow.id)
         .await
         .unwrap();
@@ -268,7 +268,7 @@ async fn a_channels_messages_run_once_listened_to_by_one_node() {
     let url = format!("redis://127.0.0.1:{port}");
     let (broker, shared) = broker().await;
     let workflow = Arc::new(Workflow::parse(LISTEN).unwrap());
-    let Trigger::Storage(w) = &workflow.trigger else {
+    let Trigger::Storage(w) = &workflow.triggers[0].trigger else {
         panic!("not a storage trigger");
     };
     let channel = w.channel().unwrap().clone();
@@ -281,6 +281,7 @@ async fn a_channels_messages_run_once_listened_to_by_one_node() {
         let (stop, stopped) = watch::channel(false);
         let task = tokio::spawn(openduct_flow::storage::listen(
             workflow.id.clone(),
+            None,
             channel.clone(),
             Arc::clone(&shared),
             Arc::clone(node) as Arc<dyn Effects>,

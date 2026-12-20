@@ -1,8 +1,9 @@
 // Copyright 2026 Ductile AI, Inc
 // SPDX-License-Identifier: Apache-2.0
 
-//! Reading the steps that read and make files (`extract`, `convert`, `file_details`), and the file settings of the
-//! steps that send them: an HTTP step's `file`, `multipart` and `response`, an e-mail's `attachments`.
+//! Reading the steps that read, make and share files (`extract`, `convert`, `file_details`, `picture`, `share_file`),
+//! and the file settings of the steps that send them: an HTTP step's `file`, `multipart` and `response`, an e-mail's
+//! `attachments`.
 
 use openduct_expr::Compiled;
 use serde_json::{Map, Value as Json};
@@ -65,8 +66,89 @@ impl Reader {
         match kind {
             "extract_file" => self.extract(body, at),
             "convert" => self.convert(body, at),
+            "share_file" => self.share(body, at),
+            "picture" => {
+                let step = crate::files::picture::read(
+                    body,
+                    at,
+                    |v, a| self.expression(v, a),
+                    |v, a| self.template(v, a),
+                )?;
+                Ok(Kind::Extra(Box::new(crate::extra_steps::ExtraStep::Picture(
+                    Box::new(step),
+                ))))
+            }
             _ => self.details(body, at),
         }
+    }
+
+    /// A `share_file` step: a run's file given an address for a while.
+    fn share(&self, body: &Json, at: &str) -> Result<Kind, String> {
+        use crate::files::share::{DEFAULT_EXPIRES, LEAST_EXPIRES, MOST_DOWNLOADS, MOST_EXPIRES, ShareStep};
+        let s = settings(body, at)?;
+        only(
+            s,
+            at,
+            &["file", "expires", "downloads", "name", "type", "via", "path"],
+        )?;
+        let file = self.expression(
+            s.get("file")
+                .ok_or_else(|| format!("{at}.file: the file to share, as {{{{ steps.photo }}}}"))?,
+            &format!("{at}.file"),
+        )?;
+        let expires = match text(s.get("expires")) {
+            None => DEFAULT_EXPIRES,
+            Some(t) => crate::model::duration(t)
+                .filter(|d| (LEAST_EXPIRES..=MOST_EXPIRES).contains(d))
+                .ok_or_else(|| {
+                    format!("{at}.expires: how long the link lasts, as 15m, 1h or 2d - from 1m to 7d")
+                })?,
+        };
+        let downloads = match s.get("downloads") {
+            None | Some(Json::Null) => None,
+            Some(n) => Some(
+                n.as_u64()
+                    .filter(|n| (1..=MOST_DOWNLOADS).contains(n))
+                    .ok_or_else(|| {
+                        format!("{at}.downloads: how many times it may be fetched, 1 to {MOST_DOWNLOADS}")
+                    })?,
+            ),
+        };
+        let via = match s.get("via") {
+            None | Some(Json::Null) => None,
+            Some(v) => Some(
+                v.as_str()
+                    .map(str::trim)
+                    .filter(|c| !c.is_empty() && !crate::template::is_worked_out(c))
+                    .ok_or_else(|| format!("{at}.via: the name of a storage credential (S3, Azure, GCS)"))?
+                    .to_owned(),
+            ),
+        };
+        if via.is_some() && downloads.is_some() {
+            return Err(format!(
+                "{at}.downloads: a store's address cannot count its downloads: leave it out with via"
+            ));
+        }
+        if via.is_none() && s.contains_key("path") {
+            return Err(format!("{at}.path: where in the store via names: only with via"));
+        }
+        Ok(Kind::Extra(Box::new(crate::extra_steps::ExtraStep::ShareFile(
+            Box::new(ShareStep {
+                file,
+                expires,
+                downloads,
+                name: s
+                    .get("name")
+                    .map(|v| self.template(v, &format!("{at}.name")))
+                    .transpose()?,
+                media_type: media_type(s, at)?,
+                via,
+                path: s
+                    .get("path")
+                    .map(|v| self.template(v, &format!("{at}.path")))
+                    .transpose()?,
+            }),
+        ))))
     }
 
     fn extract(&self, body: &Json, at: &str) -> Result<Kind, String> {

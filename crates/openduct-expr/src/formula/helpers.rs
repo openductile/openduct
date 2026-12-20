@@ -94,7 +94,16 @@ const HELPERS: &[Helper] = &[
         Ok(Value::Bool(empty(arg(a, 0))))
     }),
     h("blank", "fx_blank", 0, 0, |_| Ok(Value::Null)),
-    h("value", "fx_value", 1, 1, |a| {
+    h("value", "fx_value", 1, 2, |a| {
+        // With a style, the number as a document writes it (`openduct_value::written`).
+        if a.len() > 1 {
+            return match arg(a, 0) {
+                Value::Null => Ok(Value::Null),
+                Value::Text(t) if t.trim().is_empty() => Ok(Value::Null),
+                other => openduct_value::written::read_number(&other.to_text(), &joinable(arg(a, 1)))
+                    .map(Value::number),
+            };
+        }
         Ok(match arg(a, 0) {
             // A time as a number is its seconds since 1970, as clocks count.
             Value::Time(t) => Value::number(Decimal::from(t.timestamp())),

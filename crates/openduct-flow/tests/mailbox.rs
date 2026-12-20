@@ -605,7 +605,7 @@ async fn a_folders_new_messages_run_once_across_two_nodes_a_restart_and_a_rebuil
         .add("INBOX", &imap_support::message("a@example.com", "old", "before"));
     let (broker, shared) = broker().await;
     let workflow = Arc::new(Workflow::parse(&watching(false)).unwrap());
-    assert!(matches!(&workflow.trigger, Trigger::Mailbox(_)));
+    assert!(matches!(&workflow.triggers[0].trigger, Trigger::Mailbox(_)));
     prepare(&mut shared.lend().await.unwrap(), &workflow.id)
         .await
         .unwrap();
@@ -680,7 +680,7 @@ async fn waiting_with_idle_asks_for_a_poll_as_a_message_arrives() {
     let (port, state) = imap_support::start(None);
     let (broker, shared) = broker().await;
     let workflow = Arc::new(Workflow::parse(&watching(true)).unwrap());
-    let Trigger::Mailbox(w) = &workflow.trigger else {
+    let Trigger::Mailbox(w) = &workflow.triggers[0].trigger else {
         panic!("not a mailbox trigger");
     };
     prepare(&mut shared.lend().await.unwrap(), &workflow.id)
@@ -693,6 +693,7 @@ async fn waiting_with_idle_asks_for_a_poll_as_a_message_arrives() {
     let (stop, stopped) = watch::channel(false);
     let idle = tokio::spawn(openduct_flow::mailbox::idle(
         workflow.id.clone(),
+        None,
         w.as_ref().clone(),
         Arc::clone(&shared),
         Arc::clone(&node) as Arc<dyn Effects>,

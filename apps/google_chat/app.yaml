@@ -19,7 +19,7 @@ sign_in:
     oauth2:
       authorize: https://accounts.google.com/o/oauth2/v2/auth
       token: https://oauth2.googleapis.com/token
-      scopes: [https://www.googleapis.com/auth/chat.messages.create]
+      scopes: [https://www.googleapis.com/auth/chat.messages.create, https://www.googleapis.com/auth/chat.messages]
       extra: { access_type: offline, prompt: consent }
     headers:
       Authorization: "Bearer {{ credential.access_token }}"
@@ -43,7 +43,7 @@ actions:
     path: '/{{ If(IsBlank(input.space), Blank(), If(StartsWith(input.space, "spaces/"), input.space, If(IsBlank(input.space), Blank(), "spaces/" & input.space))) }}/messages'
     inputs:
       - { name: text, label: The message, required: true }
-      - { name: space, label: "The space, as spaces/AAAA (signed in only)" }
+      - { name: space, label: "The space, as spaces/AAAA (signed in only)", recipient: chat }
     send: { text: "{{ input.text }}" }
     result: "{'sent': true, 'answer': value}"
     output: { sent: boolean, answer: record }
@@ -79,7 +79,7 @@ actions:
       - { name: text, label: The message, required: true }
       - { name: thread_key, label: "The thread's key (yours: such as order-A-100)" }
       - { name: thread, label: "Or the thread's name (spaces/.../threads/...)" }
-      - { name: space, label: "The space, as spaces/AAAA (signed in only)" }
+      - { name: space, label: "The space, as spaces/AAAA (signed in only)", recipient: chat }
     query: { messageReplyOption: REPLY_MESSAGE_FALLBACK_TO_NEW_THREAD }
     send:
       text: "{{ input.text }}"
@@ -97,7 +97,7 @@ actions:
       - { name: card, label: "The card (its JSON)", required: true, kind: record }
       - { name: text, label: Text shown above it }
       - { name: thread_key, label: "A thread's key, to post it in that thread" }
-      - { name: space, label: "The space, as spaces/AAAA (signed in only)" }
+      - { name: space, label: "The space, as spaces/AAAA (signed in only)", recipient: chat }
     query:
       messageReplyOption: '{{ If(And(Not(IsMissing(input.thread_key)), (input.thread_key <> Blank())), "REPLY_MESSAGE_FALLBACK_TO_NEW_THREAD", "") }}'
     send:
@@ -105,3 +105,20 @@ actions:
       cardsV2: [{ cardId: card, card: "{{ input.card }}" }]
       thread: "{{ If(And(Not(IsMissing(input.thread_key)), (input.thread_key <> Blank())), If(IsBlank(input.thread_key), Blank(), { threadKey: input.thread_key }), Blank()) }}"
     output: { name: text, cardsV2: list, thread: record, createTime: text }
+  update_card:
+    label: Update a card
+    description: >-
+      A message with a card the signed-in person posted (its name, spaces/.../messages/...), its text and card
+      changed - its buttons taken away once they were answered, say.
+    write: true
+    method: PATCH
+    path: "/{{ input.name }}"
+    inputs:
+      - { name: name, label: "The message's name (spaces/.../messages/...)", required: true }
+      - { name: card, label: "The new card (its JSON)", required: true, kind: record }
+      - { name: text, label: Text shown above it }
+    query: { updateMask: "text,cardsV2" }
+    send:
+      text: "{{ input.text }}"
+      cardsV2: [{ cardId: card, card: "{{ input.card }}" }]
+    output: { name: text, cardsV2: list, thread: record }

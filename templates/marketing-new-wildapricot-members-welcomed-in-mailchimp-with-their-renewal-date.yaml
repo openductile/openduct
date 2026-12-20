@@ -1,0 +1,81 @@
+format: 2
+name: Welcome new WildApricot members through Mailchimp, with their renewal date set
+description: >-
+  For clubs, associations and societies that keep their members in WildApricot and write to them from Mailchimp.
+  When a membership becomes active in WildApricot - a new member approved, an application paid - the member is read
+  from WildApricot and put on your Mailchimp audience with their first name, their membership level and the date
+  their membership renews, and given the tag that starts your welcome emails there. The renewal date is the one
+  WildApricot holds; when it holds none, it is a year from the day they joined. Because the date sits on the
+  contact, a Mailchimp reminder a month before it needs no list kept by hand. A member with no email address, a
+  lapsed or pending one, and anything that is not a membership notification are passed over; a member already on
+  the audience has their details and date brought up to date. Nothing is sent to a model. Needs: a WildApricot
+  credential called wildapricot (an API key and the account id), a Mailchimp credential called mailchimp, two
+  fields on the audience (RENEWS, a date, and LEVEL, a text), and a webhook in WildApricot
+  (Apps → Integrations → Webhooks) with the Membership notification type, this workflow's address as its URL and
+  "Secret token (query)" as its authorization: token name "token", token value this workflow's token.
+category: Marketing
+trigger:
+  webhook: { token: "" }
+# What a test runs on: a Membership notification as WildApricot sends it.
+sample:
+  AccountId: 183112
+  MessageType: Membership
+  Parameters:
+    Action: Enabled
+    Contact.Id: 3427181
+    Membership.LevelId: 123
+    Membership.Status: 1
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the Mailchimp audience, the tag that starts your welcome emails, how many days a
+      # membership lasts when WildApricot holds no renewal date, and your WildApricot account id (0 to take any).
+      audience_id: '{{ "a1b2c3d4e5" }}'
+      welcome_tag: '{{ "new member" }}'
+      days: "{{ 365 }}"
+      account_id: "{{ 0 }}"
+  # Only a membership that has just become active (status 1), from your own account.
+  - where: >-
+      {{ And(MessageType = "Membership", Parameters.Action in ["Enabled", "StatusChanged"], Parameters.'Membership.Status' = 1,
+      Not(IsBlank(Parameters.'Contact.Id')), Parameters.'Contact.Id' <> 0,
+      Or(steps.settings.account_id = 0, AccountId = steps.settings.account_id)) }}
+  - name: contact
+    wildapricot: { action: get_contact, credential: wildapricot, contact_id: "{{ Parameters.'Contact.Id' }}" }
+    retry: { attempts: 3, wait: 30s }
+  # WildApricot keeps dates among the contact's field values, by their system codes.
+  - name: dates
+    set:
+      joined: '{{ Coalesce(find(Coalesce(steps.contact.FieldValues, []), f -> f.SystemCode = "MemberSince").Value, format_time(now())) }}'
+      renewal: '{{ find(Coalesce(steps.contact.FieldValues, []), f -> f.SystemCode = "RenewalDue").Value }}'
+  # What Mailchimp gets: the address in small letters, the first name with a capital, and the day it renews.
+  - name: member
+    set:
+      email: '{{ lower(trim(Coalesce(steps.contact.Email, ""))) }}'
+      first_name: '{{ title(trim(Coalesce(steps.contact.FirstName, ""))) }}'
+      last_name: '{{ trim(Coalesce(steps.contact.LastName, "")) }}'
+      level: '{{ Coalesce(steps.contact.MembershipLevel.Name, "") }}'
+      renews_on: >-
+        {{ If(IsBlank(steps.dates.renewal), format_time(add_time(parse_time(steps.dates.joined), steps.settings.days, "days"), "%Y-%m-%d"),
+        Left(steps.dates.renewal, 10)) }}
+  - where: '{{ contains(steps.member.email, "@") }}'
+  - name: on_the_audience
+    mailchimp:
+      action: upsert_contact
+      credential: mailchimp
+      list_id: "{{ steps.settings.audience_id }}"
+      email: "{{ steps.member.email }}"
+      status_if_new: subscribed
+      first_name: "{{ steps.member.first_name }}"
+      last_name: "{{ steps.member.last_name }}"
+      # The audience's fields for the renewal date and the level: rename them here if yours differ.
+      merge_fields: "{{ { RENEWS: steps.member.renews_on, LEVEL: steps.member.level } }}"
+    retry: { attempts: 3, wait: 30s }
+  # The tag is what starts the welcome emails in Mailchimp (a journey that begins on "tag added").
+  - name: welcomed
+    mailchimp:
+      action: tag_contact
+      credential: mailchimp
+      list_id: "{{ steps.settings.audience_id }}"
+      member_id: "{{ Md5(steps.member.email) }}"
+      add: "{{ [steps.settings.welcome_tag] }}"
+    retry: { attempts: 3, wait: 30s }

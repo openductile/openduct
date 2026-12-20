@@ -34,6 +34,11 @@ the token and the organisation's id, and renews the token as it runs out.
   if given; every page. Bank statement lines not yet reconciled are not among them (Xero's API does not give them).
 - **Record a payment against an invoice** (`add_payment`): into a bank account by its code; tested with a recorded
   exchange only (added 2026-12-03).
+- **Attach a file to an invoice or a bill** (`attach_file`): a run's file - a supplier's e-invoice, its PDF - under
+  the name given, letters, digits, `.`, `_` and `-` kept and anything else made `-`. Needs a credential connected with
+  **Sign in with Xero, to attach files too**, which asks Xero for `accounting.attachments` beside the usual access; a
+  credential connected the first way is refused by Xero for it until it is connected again that way (**Access**, then
+  **Connect again**, keeps its name). Tested with a recorded exchange only (added 2026-12-13).
 
 ## Tested
 

@@ -1,0 +1,95 @@
+format: 2
+name: What customers feel about you each week, from reviews read with AWS Comprehend
+description: >-
+  Each Monday the last week's reviews are read from your Google Sheet - wherever you collect them - and each one's
+  tone is scored by AWS Comprehend: positive, negative, neutral or mixed. The week's numbers are worked out by
+  formulas - how many of each and the share that were negative - and an AI agent reads the unhappy ones and writes
+  the three themes behind them, in a line each. A row with the week's numbers and themes is added to a Summary tab,
+  so you can watch the trend week by week. Email addresses and phone numbers in a review are masked before it
+  leaves for either service. Needs: a Google Sheets credential called google_sheets (a Reviews tab with the date in
+  column A, the source in B and the review in C, and a Summary tab), an AWS Comprehend credential called
+  aws_comprehend, and an AI credential called model.
+category: Support
+trigger:
+  schedule: { every: week, on: [monday], at: "08:00", timezone: Europe/London }
+# What a test runs on: the time the schedule was due.
+sample:
+  scheduled_at: "2026-12-14T08:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the spreadsheet's id (from its link), and the language the reviews are in.
+      spreadsheet: '{{ "1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789" }}'
+      language: '{{ "en" }}'
+  - name: rows
+    google_sheets:
+      action: read_rows
+      credential: google_sheets
+      spreadsheet_id: "{{ steps.settings.spreadsheet }}"
+      range: "Reviews!A2:C"
+    retry: { attempts: 3, wait: 30s }
+  # The last seven days' reviews: the date as 2026-12-09 in column A.
+  - name: week
+    set:
+      from: '{{ format_time(add_time(now(), -7, "days"), "%Y-%m-%d") }}'
+      list: >-
+        {{ FirstN(ForAll(Filter(If(IsTable(steps.rows), steps.rows, []) As r, And(Not(IsBlank(Index(r, 3))), Left(Text(Index(r, 1)), 10) >= format_time(add_time(now(), -7, "days"), "%Y-%m-%d"))) As r,
+        { date: Left(Text(Index(r, 1)), 10), source: Index(r, 2), text: Left(Text(Index(r, 3)), 4000) }), 200) }}
+  - where: "{{ CountRows(steps.week.list) > 0 }}"
+  - name: scored
+    for_each:
+      items: "{{ steps.week.list }}"
+      steps:
+        - name: masked
+          guard: { text: "{{ item.text }}", mask: personal }
+        - name: tone
+          aws_comprehend:
+            action: detect_sentiment
+            credential: aws_comprehend
+            text: "{{ steps.masked.text }}"
+            language: "{{ steps.settings.language }}"
+          retry: { attempts: 3, wait: 10s }
+          on_error: continue
+        - name: review
+          set:
+            text: "{{ steps.masked.text }}"
+            sentiment: '{{ Coalesce(steps.tone.Sentiment, "UNKNOWN") }}'
+  # The week in numbers.
+  - name: mood
+    set:
+      numbers: >-
+        {{ With({ reviews: ForAll(steps.scored As s, s.review) },
+        {positive: CountIf(reviews, sentiment = "POSITIVE"), negative: CountIf(reviews, sentiment = "NEGATIVE"),
+        share_negative: round(CountIf(reviews, sentiment = "NEGATIVE") / max(1, CountRows(reviews)) * 100, 0)}) }}
+      all: "{{ CountRows(steps.scored) }}"
+      unhappy: '{{ ForAll(Filter(steps.scored As s, Or(s.review.sentiment = "NEGATIVE", s.review.sentiment = "MIXED")) As s, s.review.text) }}'
+  - name: themes
+    if:
+      when: "{{ CountRows(steps.mood.unhappy) > 0 }}"
+      then:
+        - name: written
+          ai:
+            credential: model
+            system: >-
+              You are given the unhappy customer reviews of one week, one to a line. Write the three themes behind
+              them, most common first, a line each: the theme in a few words, then how many reviews raise it. Fewer
+              than three when there are fewer. Only what the reviews say.
+            prompt: '{{ Concat(FirstN(steps.mood.unhappy, 60), "- " & Left(Value, 800), Char(10)) }}'
+            temperature: 0
+            max_tokens: 300
+          retry: { attempts: 2, wait: 20s }
+          on_error: continue
+  - name: saved
+    google_sheets:
+      action: add_row
+      credential: google_sheets
+      spreadsheet_id: "{{ steps.settings.spreadsheet }}"
+      sheet: Summary
+      values:
+        - "{{ steps.week.from }}"
+        - "{{ steps.mood.all }}"
+        - "{{ steps.mood.numbers.positive }}"
+        - "{{ steps.mood.numbers.negative }}"
+        - "{{ steps.mood.numbers.share_negative }}"
+        - '{{ If(CountRows(steps.mood.unhappy) = 0, "No unhappy reviews this week.", Coalesce(steps.written.text, "The themes could not be written this week.")) }}'
+    retry: { attempts: 3, wait: 30s }

@@ -1,0 +1,86 @@
+format: 2
+name: E-invoice problems sent back to the supplier, once a person approves
+description: >-
+  An XRechnung, ZUGFeRD, Factur-X or Peppol (UBL) e-invoice whose totals do not add up, whose VAT is wrong or that
+  lacks a field the law asks for - the buyer reference (Leitweg-ID), a VAT id, the bank account - costs a round of
+  mails to sort out. Every five minutes this reads the e-invoices attached to new mail in a mailbox (any, over IMAP)
+  and checks each one. When the checks find problems, it writes the supplier a polite reply that names each one
+  precisely - in plain words, with the rule it breaks for the supplier's software - and asks a person to approve it
+  by e-mail; once approved, the reply goes to the supplier, with the person's note if they add one. Nothing is sent
+  without a yes, and an invoice with no problem is left alone. Nothing of the invoice goes to a model. Needs: an IMAP
+  credential called invoices-mail, an SMTP credential called mail, and the folder E-invoices returned in the mailbox.
+category: Finance
+trigger:
+  mailbox: { credential: invoices-mail, folder: INBOX, every: 5m }
+# What a test runs on: a new message as this trigger gives it.
+sample:
+  uid: 1002
+  uidvalidity: 1
+  folder: INBOX
+  subject: Facture FA-2026-0388
+  from: { name: Atelier Exemple, address: factures@atelier.example.com }
+  to: [{ name: Accounts, address: accounts@example.com }]
+  date: "2026-12-02T08:30:00Z"
+  seen: false
+  text: Veuillez trouver ci-joint notre facture FA-2026-0388.
+  attachments: [{ name: FA-2026-0388.pdf, type: application/pdf, size: 48211 }]
+steps:
+  - name: settings
+    set:
+      # Change these to your own: who approves each reply, and the name it is signed with.
+      approver: '{{ "accounts@example.com" }}'
+      signed: '{{ "Accounts payable, Example Trading Ltd" }}'
+      returned_folder: '{{ "E-invoices returned" }}'
+  - name: email
+    mailbox: { action: read, credential: invoices-mail, uid: "{{ value.uid }}" }
+  - name: files
+    for_each:
+      items: "{{ Coalesce(steps.email.attachments, []) }}"
+      steps:
+        - name: read
+          read_einvoice: { file: "{{ item }}", attachments: false }
+  # The e-invoices with problems; mail with none goes no further.
+  - name: wrong
+    set:
+      invoices: '{{ Filter(ForAll(Coalesce(steps.files, []) As f, f.read), And(found = true, valid = false)) }}'
+  - where: "{{ CountRows(steps.wrong.invoices) > 0 }}"
+  - name: reply
+    set:
+      to: "{{ Coalesce(First(steps.wrong.invoices).invoice.seller.contact.email, steps.email.reply_to, steps.email.from.address) }}"
+      subject: >-
+        {{ "Your invoice " & Concat(ForAll(steps.wrong.invoices As r, Coalesce(r.invoice.number, "without a number")), Value, ", ") & " cannot be processed as it is" }}
+      text: >-
+        {{ "Hello," & Char(10) & Char(10) &
+        "Thank you for your e-invoice. It cannot be processed as it stands: the checks it went through on arrival found the problems below." &
+        Char(10) & Char(10) &
+        Concat(ForAll(steps.wrong.invoices As r,
+          "Invoice " & Coalesce(r.invoice.number, "without a number") & If(IsBlank(r.invoice.issue_date), "", " of " & r.invoice.issue_date) &
+          " (" & r.specification & If(IsBlank(r.profile), "", ", profile " & r.profile) & "):" & Char(10) &
+          Concat(ForAll(r.problems As p, "- " & p.message & " (rule " & p.rule & ", " & p.field & ")"), Value, Char(10))),
+          Value, Char(10) & Char(10)) &
+        Char(10) & Char(10) &
+        "Please send a corrected e-invoice - or a credit note and a new invoice, where that is how corrections are made - to this address." &
+        Char(10) & Char(10) & "Kind regards," & Char(10) & steps.settings.signed }}
+  - name: decide
+    approval:
+      title: "Send {{ steps.reply.to }} the problems with their e-invoice?"
+      description: "{{ steps.reply.text }}"
+      via: { app: email, credential: mail, to: "{{ steps.settings.approver }}", subject: "Approve a reply to {{ steps.email.from.address }}" }
+      approvers: ["{{ steps.settings.approver }}"]
+      approve: Send the reply
+      reject: Do not send it
+      comment: true
+      timeout: 3d
+      on_timeout: continue
+  - name: send
+    if:
+      when: "{{ steps.decide.approved }}"
+      then:
+        - name: sent
+          email:
+            credential: mail
+            to: "{{ steps.reply.to }}"
+            subject: "{{ steps.reply.subject }}"
+            text: '{{ steps.reply.text & If(IsBlank(steps.decide.comment), "", Char(10) & Char(10) & "P.S. " & steps.decide.comment) }}'
+        - name: filed
+          mailbox: { action: move, credential: invoices-mail, uid: "{{ value.uid }}", to_folder: "{{ steps.settings.returned_folder }}" }

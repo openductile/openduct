@@ -8,16 +8,15 @@ use std::collections::BTreeMap;
 
 use hyper::StatusCode;
 use kafka_protocol::records::{Record, RecordBatchDecoder};
-use openduct_broker::client::{LATEST, Outgoing, Routed, records};
-use openduct_flow::journal::{AGAIN, STEPS};
+use openduct_broker::client::{LATEST, Routed, records};
 use openduct_flow::runner::{self, Topics};
 use serde_json::{Value, json};
 
 use crate::State;
 use crate::api::access;
 use crate::http::{Answer, Call, json, problem};
-use crate::model::{Role, now};
-use crate::workflows::{now_ms, workflow_in};
+use crate::model::Role;
+use crate::workflows::workflow_in;
 
 /// The most runs shown from a history at once.
 const SHOWN_RUNS: i64 = 50;
@@ -25,8 +24,6 @@ const SHOWN_RUNS: i64 = 50;
 const SHOWN_ALL: usize = 300;
 /// The runs metrics are worked out from.
 const MEASURED_RUNS: i64 = 500;
-/// The most set-aside events shown and run again at once.
-const SHOWN_FAILED: i64 = 500;
 /// The runs of a workflow looked through for those a search wants (by how they ended, by their own data).
 const SEARCHED: i64 = 5_000;
 
@@ -344,12 +341,22 @@ pub(crate) fn measure(runs: &[Value]) -> Value {
 }
 
 /// The event and details of a workflow's most recent run, for a preview on real data.
-pub(crate) async fn last_event(state: &State, id: &str) -> Option<(Value, Value)> {
-    let found = last(state, id, Topics::of(id).runs, 1, 0).await.ok()?;
+pub(crate) async fn last_event(state: &State, id: &str, name: Option<&str>) -> Option<(Value, Value)> {
+    // Of several triggers, the last of the one called `name`, among the latest runs.
+    let looked = if name.is_some() { 500 } else { 1 };
+    let found = last(state, id, Topics::of(id).runs, looked, 0).await.ok()?;
     let run: Value = found
-        .last()
-        .and_then(|r| r.value.as_ref())
-        .and_then(|v| serde_json::from_slice(v).ok())?;
+        .iter()
+        .rev()
+        .filter_map(|r| serde_json::from_slice::<Value>(r.value.as_ref()?).ok())
+        .find(|run| {
+            name.is_none_or(|name| {
+                run.get("trigger")
+                    .and_then(|t| t.get("name"))
+                    .and_then(Value::as_str)
+                    == Some(name)
+            })
+        })?;
     Some((
         run.get("event").cloned().unwrap_or(Value::Null),
         run.get("trigger").cloned().unwrap_or(Value::Null),
@@ -379,177 +386,17 @@ pub(crate) async fn metrics(state: &State, call: &Call, id: &str) -> Answer {
     }
 }
 
-pub(crate) async fn failed(state: &State, call: &Call, id: &str) -> Answer {
-    let access = match access(state, call, Role::Viewer).await {
-        Ok(a) => a,
-        Err(answer) => return answer,
-    };
-    let record = match workflow_in(state, &access, id).await {
-        Ok(w) => w,
-        Err(answer) => return answer,
-    };
-    // Keep nothing: no failed record is set aside; its run's outline says it failed, where and of what kind.
-    if !openduct_flow::keep_values::keeps() {
-        return json(
-            StatusCode::OK,
-            &json!({ "failed": [], "kept": false, "why": "this installation keeps no record values: a failed record is not set aside, and its run shows how it failed" }),
-        );
-    }
-    // A workflow that hides its runs' values shows its set-aside records' runs, not what they hold.
-    let hidden = crate::run_views::hides(&crate::workflows::definition_of(state, &record).await);
-    match last(state, id, Topics::of(id).failed, SHOWN_FAILED, record.failed_from).await {
-        Ok(found) => {
-            let events: Vec<Value> = found
-                .iter()
-                .map(|r| {
-                    let header = |name: &str| {
-                        r.headers
-                            .iter()
-                            .find(|(k, _)| k.as_str() == name)
-                            .and_then(|(_, v)| v.as_ref())
-                            .map(|v| String::from_utf8_lossy(v).into_owned())
-                    };
-                    if hidden {
-                        return json!({ "run": header("openduct-run"), "error": "hidden: this workflow does not show its runs' values", "event": null, "hidden": true });
-                    }
-                    let envelope: Value = r.value.as_ref().and_then(|v| serde_json::from_slice(v).ok()).unwrap_or(Value::Null);
-                    json!({ "run": header("openduct-run"), "error": header("openduct-error"), "event": envelope.get("value") })
-                })
-                .collect();
-            json(StatusCode::OK, &json!({ "failed": events }))
-        }
-        Err(e) => problem(StatusCode::SERVICE_UNAVAILABLE, &e),
-    }
-}
-
-/// Runs every set-aside event again, once its cause is fixed: each from the step it failed at - the steps that had
-/// ended before it taken as the run's history kept them - or, with `{"from": "start"}`, from its first step.
-pub(crate) async fn run_failed(state: &State, call: &Call, id: &str) -> Answer {
-    let access = match access(state, call, Role::Editor).await {
-        Ok(a) => a,
-        Err(answer) => return answer,
-    };
-    if let Err(e) = openduct_flow::keep_values::needed_for("Run again") {
-        return problem(StatusCode::CONFLICT, &e);
-    }
-    let from_start = match call.body.get("from") {
-        None | Some(Value::Null) => false,
-        Some(from) if from == "failed_step" => false,
-        Some(from) if from == "start" => true,
-        Some(_) => {
-            return problem(
-                StatusCode::BAD_REQUEST,
-                "from: \"failed_step\" (the default: steps that had ended are not run again) or \"start\"",
-            );
-        }
-    };
-    let mut record = match workflow_in(state, &access, id).await {
-        Ok(w) => w,
-        Err(answer) => return answer,
-    };
-    let topics = Topics::of(id);
-    let found = match last(state, id, topics.failed.clone(), SHOWN_FAILED, record.failed_from).await {
-        Ok(found) => found,
-        Err(e) => return problem(StatusCode::SERVICE_UNAVAILABLE, &e),
-    };
-    // The runs as the history kept them: the steps each had ended before it failed.
-    let kept: std::collections::HashMap<String, Value> = if from_start || found.is_empty() {
-        std::collections::HashMap::new()
-    } else {
-        match last(state, id, topics.runs.clone(), SEARCHED, 0).await {
-            Ok(runs) => runs_of(&runs)
-                .into_iter()
-                .filter_map(|r| Some((r.get("run")?.as_str()?.to_owned(), r)))
-                .collect(),
-            Err(e) => return problem(StatusCode::SERVICE_UNAVAILABLE, &e),
-        }
-    };
-    let count = found.len();
-    let through = found.last().map_or(record.failed_from, |r| r.offset + 1);
-    let input = topics.input;
-    let moved = state
-        .with_client(|client| {
-            Box::pin(async move {
-                let partitions = client.partition_count(&input).await.map_err(|e| e.to_string())?;
-                for (i, r) in found.iter().enumerate() {
-                    let header = |name: &str| {
-                        r.headers
-                            .iter()
-                            .find(|(k, _)| k.as_str() == name)
-                            .and_then(|(_, v)| v.clone())
-                    };
-                    let headers = if from_start {
-                        Vec::new()
-                    } else {
-                        again_headers(header(AGAIN).or_else(|| header("openduct-run")), &kept)
-                    };
-                    let message = Outgoing {
-                        key: None,
-                        value: r.value.clone(),
-                        headers,
-                    };
-                    let p = i32::try_from(i).unwrap_or(0).rem_euclid(partitions.max(1));
-                    client
-                        .produce(&input, p, &[message], now_ms())
-                        .await
-                        .map_err(|e| e.to_string())?;
-                }
-                Ok(())
-            })
-        })
-        .await;
-    if let Err(e) = moved {
-        return problem(StatusCode::SERVICE_UNAVAILABLE, &e);
-    }
-    record.failed_from = through;
-    record.updated = now();
-    if let Err(e) = state.model.workflows.put(id, &record).await {
-        return problem(StatusCode::SERVICE_UNAVAILABLE, &e);
-    }
-    json(
-        StatusCode::ACCEPTED,
-        &json!({ "queued": count, "from": if from_start { "start" } else { "failed_step" } }),
-    )
-}
-
 /// The headers a record run again from its failed step carries: the first run's id (`run`, from the record set
-/// aside), and the steps its run had ended, as `kept` (the runs as the history kept them) has them. A run the history
-/// kept no values of (`keep_runs: steps`), or whose steps are more than a run's journal holds, runs from its first
-/// step - its requests carrying the same keys as before.
-fn again_headers(
+/// aside), and the steps its run had ended, as `kept` (the runs as the history kept them) has them
+/// (openduct_flow::catcherr::again).
+pub(crate) fn again_headers(
     run: Option<bytes::Bytes>,
     kept: &std::collections::HashMap<String, Value>,
 ) -> Vec<(String, bytes::Bytes)> {
-    let Some(run) = run.filter(|r| r.len() <= 64) else {
-        return Vec::new();
-    };
-    let mut headers = vec![(AGAIN.to_owned(), run.clone())];
-    let steps = kept
-        .get(String::from_utf8_lossy(&run).as_ref())
-        .filter(|r| r.get("kept").is_none())
-        .and_then(ended_steps)
-        .map(|s| Value::Array(s).to_string())
-        .filter(|s| s.len() <= openduct_flow::waits::MAX_STATE);
-    if let Some(steps) = steps {
-        headers.push((STEPS.to_owned(), bytes::Bytes::from(steps.into_bytes())));
-    }
-    headers
-}
-
-/// The steps a failed run had ended, as its history kept them: those before the step it failed at (the last one
-/// with an error). None for a run that had begun undoing its steps: it runs again from its first step.
-fn ended_steps(run: &Value) -> Option<Vec<Value>> {
-    let steps = run.get("steps")?.as_array()?;
-    if steps
-        .iter()
-        .any(|s| s.get("undo_of").is_some_and(|u| !u.is_null()))
-    {
-        return None;
-    }
-    let failed = steps
-        .iter()
-        .rposition(|s| s.get("error").is_some_and(|e| !e.is_null()))?;
-    Some(steps.get(..failed)?.to_vec())
+    let found = run
+        .as_ref()
+        .and_then(|r| kept.get(String::from_utf8_lossy(r).as_ref()));
+    openduct_flow::catcherr::again::again_headers(run, found)
 }
 
 #[cfg(test)]
@@ -581,12 +428,13 @@ mod tests {
 
     #[test]
     fn a_run_again_from_its_failed_step_takes_the_steps_that_had_ended() {
+        use openduct_flow::journal::AGAIN;
         let run = json!({ "run": "0-7", "status": "failed", "steps": [
             { "name": "fetch", "kind": "http", "result": { "status": 200 }, "error": null, "print": "aa" },
             { "name": "tidy", "kind": "http", "result": { "error": "x" }, "error": "x" },
             { "name": "pay", "kind": "http", "result": { "error": "declined" }, "error": "declined" },
         ] });
-        let ended = ended_steps(&run).unwrap();
+        let ended = openduct_flow::catcherr::again::ended_steps(&run).unwrap();
         assert_eq!(
             ended.len(),
             2,
@@ -612,7 +460,7 @@ mod tests {
             { "name": "pay", "error": "declined" },
             { "name": "refund", "error": null, "undo_of": "charge" },
         ] });
-        assert!(ended_steps(&undone).is_none());
+        assert!(openduct_flow::catcherr::again::ended_steps(&undone).is_none());
         assert!(again_headers(None, &kept).is_empty());
     }
 }

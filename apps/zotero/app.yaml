@@ -1,0 +1,193 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Zotero: written by hand from the Zotero Web API v3 documentation (read 2026-12-19): Basics
+# (https://www.zotero.org/support/dev/web_api/v3/basics: https://api.zotero.org, the Zotero-API-Version and
+# Zotero-API-Key headers, /users/<userID>, the read addresses and their parameters - itemType, tag, q, qmode,
+# since, sort, direction, limit (1 to 100, 25 when not given), start - the Link header's next page, 429 with
+# Retry-After) and Write Requests (https://www.zotero.org/support/dev/web_api/v3/write_requests: POST
+# <prefix>/items with a list of items, each with itemType, tags, collections and relations; the optional
+# Zotero-Write-Token; the answer's successful, unchanged and failed, each by the item's place in the list). Neither
+# page says what a refusal's body holds, only its status. Labels and descriptions are our own words.
+format: 2
+app: zotero
+name: Zotero
+category: data
+description: "References in a Zotero library: its items listed and searched, one item and what is attached to it, its collections and tags, and a new reference added."
+docs: "https://www.zotero.org/support/dev/web_api/v3/basics"
+hosts: [api.zotero.org]
+base_url: "https://api.zotero.org/users/{{ credential.user_id }}"
+sign_in:
+  - id: zotero
+    label: "A Zotero API key"
+    fields:
+      - { name: api_key, label: "The API key (zotero.org/settings/keys)", secret: true }
+      - { name: user_id, label: "Your user ID (a number, on the API Keys page; not your user name)" }
+    headers:
+      Zotero-API-Key: "{{ credential.api_key }}"
+      Zotero-API-Version: "3"
+# The documentation names a refusal's status and not its body: one that comes as text is said as it is.
+error: "status >= 400 && type(value) == string && value != '' ? value : null"
+check: list_collections
+default_action: list_items
+actions:
+  list_items:
+    label: List items in the library
+    description: >-
+      The library's items - references, and the notes and files attached to them - the last changed first unless
+      you say; each with its key, version and, in data, its itemType, title, creators, date, tags and collections.
+      Narrowed by type, tag, words or what changed since a library version. It reads every page (100 items each, 10
+      pages at most) unless you give a limit or a start.
+    method: GET
+    path: /items
+    inputs:
+      - { name: q, label: "Words to search titles and creators for" }
+      - { name: qmode, label: "Search in: titleCreatorYear (when empty) or everything" }
+      - { name: item_type, label: "Only this type (journalArticle; book || journalArticle; -attachment for not)" }
+      - { name: tag, label: "Only items with this tag (foo || bar for either; -foo for not)" }
+      - { name: since, label: "Only items changed after this library version", kind: number }
+      - { name: sort, label: "Order by: dateModified (when empty), dateAdded, title, creator, itemType, date" }
+      - { name: direction, label: "asc or desc" }
+      - { name: limit, label: "At most this many (1 to 100)", kind: number }
+      - { name: start, label: "Leave out this many from the start", kind: number }
+    query:
+      format: json
+      q: "{{ input.q }}"
+      qmode: "{{ input.qmode }}"
+      itemType: "{{ input.item_type }}"
+      tag: "{{ input.tag }}"
+      since: "{{ input.since }}"
+      sort: "{{ input.sort }}"
+      direction: "{{ input.direction }}"
+      limit: "{{ Coalesce(input.limit, 100) }}"
+      start: "{{ input.start }}"
+    items: value
+    next: "(has(input.limit) && input.limit != null) || (has(input.start) && input.start != null) || !has(links.next) ? null : links.next"
+    max_pages: 10
+    output: { key: text, version: number, library: record, links: record, meta: record, data: record }
+  search_items:
+    label: Search items
+    description: "The items whose title, creators or year match the words - or, with qmode everything, any of their fields - each as List items gives it."
+    method: GET
+    path: /items
+    inputs:
+      - { name: q, label: "Words to search for", required: true }
+      - { name: qmode, label: "Search in: titleCreatorYear (when empty) or everything" }
+      - { name: item_type, label: "Only this type (journalArticle; book || journalArticle; -attachment for not)" }
+      - { name: limit, label: "At most this many (1 to 100)", kind: number }
+    query:
+      format: json
+      q: "{{ input.q }}"
+      qmode: "{{ input.qmode }}"
+      itemType: "{{ input.item_type }}"
+      limit: "{{ Coalesce(input.limit, 100) }}"
+    items: value
+    next: "(has(input.limit) && input.limit != null) || !has(links.next) ? null : links.next"
+    max_pages: 10
+    output: { key: text, version: number, library: record, links: record, meta: record, data: record }
+  get_item:
+    label: Look up an item
+    description: "One item by its key: its version and, in data, every field Zotero keeps for its type - title, creators, abstractNote, date, DOI, url, tags, collections."
+    method: GET
+    path: "/items/{{ input.item_key }}"
+    inputs:
+      - { name: item_key, label: "The item's key (8 characters)", required: true }
+    query: { format: json }
+    output: { key: text, version: number, library: record, links: record, meta: record, data: record }
+  list_item_children:
+    label: List what is attached to an item
+    description: "The notes and files attached to one item, each with its key and, in data, its itemType (note or attachment) and what it holds."
+    method: GET
+    path: "/items/{{ input.item_key }}/children"
+    inputs:
+      - { name: item_key, label: "The item's key (8 characters)", required: true }
+    query: { format: json, limit: "100" }
+    items: value
+    next: "has(links.next) ? links.next : null"
+    max_pages: 10
+    output: { key: text, version: number, library: record, links: record, meta: record, data: record }
+  list_collections:
+    label: List collections
+    description: "The library's collections, each with its key and, in data, its name and the collection it is in (parentCollection)."
+    method: GET
+    path: /collections
+    query: { format: json, limit: "100" }
+    items: value
+    next: "has(links.next) ? links.next : null"
+    max_pages: 10
+    output: { key: text, version: number, library: record, links: record, meta: record, data: record }
+  get_collection_items:
+    label: List a collection's items
+    description: "The items in one collection, each as List items gives it. It reads every page (100 items each, 10 pages at most) unless you give a limit or a start."
+    method: GET
+    path: "/collections/{{ input.collection_key }}/items"
+    inputs:
+      - { name: collection_key, label: "The collection's key (8 characters)", required: true }
+      - { name: item_type, label: "Only this type (journalArticle; book || journalArticle; -attachment for not)" }
+      - { name: tag, label: "Only items with this tag" }
+      - { name: sort, label: "Order by: dateModified (when empty), dateAdded, title, creator, itemType, date" }
+      - { name: direction, label: "asc or desc" }
+      - { name: limit, label: "At most this many (1 to 100)", kind: number }
+      - { name: start, label: "Leave out this many from the start", kind: number }
+    query:
+      format: json
+      itemType: "{{ input.item_type }}"
+      tag: "{{ input.tag }}"
+      sort: "{{ input.sort }}"
+      direction: "{{ input.direction }}"
+      limit: "{{ Coalesce(input.limit, 100) }}"
+      start: "{{ input.start }}"
+    items: value
+    next: "(has(input.limit) && input.limit != null) || (has(input.start) && input.start != null) || !has(links.next) ? null : links.next"
+    max_pages: 10
+    output: { key: text, version: number, library: record, links: record, meta: record, data: record }
+  list_tags:
+    label: List tags
+    description: "The library's tags, each with its text (tag) and, in meta, how many items carry it."
+    method: GET
+    path: /tags
+    inputs:
+      - { name: q, label: "Only tags holding this text" }
+      - { name: qmode, label: "contains (when empty) or startsWith" }
+    query: { format: json, limit: "100", q: "{{ input.q }}", qmode: "{{ input.qmode }}" }
+    items: value
+    next: "has(links.next) ? links.next : null"
+    max_pages: 10
+    output: { tag: text, links: record, meta: record }
+  create_item:
+    label: Add a reference
+    description: >-
+      One new item in the library: its type (journalArticle, book, webpage, ...), title, creators and the other
+      fields Zotero keeps for that type. The answer has successful (the saved item, under "0"), unchanged and
+      failed; an item Zotero does not take fails the step with Zotero's words.
+    write: true
+    method: POST
+    path: /items
+    headers:
+      Zotero-Write-Token: '{{ Substitute(uuid(), "-", "") }}'
+    inputs:
+      - { name: item_type, label: "The type: journalArticle, book, conferencePaper, webpage, report, thesis, ...", required: true }
+      - { name: title, label: "The title" }
+      - { name: creators, label: "Who made it: a list of records with creatorType (author, editor) and firstName and lastName, or name", kind: list }
+      - { name: date, label: "When it was published" }
+      - { name: abstract_note, label: "The abstract" }
+      - { name: url, label: "Its address" }
+      - { name: doi, label: "Its DOI (for a type that has one)" }
+      - { name: tags, label: "Tags: a list of records, each with tag (its text)", kind: list }
+      - { name: collections, label: "The keys of the collections to put it in", kind: list }
+      - { name: publication_title, label: "The journal or publication it is in (for a type that has one)" }
+    send:
+      - itemType: "{{ input.item_type }}"
+        title: "{{ input.title }}"
+        creators: "{{ Coalesce(input.creators, []) }}"
+        date: "{{ input.date }}"
+        abstractNote: "{{ input.abstract_note }}"
+        url: "{{ input.url }}"
+        DOI: "{{ input.doi }}"
+        publicationTitle: "{{ input.publication_title }}"
+        tags: "{{ Coalesce(input.tags, []) }}"
+        collections: "{{ Coalesce(input.collections, []) }}"
+        relations: {}
+    error: >-
+      status >= 400 ? (type(value) == string && value != '' ? value : null)
+      : type(value) == map && has(value.failed) && size(value.failed) > 0 ? string(value.failed['0'].message) : null
+    output: { successful: record, success: record, unchanged: record, failed: record }

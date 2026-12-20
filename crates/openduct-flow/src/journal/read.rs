@@ -34,14 +34,15 @@ fn run_of(key: &[u8]) -> Option<(i32, i64)> {
     Some((partition.parse().ok()?, offset.parse().ok()?))
 }
 
-/// The journals in `topic` of the runs at or past each partition's place in `next` that are not in `done`, by run;
+/// The journals in `topic` of the runs at or past each partition's place in `next` that are not in `done`, by run -
+/// and in the partition `times`, those of the runs before its place too (scheduled times, claimed before they run);
 /// and where each partition's journal ends. A journal that cannot be read gives none: those runs start from their
 /// first step.
 pub(crate) async fn scan(
     client: &mut Routed,
-    topic: &str,
-    workflow: &str,
+    (topic, workflow): (&str, &str),
     next: &BTreeMap<i32, i64>,
+    times: Option<i32>,
     done: &HashSet<(i32, i64)>,
     seal: Option<&Arc<dyn Seal>>,
 ) -> (HashMap<(i32, i64), Found>, HashMap<i32, i64>) {
@@ -88,7 +89,8 @@ pub(crate) async fn scan(
                     let Some(run) = record.key.as_deref().and_then(run_of) else {
                         continue;
                     };
-                    if run.0 != partition || run.1 < place || done.contains(&run) {
+                    let passed = run.1 < place && times != Some(partition);
+                    if run.0 != partition || passed || done.contains(&run) {
                         continue;
                     }
                     let bound = format!("steps/{workflow}/{}-{}", run.0, run.1);

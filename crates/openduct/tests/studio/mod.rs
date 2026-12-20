@@ -50,18 +50,39 @@ pub fn start(data: &std::path::Path) -> Running {
 
 /// `openduct start` with `args` (beside --data-dir) and `env`, once it says where it is.
 pub fn start_with(data: &std::path::Path, args: &[&str], env: &[(&str, &str)]) -> Running {
-    LOG.with(|l| *l.borrow_mut() = Some(data.join("openduct.log")));
+    std::fs::create_dir_all(data).unwrap();
+    start_at("--data-dir", data, &data.join("openduct.log"), args, env)
+}
+
+/// `openduct start --workspace <workspace>` with `args` and `env`, its log in `log`, once it says where it is.
+pub fn start_in(
+    workspace: &std::path::Path,
+    log: &std::path::Path,
+    args: &[&str],
+    env: &[(&str, &str)],
+) -> Running {
+    start_at("--workspace", workspace, log, args, env)
+}
+
+fn start_at(
+    flag: &str,
+    place: &std::path::Path,
+    log: &std::path::Path,
+    args: &[&str],
+    env: &[(&str, &str)],
+) -> Running {
+    LOG.with(|l| *l.borrow_mut() = Some(log.to_path_buf()));
     let mut child = Command::new(OPENDUCT)
         .arg("start")
         .args(args)
-        .arg("--data-dir")
-        .arg(data)
+        .arg(flag)
+        .arg(place)
         // The tests keep runs' values, as OpenDuct does unless it is told otherwise; one that keeps none says so.
         .env("OPENDUCT_KEEP_VALUES", "all")
         .envs(env.iter().copied())
         .stdout(Stdio::piped())
         // Its log, for when a test fails: a file beside its data (the store reads only its own folders).
-        .stderr(std::fs::File::create(data.join("openduct.log")).unwrap())
+        .stderr(std::fs::File::create(log).unwrap())
         .spawn()
         .unwrap();
     let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();

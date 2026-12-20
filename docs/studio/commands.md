@@ -16,6 +16,8 @@ Nothing runs until whoever starts OpenDuct says so:
 | `--ssh-trust-first-use` | An `ssh` step may keep the host key a server shows the first time. Without it the credential must hold the key. |
 | `--agent-commands-unapproved` | An agent's calls of `command` and `ssh` tools run without a person approving each. |
 
+A [policy](policies.md) can then keep `command` and `ssh` steps from some workspaces, or all but one.
+
 Programs run as the user OpenDuct runs as, and every workspace of the installation may run every program named: name
 only what all of them may run, and run OpenDuct as a user with no more rights than that needs. The studio shows the
 admin's list (`GET /api/commands`) in the step's form.

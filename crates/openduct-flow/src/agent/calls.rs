@@ -214,7 +214,7 @@ async fn call_tool(
             from_tool = true;
             return match stand {
                 crate::cases::Stand::Gives(given) => Ok(as_json(&given)),
-                crate::cases::Stand::Fails(why) => Err(why),
+                crate::cases::Stand::Fails(why, _) => Err(why),
             };
         }
         if agent.approve.iter().any(|n| n == &call.name) {

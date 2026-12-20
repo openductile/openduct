@@ -409,7 +409,7 @@ impl Ros2Source {
 // ------------------------------------------------------------------------------------------------------ sink
 
 #[derive(Debug)]
-pub struct Ros2Sink {
+pub(crate) struct Ros2Sink {
     bridge: Bridge,
     topic: String,
     kind: String,

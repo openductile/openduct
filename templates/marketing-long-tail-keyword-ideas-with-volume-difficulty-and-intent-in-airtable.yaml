@@ -1,0 +1,202 @@
+format: 2
+name: Long-tail keyword ideas for a seed keyword, with search volume, difficulty and intent, in Airtable
+description: >-
+  Turning one seed keyword into a list of long-tail ideas by hand means copying related searches, suggestions and
+  Google's autocomplete one by one, then looking up each one's figures. Here you add the seed as a row of your Seeds
+  table in Airtable, and the rest is done: its status turns "In progress"; DataForSEO is asked three ways at once -
+  related keywords, keyword suggestions and Google's autocomplete; the ideas are put together with duplicates removed
+  (the same words in other capitals or spacing count once, and each idea says which ways found it); each idea gets its
+  monthly searches, keyword difficulty (0 to 100) and cost per click; a model sorts each one by search intent -
+  informational, navigational, commercial or transactional; every idea becomes a row of your Keyword ideas table; and
+  the seed's status turns "Done", with how many ideas of each intent. If a step fails, the seed says "Failed" and the
+  run waits in CatchErr to be run again from where it stopped. Each DataForSEO request is billed to your balance (four
+  for one seed); the model reads only the keywords. To take search volume from Google Ads' Keyword Planner instead
+  (your own Ads account: average monthly searches and competition, no difficulty), set figures_from to google_ads and
+  ads_customer_id to the account's id. Needs: an Airtable credential called airtable (a personal access token that may
+  read and write the base); a DataForSEO credential called dataforseo; an AI credential called model; and, only for
+  the Google Ads figures, a Google Ads sign-in called google_ads. The Seeds table needs fields Keyword, Location (such
+  as United States), Language (such as en), Status and Ideas; the Keyword ideas table needs Keyword, Seed, Found by,
+  Search volume, Keyword difficulty, CPC, Competition and Intent.
+category: Marketing
+trigger:
+  # Change these to your own: the base (app..., in its address) and the table seeds are added to.
+  airtable: { when: new_record, credential: airtable, base_id: appR4nkS33dK3yw0d, table: Seeds }
+# What a test runs on: a seed row as the trigger gives it.
+sample:
+  id: recS33dPl4ntP0ts1
+  createdTime: "2026-12-13T09:00:00.000Z"
+  fields: { Keyword: plant pots, Location: United States, Language: en }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the same base and seeds table as the trigger's, the table the ideas go to, the place
+      # and language when a seed names none, how many ideas each way asks for (each is billed by what it gives), and
+      # where search volume comes from: dataforseo, or google_ads with your Ads account's id.
+      base: '{{ "appR4nkS33dK3yw0d" }}'
+      seeds: '{{ "Seeds" }}'
+      ideas: '{{ "Keyword ideas" }}'
+      location: '{{ "United States" }}'
+      language: '{{ "en" }}'
+      per_way: 50
+      figures_from: '{{ "dataforseo" }}'
+      ads_customer_id: '{{ "123-456-7890" }}'
+      ads_language: '{{ "languageConstants/1000" }}'
+      ads_locations: '{{ ["geoTargetConstants/2840"] }}'
+  - name: seed
+    set:
+      keyword: "{{ Trim(value.fields.Keyword) }}"
+      location: '{{ If(IsBlank(value.fields.Location), steps.settings.location, Trim(value.fields.Location)) }}'
+      language: '{{ If(IsBlank(value.fields.Language), steps.settings.language, Lower(Trim(value.fields.Language))) }}'
+  # A row with no keyword, or one already handled, is left alone.
+  - where: '{{ And(Not(IsBlank(steps.seed.keyword)), IsBlank(value.fields.Status)) }}'
+  - name: started
+    airtable:
+      action: update_record
+      credential: airtable
+      base_id: "{{ steps.settings.base }}"
+      table: "{{ steps.settings.seeds }}"
+      record_id: "{{ value.id }}"
+      fields: { Status: In progress }
+    retry: { attempts: 3, wait: 30s }
+    # When a later step fails, the seed says so; the run waits in CatchErr.
+    undo:
+      name: marked_failed
+      airtable:
+        action: update_record
+        credential: airtable
+        base_id: "{{ steps.settings.base }}"
+        table: "{{ steps.settings.seeds }}"
+        record_id: "{{ value.id }}"
+        fields: { Status: Failed }
+      retry: { attempts: 3, wait: 30s }
+  # Three ways to ideas, asked at the same time.
+  - name: research
+    parallel:
+      branches:
+        related:
+          - name: related
+            dataforseo:
+              action: related_keywords
+              credential: dataforseo
+              keyword: "{{ steps.seed.keyword }}"
+              location_name: "{{ steps.seed.location }}"
+              language_code: "{{ steps.seed.language }}"
+              depth: 2
+              limit: "{{ steps.settings.per_way }}"
+            retry: { attempts: 3, wait: 1m }
+        suggestions:
+          - name: suggestions
+            dataforseo:
+              action: keyword_suggestions
+              credential: dataforseo
+              keyword: "{{ steps.seed.keyword }}"
+              location_name: "{{ steps.seed.location }}"
+              language_code: "{{ steps.seed.language }}"
+              limit: "{{ steps.settings.per_way }}"
+            retry: { attempts: 3, wait: 1m }
+        autocomplete:
+          - name: autocomplete
+            dataforseo:
+              action: google_autocomplete
+              credential: dataforseo
+              keyword: "{{ steps.seed.keyword }}"
+              location_name: "{{ steps.seed.location }}"
+              language_code: "{{ steps.seed.language }}"
+            retry: { attempts: 3, wait: 1m }
+  # Every idea once: the same words in other capitals or spacing are one idea, which says each way that found it.
+  - name: found
+    set:
+      all: >-
+        {{ ForAll(Filter(Flatten([
+        ForAll(Coalesce(steps.related, []) As r, { keyword: r.keyword_data.keyword, way: "related" }),
+        ForAll(Coalesce(steps.suggestions, []) As s, { keyword: s.keyword, way: "suggestion" }),
+        ForAll(Filter(Coalesce(steps.autocomplete, []), type = "autocomplete") As a, { keyword: a.suggestion, way: "autocomplete" })
+        ]), Not(IsBlank(keyword))) As k,
+        { key: Lower(Trim(RegexReplace(k.keyword, "\s+", " "))), keyword: Trim(RegexReplace(k.keyword, "\s+", " ")), way: k.way }) }}
+  - name: ideas
+    set:
+      list: >-
+        {{ FirstN(ForAll(Filter(GroupBy(steps.found.all, "key", "found"), key <> Lower(steps.seed.keyword)) As g,
+        { key: g.key, keyword: First(g.found).keyword, found_by: Concat(Distinct(g.found, way), Value, ", ") }), 700) }}
+  - name: figures
+    if:
+      when: '{{ steps.settings.figures_from = "google_ads" }}'
+      then:
+        # Google Ads' Keyword Planner: the ideas it gives for the seed and the first ideas found, each with its average
+        # monthly searches and competition.
+        - name: planner
+          google_ads:
+            action: keyword_ideas
+            credential: google_ads
+            customer_id: "{{ steps.settings.ads_customer_id }}"
+            keywords: "{{ FirstN(Flatten([[steps.seed.keyword], ForAll(steps.ideas.list As i, i.keyword)]), 20) }}"
+            language: "{{ steps.settings.ads_language }}"
+            locations: "{{ steps.settings.ads_locations }}"
+          retry: { attempts: 3, wait: 1m }
+      else:
+        - name: overview
+          dataforseo:
+            action: keyword_overview
+            credential: dataforseo
+            keywords: "{{ ForAll(steps.ideas.list As i, i.keyword) }}"
+            location_name: "{{ steps.seed.location }}"
+            language_code: "{{ steps.seed.language }}"
+          retry: { attempts: 3, wait: 1m }
+  # Each idea's intent, by a model that reads the keyword alone.
+  - name: sorted
+    for_each:
+      items: "{{ steps.ideas.list }}"
+      at_once: 5
+      steps:
+        - name: intent
+          classify:
+            credential: model
+            text: "{{ item.keyword }}"
+            instructions: >-
+              The text is a search typed into Google. Choose what the person searching most likely wants.
+            other: false
+            categories:
+              - { name: informational, description: "Wants to learn or understand something: how, what, why, ideas, guides" }
+              - { name: navigational, description: "Wants one particular site, brand, shop or page" }
+              - { name: commercial, description: "Is comparing before buying: best, reviews, versus, alternatives, prices compared" }
+              - { name: transactional, description: "Is ready to act: buy, order, book, download, near me, for sale" }
+          retry: { attempts: 3, wait: 30s }
+        - name: row
+          set:
+            fields: >-
+              {{ With({ d: Lookup(Coalesce(steps.overview, []), Lower(keyword) = item.key),
+              g: Lookup(Coalesce(steps.planner, []), Lower(text) = item.key) },
+              { Keyword: item.keyword, Seed: steps.seed.keyword, 'Found by': item.found_by,
+              'Search volume': If(IsBlank(d.keyword_info.search_volume), If(IsBlank(g.keywordIdeaMetrics.avgMonthlySearches), Blank(), Value(g.keywordIdeaMetrics.avgMonthlySearches)), d.keyword_info.search_volume),
+              'Keyword difficulty': d.keyword_properties.keyword_difficulty,
+              CPC: d.keyword_info.cpc,
+              Competition: If(IsBlank(d.keyword_info.competition_level), g.keywordIdeaMetrics.competition, d.keyword_info.competition_level),
+              Intent: steps.intent.category }) }}
+  - name: written
+    for_each:
+      items: "{{ ForAll(steps.sorted As s, s.row.fields) }}"
+      steps:
+        - name: idea
+          airtable:
+            action: add_record
+            credential: airtable
+            base_id: "{{ steps.settings.base }}"
+            table: "{{ steps.settings.ideas }}"
+            fields: "{{ item }}"
+          retry: { attempts: 4, wait: 30s }
+  - name: by_intent
+    set:
+      counts: >-
+        {{ Concat(ForAll(["informational", "navigational", "commercial", "transactional"] As i,
+        i & " " & CountIf(steps.sorted As s, s.intent.category = i)), Value, ", ") }}
+  - name: done
+    airtable:
+      action: update_record
+      credential: airtable
+      base_id: "{{ steps.settings.base }}"
+      table: "{{ steps.settings.seeds }}"
+      record_id: "{{ value.id }}"
+      fields:
+        Status: Done
+        Ideas: '{{ CountRows(steps.ideas.list) & " ideas: " & steps.by_intent.counts }}'
+    retry: { attempts: 3, wait: 30s }

@@ -1,0 +1,387 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Threads: written by hand from Meta's Threads API documentation (https://developers.facebook.com/documentation/threads,
+# each page read as Markdown on 2026-12-13): "Get started", "Create an app" (the Threads app ID and secret, Threads
+# Testers), "Get access tokens" (the Authorization Window; short-lived tokens last an hour), "Long-lived tokens"
+# (GET https://graph.threads.com/access_token with grant_type th_exchange_token and the app secret; GET
+# /refresh_access_token with th_refresh_token, for a token at least 24 hours old; long-lived tokens last 60 days),
+# "Posts" and "Create posts" (POST /{threads-user-id}/threads with media_type TEXT, IMAGE, VIDEO or CAROUSEL, then
+# POST /{threads-user-id}/threads_publish with creation_id; a container's status asked as GET
+# /{container-id}?fields=status,error_message - EXPIRED, ERROR, FINISHED, IN_PROGRESS or PUBLISHED - at most once a
+# minute for five minutes), "Reference: Publishing", "Delete posts" (DELETE /{threads-media-id}), "Reposts" (POST
+# /{threads-media-id}/repost), "Retrieve posts" and "Reference: User" (GET /me, GET /me/threads, GET /me/replies, GET
+# /{threads-user-id}/mentions and /threads_publishing_limit; since, until, limit up to 100, before and after
+# cursors), "Replies and conversations" (GET /{threads-media-id}/replies and /conversation, reverse), "Insights" and
+# "Reference: Insights" (GET /{threads-media-id}/insights and /{threads-user-id}/threads_insights), "Mentions",
+# "Troubleshooting" (quota limits: 250 posts, 1,000 replies and 100 deletes in 24 hours) and "Webhooks". Requests
+# send the token as an Authorization: Bearer header, which "Get started" allows in place of the access_token
+# parameter. Labels and descriptions are written for OpenDuct.
+format: 2
+app: threads
+name: Threads
+category: social
+description: "Posts on Threads as yourself: text, a picture, a video or a carousel (waited on until Threads is ready, then published), replies, reposts and deletes; your posts, replies and mentions read, with their insights and your account's; your publishing quota; and a run for each new mention or reply."
+docs: https://developers.facebook.com/documentation/threads
+hosts: [graph.threads.com]
+base_url: https://graph.threads.com/v1.0
+sign_in:
+  - id: threads
+    label: A token from your Threads app
+    fields:
+      - { name: token, label: "A short-lived Threads user access token (from the Graph API Explorer or the Authorization Window; it lasts an hour)", secret: true }
+      - { name: app_secret, label: "Your Threads app secret (App Dashboard → App settings → Basic → Threads App secret)", secret: true }
+    # The token given is traded once for a long-lived one (60 days), which is refreshed before it runs out: taken
+    # here to last 30 days (the longest a sign-in may say), it is refreshed then while it still has 30 days to go.
+    login:
+      method: GET
+      url: 'https://graph.threads.com/{{ If(And(Not(IsBlank(credential.access_token)), Value(Coalesce(credential.expires_at, "0")) + 2500000 > to_unix(Now())), "refresh_access_token", "access_token") }}'
+      query:
+        grant_type: '{{ If(And(Not(IsBlank(credential.access_token)), Value(Coalesce(credential.expires_at, "0")) + 2500000 > to_unix(Now())), "th_refresh_token", "th_exchange_token") }}'
+        client_secret: '{{ If(And(Not(IsBlank(credential.access_token)), Value(Coalesce(credential.expires_at, "0")) + 2500000 > to_unix(Now())), Blank(), credential.app_secret) }}'
+        access_token: '{{ If(And(Not(IsBlank(credential.access_token)), Value(Coalesce(credential.expires_at, "0")) + 2500000 > to_unix(Now())), credential.access_token, credential.token) }}'
+      body: none
+      token: value.access_token
+      lasts: 30d
+    headers: { Authorization: "Bearer {{ credential.access_token }}" }
+# Threads' own refusals of a token say error_message; the others error.message, read without being named here.
+error: "status >= 400 && type(value) == map && has(value.error_message) ? string(value.error_message) : null"
+check: get_profile
+default_action: post
+actions:
+  post:
+    label: Post
+    description: >-
+      A post as yourself: text (up to 500 characters), with a picture or a video by its public address, a link, a
+      topic, or a quote of a post. Threads makes it ready first (asked once a minute, up to five minutes, as Threads
+      asks), then it is published. Who may reply can be limited. Gives the new post's id.
+    write: true
+    method: GET
+    path: /me
+    query: &me { fields: id }
+    inputs:
+      - &text { name: text, label: "What it says (up to 500 characters; may be empty with a picture or a video)" }
+      - &image_url { name: image_url, label: "A picture: its public address (JPEG or PNG)" }
+      - &video_url { name: video_url, label: "Or a video: its public address (MOV or MP4)" }
+      - &alt_text { name: alt_text, label: "What the picture or video shows, for those who cannot see it (up to 1,000 characters)" }
+      - { name: link, label: "A link shown as a preview (text posts only)" }
+      - &topic { name: topic, label: "A topic tag, without #" }
+      - { name: quote_post_id, label: "Quote this post (its id)" }
+      - &reply_control { name: reply_control, label: "Who may reply: everyone (the default), accounts_you_follow, mentioned_only, parent_post_author_only or followers_only" }
+    then:
+      - method: POST
+        path: "/{{ input.previous.id }}/threads"
+        body: none
+        query:
+          media_type: &media_type '{{ If(Not(IsBlank(input.video_url)), "VIDEO", If(Not(IsBlank(input.image_url)), "IMAGE", "TEXT")) }}'
+          text: "{{ input.text }}"
+          image_url: "{{ input.image_url }}"
+          video_url: "{{ input.video_url }}"
+          alt_text: "{{ input.alt_text }}"
+          link_attachment: "{{ input.link }}"
+          topic_tag: "{{ input.topic }}"
+          quote_post_id: "{{ input.quote_post_id }}"
+          reply_control: "{{ input.reply_control }}"
+      - &ready
+        method: GET
+        path: "/{{ input.previous.id }}"
+        query: { fields: "id,status,error_message" }
+        until: "value.status in ['FINISHED', 'PUBLISHED', 'ERROR', 'EXPIRED']"
+        every: 60
+        tries: 6
+        error: "value.status in ['ERROR', 'EXPIRED'] ? 'Threads could not make it ready (' + value.status + (has(value.error_message) ? ': ' + string(value.error_message) : '') + ')' : null"
+      - &publish
+        method: POST
+        path: "/{{ input.answers[0].id }}/threads_publish"
+        body: none
+        query: { creation_id: "{{ input.previous.id }}" }
+        result: "{'id': value.id, 'container_id': input.answers[1].id}"
+    output: &published { id: text, container_id: text }
+  reply:
+    label: Reply to a post
+    description: >-
+      A reply as yourself to a post or a reply - yours or another's - by its id: text, with a picture or a video by
+      its public address. Made ready, then published, as a post is. Gives the reply's id.
+    write: true
+    method: GET
+    path: /me
+    query: *me
+    inputs:
+      - { name: reply_to_id, label: "The post or reply answered (its id)", required: true }
+      - *text
+      - *image_url
+      - *video_url
+      - *alt_text
+      - *reply_control
+    then:
+      - method: POST
+        path: "/{{ input.previous.id }}/threads"
+        body: none
+        query:
+          media_type: *media_type
+          text: "{{ input.text }}"
+          image_url: "{{ input.image_url }}"
+          video_url: "{{ input.video_url }}"
+          alt_text: "{{ input.alt_text }}"
+          reply_to_id: "{{ input.reply_to_id }}"
+          reply_control: "{{ input.reply_control }}"
+      - *ready
+      - *publish
+    output: *published
+  prepare_carousel_item:
+    label: Prepare a carousel picture or video
+    description: >-
+      One picture or video of a carousel, by its public address, made ready on Threads (asked once a minute, up to
+      five minutes) but not posted: its id goes to Post a carousel, with 1 to 19 others. Unused, it expires after
+      24 hours.
+    write: true
+    method: GET
+    path: /me
+    query: *me
+    inputs:
+      - *image_url
+      - *video_url
+      - *alt_text
+    then:
+      - method: POST
+        path: "/{{ input.previous.id }}/threads"
+        body: none
+        query:
+          media_type: '{{ If(Not(IsBlank(input.video_url)), "VIDEO", "IMAGE") }}'
+          is_carousel_item: "true"
+          image_url: "{{ input.image_url }}"
+          video_url: "{{ input.video_url }}"
+          alt_text: "{{ input.alt_text }}"
+      - method: GET
+        path: "/{{ input.previous.id }}"
+        query: { fields: "id,status,error_message" }
+        until: "value.status in ['FINISHED', 'PUBLISHED', 'ERROR', 'EXPIRED']"
+        every: 60
+        tries: 6
+        error: "value.status in ['ERROR', 'EXPIRED'] ? 'Threads could not make it ready (' + value.status + (has(value.error_message) ? ': ' + string(value.error_message) : '') + ')' : null"
+        result: "{'container_id': value.id, 'status': value.status}"
+    output: { container_id: text, status: text }
+  post_carousel:
+    label: Post a carousel
+    description: >-
+      Up to 20 pictures and videos as one post, from the ids Prepare a carousel picture or video gave (2 to 20), with
+      text: made ready, then published. Gives the new post's id.
+    write: true
+    method: GET
+    path: /me
+    query: *me
+    inputs:
+      - { name: items, label: "The prepared pictures' and videos' ids, in order, separated by commas (2 to 20)", required: true }
+      - *text
+      - *topic
+      - *reply_control
+    then:
+      - method: POST
+        path: "/{{ input.previous.id }}/threads"
+        body: none
+        query:
+          media_type: CAROUSEL
+          children: '{{ Substitute(input.items, " ", "") }}'
+          text: "{{ input.text }}"
+          topic_tag: "{{ input.topic }}"
+          reply_control: "{{ input.reply_control }}"
+      - *ready
+      - *publish
+    output: *published
+  delete_post:
+    label: Delete a post
+    description: "One of your posts or replies, by its id (a repost is undone by deleting it). Threads allows 100 deletes in 24 hours."
+    write: true
+    method: DELETE
+    path: "/{{ input.id }}"
+    inputs:
+      - { name: id, label: "The post's id", required: true }
+    result: "{'deleted': has(value.success) ? value.success : true, 'id': has(value.deleted_id) ? value.deleted_id : null}"
+    output: { deleted: boolean, id: text }
+  repost:
+    label: Repost a post
+    description: "A post shared on your profile, by its id. Gives the repost's id."
+    write: true
+    method: POST
+    path: "/{{ input.id }}/repost"
+    body: none
+    inputs:
+      - { name: id, label: "The post's id", required: true }
+    result: "{'id': value.id}"
+    output: { id: text }
+  get_profile:
+    label: Get your profile
+    description: "The account signed in as: its id, username, name, picture, biography and whether it is verified."
+    method: GET
+    path: /me
+    query: { fields: "id,username,name,threads_profile_picture_url,threads_biography,is_verified" }
+    output: { id: text, username: text, name: text, threads_profile_picture_url: text, threads_biography: text, is_verified: boolean }
+  list_posts:
+    label: List your posts
+    description: "Your posts, newest first (up to 100 a page, as many pages as asked), between two dates if given: each with its text, kind, link, topic, picture or video address and when it was posted."
+    method: GET
+    path: /me/threads
+    query: &listing
+      fields: &media_fields "id,media_type,media_url,permalink,username,text,topic_tag,timestamp,shortcode,thumbnail_url,is_quote_post,alt_text,link_attachment_url"
+      since: "{{ input.since }}"
+      until: "{{ input.until }}"
+      limit: '{{ If(IsBlank(input.limit), "50", Text(Min(100, Value(input.limit)))) }}'
+    inputs: &range
+      - { name: since, label: "From this date (such as 2026-12-01) or Unix time" }
+      - { name: until, label: "Until this date or Unix time" }
+      - { name: limit, label: "How many a page (50 when empty; up to 100)", kind: number }
+    items: &media >-
+      value.data.map(m, {'id': m.id, 'media_type': has(m.media_type) ? m.media_type : '',
+        'text': has(m.text) ? m.text : '', 'username': has(m.username) ? m.username : '',
+        'permalink': has(m.permalink) ? m.permalink : null, 'timestamp': has(m.timestamp) ? m.timestamp : '',
+        'topic_tag': has(m.topic_tag) ? m.topic_tag : null, 'media_url': has(m.media_url) ? m.media_url : null,
+        'thumbnail_url': has(m.thumbnail_url) ? m.thumbnail_url : null,
+        'link_attachment_url': has(m.link_attachment_url) ? m.link_attachment_url : null,
+        'is_quote_post': has(m.is_quote_post) ? m.is_quote_post : false})
+    next: &after "has(value.paging) && has(value.paging.cursors) && has(value.paging.cursors.after) && size(value.data) > 0 ? {'after': value.paging.cursors.after} : null"
+    max_pages: 5
+    output: &media_out { id: text, media_type: text, text: text, username: text, permalink: text, timestamp: text, topic_tag: text, media_url: text, thumbnail_url: text, link_attachment_url: text, is_quote_post: boolean }
+  list_my_replies:
+    label: List your replies
+    description: "The replies you have written, newest first (up to 100 a page), between two dates if given: each with its text, link and when it was posted."
+    method: GET
+    path: /me/replies
+    query: *listing
+    inputs: *range
+    items: *media
+    next: *after
+    max_pages: 5
+    output: *media_out
+  list_replies:
+    label: List a post's replies
+    description: "The replies to a post: the direct ones, or the whole conversation at every depth; newest first unless asked; each with its text, who wrote it, what it answers and whether it is hidden."
+    method: GET
+    path: '/{{ input.post_id }}/{{ If(input.whole_conversation = true, "conversation", "replies") }}'
+    query:
+      fields: "id,text,username,permalink,timestamp,media_type,media_url,has_replies,root_post,replied_to,is_reply,hide_status"
+      reverse: '{{ If(input.oldest_first = true, "false", Blank()) }}'
+    inputs:
+      - { name: post_id, label: "The post's id", required: true }
+      - { name: whole_conversation, label: "Every reply at every depth, not only the direct ones", kind: boolean }
+      - { name: oldest_first, label: Oldest first, kind: boolean }
+    items: &replies >-
+      value.data.map(r, {'id': r.id, 'text': has(r.text) ? r.text : '', 'username': has(r.username) ? r.username : '',
+        'permalink': has(r.permalink) ? r.permalink : null, 'timestamp': has(r.timestamp) ? r.timestamp : '',
+        'replied_to': has(r.replied_to) && type(r.replied_to) == map ? r.replied_to.id : null,
+        'root_post': has(r.root_post) && type(r.root_post) == map ? r.root_post.id : null,
+        'has_replies': has(r.has_replies) ? r.has_replies : false,
+        'hide_status': has(r.hide_status) ? r.hide_status : null})
+    next: *after
+    max_pages: 5
+    output: { id: text, text: text, username: text, permalink: text, timestamp: text, replied_to: text, root_post: text, has_replies: boolean, hide_status: text }
+  list_mentions:
+    label: List your mentions
+    description: >-
+      Public posts that mention you, newest first (up to 100), between two dates if given. Until Meta approves the
+      app for advanced access to threads_manage_mentions, only mentions by the app's Threads Testers are given.
+    method: GET
+    path: /me
+    query: *me
+    inputs: *range
+    then:
+      - method: GET
+        path: "/{{ input.previous.id }}/mentions"
+        query: *listing
+        result: >-
+          {'mentions': value.data.map(m, {'id': m.id, 'text': has(m.text) ? m.text : '',
+            'username': has(m.username) ? m.username : '', 'permalink': has(m.permalink) ? m.permalink : null,
+            'timestamp': has(m.timestamp) ? m.timestamp : '', 'media_type': has(m.media_type) ? m.media_type : ''})}
+    output: { mentions: list }
+  post_insights:
+    label: Get a post's insights
+    description: "A post's views, likes, replies, reposts, quotes and shares, by its id (nested replies not counted)."
+    method: GET
+    path: "/{{ input.id }}/insights"
+    query: { metric: "views,likes,replies,reposts,quotes,shares" }
+    inputs:
+      - { name: id, label: "The post's id", required: true }
+    result: >-
+      {'views': value.data.exists(m, m.name == 'views') ? value.data.filter(m, m.name == 'views')[0].values[0].value : null,
+       'likes': value.data.exists(m, m.name == 'likes') ? value.data.filter(m, m.name == 'likes')[0].values[0].value : null,
+       'replies': value.data.exists(m, m.name == 'replies') ? value.data.filter(m, m.name == 'replies')[0].values[0].value : null,
+       'reposts': value.data.exists(m, m.name == 'reposts') ? value.data.filter(m, m.name == 'reposts')[0].values[0].value : null,
+       'quotes': value.data.exists(m, m.name == 'quotes') ? value.data.filter(m, m.name == 'quotes')[0].values[0].value : null,
+       'shares': value.data.exists(m, m.name == 'shares') ? value.data.filter(m, m.name == 'shares')[0].values[0].value : null}
+    output: { views: number, likes: number, replies: number, reposts: number, quotes: number, shares: number }
+  account_insights:
+    label: Get your account's insights
+    description: >-
+      Your account's likes, replies, reposts, quotes and followers, with its profile views day by day, between two
+      dates (yesterday and today when empty; not before 13 April 2024; followers always as of now).
+    method: GET
+    path: /me
+    query: *me
+    inputs:
+      - { name: since, label: "From this date (such as 2026-12-01) or Unix time" }
+      - { name: until, label: "Until this date or Unix time" }
+    then:
+      - method: GET
+        path: "/{{ input.previous.id }}/threads_insights"
+        query:
+          metric: "views,likes,replies,reposts,quotes,followers_count"
+          since: "{{ input.since }}"
+          until: "{{ input.until }}"
+        result: >-
+          {'views_by_day': value.data.exists(m, m.name == 'views' && has(m.values))
+             ? value.data.filter(m, m.name == 'views')[0].values.map(v, {'day': v.end_time, 'views': v.value}) : [],
+           'likes': value.data.exists(m, m.name == 'likes') ? value.data.filter(m, m.name == 'likes')[0].total_value.value : null,
+           'replies': value.data.exists(m, m.name == 'replies') ? value.data.filter(m, m.name == 'replies')[0].total_value.value : null,
+           'reposts': value.data.exists(m, m.name == 'reposts') ? value.data.filter(m, m.name == 'reposts')[0].total_value.value : null,
+           'quotes': value.data.exists(m, m.name == 'quotes') ? value.data.filter(m, m.name == 'quotes')[0].total_value.value : null,
+           'followers': value.data.exists(m, m.name == 'followers_count') ? value.data.filter(m, m.name == 'followers_count')[0].total_value.value : null}
+    output: { views_by_day: list, likes: number, replies: number, reposts: number, quotes: number, followers: number }
+  publishing_limit:
+    label: Get your publishing quota
+    description: "How many posts, replies and deletes the account has made in the last 24 hours, against Threads' limits (250 posts, 1,000 replies, 100 deletes)."
+    method: GET
+    path: /me
+    query: *me
+    then:
+      - method: GET
+        path: "/{{ input.previous.id }}/threads_publishing_limit"
+        query: { fields: "quota_usage,config,reply_quota_usage,reply_config,delete_quota_usage,delete_config" }
+        result: >-
+          {'posts': value.data[0].quota_usage, 'posts_allowed': value.data[0].config.quota_total,
+           'replies': value.data[0].reply_quota_usage, 'replies_allowed': value.data[0].reply_config.quota_total,
+           'deletes': value.data[0].delete_quota_usage, 'deletes_allowed': value.data[0].delete_config.quota_total,
+           'seconds': value.data[0].config.quota_duration}
+    output: { posts: number, posts_allowed: number, replies: number, replies_allowed: number, deletes: number, deletes_allowed: number, seconds: number }
+triggers:
+  new_mention:
+    label: A new mention
+    description: >-
+      Each new public post that mentions you, asked every 10 minutes from the last day's mentions. Until Meta approves
+      the app for advanced access to threads_manage_mentions, only mentions by its Threads Testers come.
+    inputs:
+      - { name: user_id, label: "Your Threads user id (Get your profile gives it, as id)", required: true }
+    poll:
+      method: GET
+      path: "/{{ input.user_id }}/mentions"
+      query:
+        fields: *media_fields
+        since: '{{ If(IsBlank(input.now), Blank(), Text(to_unix(parse_time(input.now)) - 86400)) }}'
+        limit: "100"
+      items: *media
+      next: *after
+      id: item.id
+      every: 10m
+  new_reply:
+    label: A new reply to a post
+    description: "Each new reply to a post - at any depth of its conversation - asked every 10 minutes, with its text, who wrote it and what it answers."
+    inputs:
+      - { name: post_id, label: "The post's id", required: true }
+    poll:
+      method: GET
+      path: "/{{ input.post_id }}/conversation"
+      query:
+        fields: "id,text,username,permalink,timestamp,media_type,media_url,has_replies,root_post,replied_to,is_reply,hide_status"
+        limit: "100"
+      items: *replies
+      id: item.id
+      newest_first: true
+      next: *after
+      every: 10m

@@ -8,7 +8,9 @@
 use openduct_expr::Value;
 use serde_json::{Value as Json, json};
 
-use super::{Live, MAX_ANSWER, describe, literal_ip, private};
+use super::sending::describe;
+use super::{Live, MAX_ANSWER, literal_ip, private};
+use crate::delivery::Delivery;
 use crate::run::HttpRequest;
 
 impl Live {
@@ -17,8 +19,39 @@ impl Live {
     pub(super) async fn send_parts(
         &self,
         r: HttpRequest,
-        mut part: crate::chat::Parts<'_>,
+        part: crate::chat::Parts<'_>,
     ) -> Result<Value, String> {
+        let (method, read) = (r.method.clone(), r.read);
+        let said = |delivery| super::sending::said(&method, read, delivery);
+        let request = match self.parts_request(r) {
+            Ok(request) => request,
+            Err(e) => {
+                said(Delivery::NotSent);
+                return Err(e);
+            }
+        };
+        let answer = match request.send().await {
+            Ok(answer) => answer,
+            Err(e) => {
+                said(super::sending::failed(&e, &super::sending::Whole::default()));
+                return Err(describe(&e));
+            }
+        };
+        let status = answer.status().as_u16();
+        let read = read_parts(answer, part).await;
+        said(match &read {
+            Ok(_) => Delivery::answered(status),
+            Err(_) => Delivery::cut_short(status),
+        });
+        let (headers, body) = read?;
+        Ok(Value::from_json(
+            &json!({ "status": status, "headers": headers, "body": body }),
+        ))
+    }
+
+    /// The request `r` as it is sent.
+    fn parts_request(&self, r: HttpRequest) -> Result<reqwest::RequestBuilder, String> {
+        self.blocked()?;
         let mut url = reqwest::Url::parse(&r.url).map_err(|e| format!("{:?} is not a URL: {e}", r.url))?;
         if !r.query.is_empty() {
             url.query_pairs_mut()
@@ -52,39 +85,45 @@ impl Live {
             crate::usage::sent(bytes.len());
             request = request.body(bytes);
         }
-        let mut answer = request.send().await.map_err(|e| describe(&e))?;
-        let status = answer.status().as_u16();
-        let mut headers = serde_json::Map::new();
-        for (name, value) in answer.headers() {
-            if let Ok(v) = value.to_str() {
-                headers.insert(name.as_str().to_owned(), Json::String(v.to_owned()));
-            }
-        }
-        let kind = headers
-            .get("content-type")
-            .and_then(Json::as_str)
-            .unwrap_or_default();
-        let is_json = kind.contains("json");
-        let events = (200..300).contains(&status) && kind.contains("event-stream");
-        let mut body = Vec::new();
-        while let Some(chunk) = answer.chunk().await.map_err(|e| describe(&e))? {
-            if body.len() + chunk.len() > MAX_ANSWER {
-                return Err(format!("an answer of more than {MAX_ANSWER} bytes"));
-            }
-            if events {
-                part(&chunk);
-            }
-            body.extend_from_slice(&chunk);
-        }
-        crate::usage::received(body.len());
-        let text = String::from_utf8_lossy(&body).into_owned();
-        let body = if is_json {
-            serde_json::from_str::<Json>(&text).unwrap_or(Json::String(text))
-        } else {
-            Json::String(text)
-        };
-        Ok(Value::from_json(
-            &json!({ "status": status, "headers": headers, "body": body }),
-        ))
+        Ok(request)
     }
+}
+
+/// An answer's headers and its body - each part of a successful answer of events handed to `part` as it arrives - the
+/// body as the text that came.
+async fn read_parts(
+    mut answer: reqwest::Response,
+    mut part: crate::chat::Parts<'_>,
+) -> Result<(serde_json::Map<String, Json>, Json), String> {
+    let status = answer.status().as_u16();
+    let mut headers = serde_json::Map::new();
+    for (name, value) in answer.headers() {
+        if let Ok(v) = value.to_str() {
+            headers.insert(name.as_str().to_owned(), Json::String(v.to_owned()));
+        }
+    }
+    let kind = headers
+        .get("content-type")
+        .and_then(Json::as_str)
+        .unwrap_or_default();
+    let is_json = kind.contains("json");
+    let events = (200..300).contains(&status) && kind.contains("event-stream");
+    let mut body = Vec::new();
+    while let Some(chunk) = answer.chunk().await.map_err(|e| describe(&e))? {
+        if body.len() + chunk.len() > MAX_ANSWER {
+            return Err(format!("an answer of more than {MAX_ANSWER} bytes"));
+        }
+        if events {
+            part(&chunk);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    crate::usage::received(body.len());
+    let text = String::from_utf8_lossy(&body).into_owned();
+    let body = if is_json {
+        serde_json::from_str::<Json>(&text).unwrap_or(Json::String(text))
+    } else {
+        Json::String(text)
+    };
+    Ok((headers, body))
 }

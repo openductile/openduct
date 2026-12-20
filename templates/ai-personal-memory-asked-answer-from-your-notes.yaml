@@ -1,0 +1,90 @@
+format: 2
+name: Personal memory, asked - answer from your notes
+description: >-
+  The part of a personal memory that answers a question from the notes "Personal memory, captured - keep a note"
+  keeps, for the workflows that take questions in - "Personal memory, captured and asked on Telegram" and "Personal
+  memory, asked in a chat" run it, and so can any workflow of yours (run_workflow, with the question). The question
+  goes to your AI credential's embedding model to make its vector, and the six notes nearest it in meaning (with a
+  score of at least 0.25) are found in the data table notes. A model is then given the question and those notes only
+  - each note's number, the day it was kept, its source, its text, and its page's title and first 1,500 characters
+  when it has one - and answers from them alone, saying which notes it used. When it finds no answer in them, or no
+  note is near the question, the answer says plainly that the notes do not hold it (with no note near, no model is
+  asked at all). It gives the answer, the notes it used (their ids, text and links) and a reply ready to send.
+  Needs: an AI credential called model with an embedding model, and the data table notes.
+category: AI
+trigger: manual
+# What a test runs on: what a calling workflow gives it.
+sample:
+  question: Where is the March offsite?
+steps:
+  - name: question
+    set:
+      text: '{{ Left(Trim(Coalesce(value.question, "")), 1000) }}'
+  - name: search
+    if:
+      when: "{{ Len(steps.question.text) > 0 }}"
+      then:
+        - name: vector
+          embed: { credential: model, input: "{{ steps.question.text }}" }
+          retry: { attempts: 3, wait: 20s }
+        - name: found
+          table:
+            name: notes
+            action: get
+            # Each model scores related texts in its own range: raise the least score when unrelated notes come back,
+            # lower it when related ones do not (Preview shows each note's score).
+            nearest: { column: embedding, to: "{{ steps.vector.embedding }}", limit: 6, min_score: 0.25 }
+  - name: notes
+    set:
+      count: "{{ If(IsMissing(steps.found), 0, CountRows(steps.found)) }}"
+      # Each note as the model reads it: its number, the day it was kept, where from, its text, and its page.
+      listed: >-
+        {{ If(IsMissing(steps.found), "", Concat(ForAll(Sequence(CountRows(steps.found)) As n, With({ note:
+        Index(steps.found, n) }, "[" & n & "] " & Text(note.created_at, "yyyy-MM-dd") & ", from " & note.source & ": "
+        & note.text & If(And(IsBlank(note.page_title), IsBlank(note.page_text)), "", Char(10) & "The page " &
+        Coalesce(note.page_title, "") & ": " & Left(Coalesce(note.page_text, ""), 1500)))), Value, Char(10) & Char(10))) }}
+  - name: asked
+    if:
+      when: "{{ steps.notes.count > 0 }}"
+      then:
+        - name: model
+          ai:
+            credential: model
+            system: >-
+              You answer one person's question from their own notes, numbered below, and from nothing else: not what
+              you know, not what seems likely. Use only what the notes say, and cite each note you use by its number in
+              square brackets, as [2]. If the notes do not hold the answer, set found to false and say so in one
+              sentence. Answer in the language of the question, in at most five sentences.
+            prompt: '{{ "Question: " & steps.question.text & Char(10) & Char(10) & "Notes:" & Char(10) & steps.notes.listed }}'
+            schema:
+              type: object
+              properties:
+                found: { type: boolean, description: Whether the notes hold the answer }
+                answer: { type: string, description: "The answer, citing notes as [1]" }
+                used: { type: array, items: { type: integer, minimum: 1 }, description: The numbers of the notes the answer uses }
+              required: [found, answer, used]
+            max_tokens: 600
+          retry: { attempts: 2, wait: 20s }
+  # What the calling workflow is given: this, the run's last step.
+  - name: answer
+    set:
+      found: "{{ And(steps.notes.count > 0, Not(IsMissing(steps.model)), steps.model.json.found = true) }}"
+      text: >-
+        {{ If(And(steps.notes.count > 0, Not(IsMissing(steps.model)), steps.model.json.found = true),
+        steps.model.json.answer, "Your notes do not hold the answer to that.") }}
+      # The notes the answer used, each once, in the order of their numbers.
+      notes: >-
+        {{ If(And(steps.notes.count > 0, Not(IsMissing(steps.model)), steps.model.json.found = true),
+        ForAll(Sort(Distinct(Filter(steps.model.json.used As n, And(n >= 1, n <= steps.notes.count)), Value), Value) As n,
+        With({ note: Index(steps.found, n) }, { number: n, id: note.id, text: note.text, link: note.link,
+        kept_at: note.created_at, score: note.score })), []) }}
+  - name: reply
+    set:
+      found: "{{ steps.answer.found }}"
+      answer: "{{ steps.answer.text }}"
+      notes: "{{ steps.answer.notes }}"
+      # The answer and, under it, the start of each note it used: ready to send as a message.
+      text: >-
+        {{ steps.answer.text & If(CountRows(steps.answer.notes) = 0, "", Char(10) & Char(10) & Concat(ForAll(steps.answer.notes
+        As note, "[" & note.number & "] " & Text(note.kept_at, "yyyy-MM-dd") & ": " & Left(note.text, 160) &
+        If(IsBlank(note.link), "", " " & note.link)), Value, Char(10))) }}

@@ -23,8 +23,6 @@ use crate::workflows::now_ms;
 
 /// The runs read back from each workflow's history for a period.
 const MEASURED: i64 = 500;
-/// The most CatchErr records counted for a workflow.
-const COUNTED_WAITING: i64 = 500;
 /// Failures in a period from which a workflow is said to keep failing.
 const FAILING: u64 = 3;
 /// The runs shown as recent activity.
@@ -71,6 +69,11 @@ fn credentials_named(definition: &Value, into: &mut BTreeSet<String>) {
                     if let Some(name) = v.as_str().filter(|n| !n.trim().is_empty()) {
                         into.insert(name.to_owned());
                     }
+                } else if k == "via"
+                    && let Some(name) = v.as_str().filter(|n| !n.trim().is_empty())
+                {
+                    // a run's file shared by link through a store (a messenger's via is a record, walked below)
+                    into.insert(name.to_owned());
                 } else {
                     credentials_named(v, into);
                 }
@@ -85,7 +88,14 @@ fn credentials_named(definition: &Value, into: &mut BTreeSet<String>) {
     }
 }
 
-fn alert(key: String, level: &str, title: String, detail: String, label: &str, path: String) -> Value {
+pub(crate) fn alert(
+    key: String,
+    level: &str,
+    title: String,
+    detail: String,
+    label: &str,
+    path: String,
+) -> Value {
     json!({ "key": key, "level": level, "title": title, "detail": detail, "action": { "label": label, "path": path } })
 }
 
@@ -97,7 +107,12 @@ fn not_started(w: &WorkflowRecord, definition: &Value, last_at: Option<i64>, now
     let expect = openduct_flow::watch::expected(definition.get("expect_run_every")).ok()?;
     let saved = i64::try_from(w.updated).unwrap_or(0).saturating_mul(1000);
     let since = last_at.unwrap_or(0).max(saved);
-    let late = openduct_flow::watch::late(&workflow.trigger, expect, since, now)?;
+    // Of several triggers, the one whose run was due first.
+    let late = workflow
+        .triggers
+        .iter()
+        .filter_map(|t| openduct_flow::watch::late(&t.trigger, expect, since, now))
+        .min_by_key(|l| l.due)?;
     let due = openduct_flow::runner::iso(late.due);
     let before = match last_at {
         Some(t) => format!("Its last run started {}.", openduct_flow::runner::iso(t)),
@@ -159,18 +174,13 @@ async fn summary(state: &State, workspace: &str, range: Range, admin: bool) -> V
         if runs.is_empty() {
             never += 1;
         }
-        let waiting = last(
-            state,
-            &w.id,
-            Topics::of(&w.id).failed,
-            COUNTED_WAITING,
-            w.failed_from,
-        )
-        .await
-        .map_or(0, |found| u64::try_from(found.len()).unwrap_or(0));
+        // What CatchErr still holds: its records less those tried, run again or resolved since.
+        let held = crate::catcherr::held_of(state, w).await.unwrap_or_default();
+        let waiting = u64::try_from(held.len()).unwrap_or(0);
         waiting_all += waiting;
         let (mut w_runs, mut w_failed, mut w_saved) = (0u64, 0u64, 0u64);
-        let hidden = crate::run_views::hides(&crate::workflows::definition_of(state, w).await);
+        let definition = crate::workflows::definition_of(state, w).await;
+        let hidden = crate::run_views::hides(&definition);
         // Newest first, as the history gives them.
         for run in &runs {
             let when = at(run, "/at").as_i64().unwrap_or(0);
@@ -220,7 +230,10 @@ async fn summary(state: &State, workspace: &str, range: Range, admin: bool) -> V
             "last_status": latest.and_then(|r| at(r, "/status").as_str()),
         }));
         let path = format!("/workflows/{}", w.id);
-        if waiting > 0 {
+        // A workflow that says how CatchErr looks after its records is alerted by their state and age (catcherr.rs).
+        if definition.get("catcherr").is_some_and(|c| !c.is_null()) {
+            alerts.extend(crate::catcherr::alerts(w, &definition, &held, now_ms()));
+        } else if waiting > 0 {
             alerts.push(alert(
                 format!("waiting/{}", w.id),
                 "critical",
@@ -269,6 +282,7 @@ async fn summary(state: &State, workspace: &str, range: Range, admin: bool) -> V
             ));
         }
     }
+    alerts.extend(crate::testing::checks::alerts(state, workspace, from).await); // testing safely
     if admin && let Some(dir) = state.log_dir.clone() {
         let since = u128::try_from(from).unwrap_or(0) * 1_000_000;
         let errors = tokio::task::spawn_blocking(move || crate::logs::count_errors(&dir, since))
@@ -492,5 +506,17 @@ mod tests {
             found.into_iter().collect::<Vec<_>>(),
             ["docs-db", "ranker", "vectors", "writer"]
         );
+    }
+
+    // a run's file shared by link through a store; a messenger's via names its credential inside
+    #[test]
+    fn the_store_a_file_is_shared_through_is_found_and_a_messenger_s_credential_too() {
+        let definition = json!({ "steps": [
+            { "share_file": { "file": "{{ value.photo }}", "via": "media" } },
+            { "form": { "fields": [], "via": { "app": "slack", "credential": "team", "to": "#ops" } } },
+        ] });
+        let mut found = BTreeSet::new();
+        credentials_named(&definition, &mut found);
+        assert_eq!(found.into_iter().collect::<Vec<_>>(), ["media", "team"]);
     }
 }

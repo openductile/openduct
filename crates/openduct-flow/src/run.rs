@@ -95,6 +95,11 @@ pub struct StepRecord {
     pub print: String,
     /// The step it undid, for a step of an `undo`.
     pub undo_of: Option<String>,
+    /// For a step that failed: what its requests came to - not sent, answered, or may have arrived.
+    pub failure: Option<crate::delivery::Failure>,
+    /// What changed in the shape of its answer, when a field the workflow reads went missing or changed kind
+    /// ([`crate::shape_change`]).
+    pub shape_change: Option<Value>,
     /// Whether the run's journal has it: written, or taken from it.
     pub(crate) journaled: bool,
 }
@@ -111,9 +116,24 @@ pub struct RunRecord {
     pub lineage: crate::lineage::Lineage,
     /// The workflow's goal, measured: only for a run that ended well, of a workflow that has one.
     pub goal: Option<crate::runs::goal::Measured>,
+    /// What changed in the shape of what started it ([`crate::shape_change`]).
+    pub shape_change: Option<Value>,
 }
 
 impl RunRecord {
+    /// For a run that failed at a step: what that step's requests came to.
+    #[must_use]
+    pub fn failure(&self) -> Option<crate::delivery::Failure> {
+        let Outcome::Failed { at, .. } = &self.outcome else {
+            return None;
+        };
+        self.steps
+            .iter()
+            .rev()
+            .find(|s| s.name == *at && s.error.is_some())
+            .and_then(|s| s.failure)
+    }
+
     pub fn to_json(&self) -> Json {
         let (status, at, error) = match &self.outcome {
             Outcome::Done => ("done", None, None),
@@ -148,7 +168,12 @@ impl RunRecord {
                     if let Some(of) = &s.undo_of {
                         fields.insert("undo_of".to_owned(), json!(of));
                     }
+                    // What a failed step's requests came to: not sent, answered, or may have arrived.
+                    if s.error.is_some() {
+                        fields.extend(crate::delivery::Failure::fields(s.failure));
+                    }
                 }
+                shape::into_step(s, &mut step); // an answer that changed shape: what changed
                 // test runs: what is said beside the result.
                 let said = s
                     .test
@@ -161,6 +186,9 @@ impl RunRecord {
             })
             .collect();
         let mut out = json!({ "status": status, "at": at, "error": error, "ms": self.ms, "steps": steps });
+        if let (Outcome::Failed { .. }, Some(fields)) = (&self.outcome, out.as_object_mut()) {
+            fields.extend(crate::delivery::Failure::fields(self.failure()));
+        }
         // a run's own data, saved by its run_data steps
         if let (Some(data), Some(fields)) = (
             crate::runs::data::of(self.steps.iter().map(|s| (s.kind, &s.result))),
@@ -171,6 +199,7 @@ impl RunRecord {
         if let (Some(goal), Some(fields)) = (&self.goal, out.as_object_mut()) {
             fields.insert("goal".to_owned(), goal.to_json());
         }
+        self.shape_into(&mut out); // `changed`, when an answer or the event had changed shape
         // forms-and-resume: what a run that waits waits for.
         if let (Outcome::Waiting { waiting, .. }, Some(fields)) = (&self.outcome, out.as_object_mut()) {
             let mut shown = json!({ "step": waiting.step, "kind": waiting.kind, "until": waiting.until, "since": waiting.since });
@@ -193,27 +222,35 @@ mod child; // another workflow run by a step
 mod compare; // data steps
 mod data; // data steps
 pub(crate) mod defined;
+mod email; // the email step and an app's that sends e-mail: sent once, suppressed addresses left out
 mod extra; // steps in modules of their own
+mod handover; // a step's start: written to the run's journal, or where a stop hands the run over
 mod http; // the http step
 mod respond; // the respond step
 pub(crate) use http::form_encode;
 mod kind_name;
 mod loops;
 mod masked_record; // what a step's model calls masked, in its record
+mod matching; // data steps: the row people meant
 mod merge;
 mod more;
 mod not_again; // errors a next try cannot mend
+pub(crate) use not_again::worth_again;
 mod only_new; // data steps
 mod outside;
+mod price; // the price step: rules read, a cart priced, a quote kept
 // forms-and-resume
 pub(crate) mod pause;
 mod repeat; // steps tried until good
 pub(crate) mod replay; // a run's steps kept from before: a wait, a crash, a run run again
 mod samples; // test runs
+mod shape; // an answer held against the shape kept of it
 mod stand_in; // kept cases
 mod tables; // data tables
 mod together; // steps that go at the same time
+mod tries; // a step tried again, but never a write that may have arrived
 mod undo; // undoing a failed run's steps
+mod video; // make_video: a video asked for, then waited on
 
 pub(crate) use samples::http_sample; // test runs
 
@@ -225,6 +262,7 @@ struct Run<'a> {
     effects: &'a dyn Effects,
     /// The workflow's id: whose state a run keeps, and what an agent's memory is kept under.
     workflow: &'a str,
+    name: &'a str, // a workflow a step runs is told who called it (contract/mod.rs)
     steps: Record,
     records: Vec<StepRecord>,
     /// How many steps it has taken: shared with the branches going at the same time, which count against its limit.
@@ -262,6 +300,9 @@ struct Run<'a> {
     child_paused: std::sync::Mutex<Vec<StepRecord>>,
     /// For a branch going at the same time as others: whether one of them failed, and it is to stop.
     halt: Option<Arc<together::Halt>>,
+    /// The fields the workflow reads from its answers, and what this run saw of them ([`crate::shape_change`]).
+    watch: &'a crate::shape_change::Watch,
+    shape: Arc<tokio::sync::Mutex<crate::shape_change::kept::InRun>>,
 }
 
 enum Flow {
@@ -309,12 +350,15 @@ pub(crate) async fn run_with(
     segment: pause::Segment,
     files: Arc<crate::files::RunFiles>,
 ) -> RunRecord {
+    let tagged = crate::send_guard::identities::tagged(event, effects); // a test customer's: value.test_identity
+    let event = tagged.as_ref().unwrap_or(event);
     let started = Instant::now();
     let limit = workflow.timeout.map_or(MAX_RUN, |t| t.min(MAX_RUN));
     let mut run = Run {
         event,
         effects,
         workflow: &workflow.id, // data tables, AI agents
+        name: &workflow.name,
         steps: Record::new(),
         records: Vec::new(),
         taken: Arc::default(),
@@ -341,18 +385,20 @@ pub(crate) async fn run_with(
         child_kept: std::sync::Mutex::default(),
         child_paused: std::sync::Mutex::default(),
         halt: None,
+        watch: &workflow.shape,
+        shape: Arc::default(),
     };
     run.place.clone_from(&run.segment.place);
     // The caps on what its models cost, with what its steps from before a wait cost: none, or none to hold it to.
     let budget = crate::budget::open(workflow, effects, &run.segment.earlier()).await;
     let held = budget.as_ref().ok().cloned().flatten();
     // A step that is still going when the time is up is stopped where it is.
-    let ran = match budget {
-        Err(error) => Err((
-            workflow.steps.first().map(|s| s.name.clone()).unwrap_or_default(),
-            error,
-        )),
-        Ok(scope) => {
+    let first = || workflow.steps.first().map(|s| s.name.clone()).unwrap_or_default();
+    // What started it, held against the shape kept of it: a change that stops the run fails it before its first step.
+    let (event_shape, stopped) = run.event_shape_checked().await;
+    let ran = match (budget, stopped) {
+        (Err(error), _) | (Ok(_), Some(error)) => Err((first(), error)),
+        (Ok(scope), None) => {
             let steps = tokio::time::timeout(limit, run.steps_of(&workflow.steps, &[]));
             let timed = match scope {
                 Some(scope) => crate::budget::within(scope, steps).await,
@@ -384,6 +430,8 @@ pub(crate) async fn run_with(
         },
         Err((at, error)) => Outcome::Failed { at, error },
     };
+    // One that ended well without the answer its contract says fails: never a quiet success (contract/mod.rs).
+    let outcome = crate::contract::ended(workflow, &run.records, outcome);
     // What the workflow is for, measured once the run has ended well.
     let goal = match (&outcome, &workflow.runs.goal) {
         (Outcome::Done, Some(goal)) => {
@@ -396,10 +444,16 @@ pub(crate) async fn run_with(
         }
         _ => None,
     };
+    // What the run saw of its answers' shapes, kept in one turn: nothing for a test run or a preview.
+    if !workflow.shape.is_empty() {
+        let seen = std::mem::take(&mut *run.shape.lock().await);
+        seen.keep(effects, &workflow.id).await;
+    }
     RunRecord {
         outcome,
         goal,
-        lineage: crate::lineage::Lineage::of(workflow, &run.records, &effects.memory_prefix()),
+        shape_change: event_shape,
+        lineage: crate::lineage::Lineage::of(workflow, event, &run.records, &effects.memory_prefix()),
         steps: run.records,
         ms: millis(started.elapsed()),
         trace: Some(run.trace),
@@ -449,18 +503,6 @@ impl Run<'_> {
             }
             Ok(Flow::Next)
         })
-    }
-
-    async fn step(&mut self, step: &Step, scope: &[(String, Value)]) -> Result<Flow, (String, String)> {
-        let flow = self.step_itself(step, scope).await;
-        // journal: what it recorded handed over, and written once a step that acts outside has ended.
-        self.hand_over();
-        if let (Some(progress), Ok(_)) = (&self.segment.progress, &flow)
-            && (!only_works_out(&step.kind) || progress.due())
-        {
-            progress.save().await;
-        }
-        flow
     }
 
     async fn step_itself(
@@ -582,96 +624,6 @@ impl Run<'_> {
         flow
     }
 
-    /// A step, tried again after a wait while it fails and has tries left; what its model calls mask counted in
-    /// `tally`.
-    async fn tries(
-        &mut self,
-        step: &Step,
-        scope: &[(String, Value)],
-        tally: &crate::masking::Tally,
-    ) -> Result<Flow, (String, String)> {
-        let fail = |why: String| (step.name.clone(), why);
-        let mut wait = step.retry_wait;
-        let started = Instant::now();
-        for attempt in 1..=step.attempts {
-            // What an agent did before it failed is kept for the step's record.
-            let did = crate::agent::partial::Slot::default();
-            let tried = crate::agent::partial::kept(&did, self.once(step, scope));
-            match crate::masking::counted(tally, tried).await {
-                Ok(Done::Value(result)) => {
-                    if result.size() > MAX_RESULT {
-                        return Err(fail(format!("a result of more than {MAX_RESULT} bytes")));
-                    }
-                    self.record(step, attempt, millis(started.elapsed()), result, None);
-                    return Ok(Flow::Next);
-                }
-                Ok(Done::Logged(result, logs)) => {
-                    if result.size() > MAX_RESULT {
-                        return Err(fail(format!("a result of more than {MAX_RESULT} bytes")));
-                    }
-                    self.record(step, attempt, millis(started.elapsed()), result, None);
-                    if let Some(last) = self.records.last_mut() {
-                        last.logs = logs;
-                    }
-                    return Ok(Flow::Next);
-                }
-                // test runs: a sample answer, or a table not made yet, said beside the result.
-                Ok(Done::Noted(result, said)) => {
-                    self.record(step, attempt, millis(started.elapsed()), result, None);
-                    if let Some(last) = self.records.last_mut() {
-                        last.test = Some(said);
-                    }
-                    return Ok(Flow::Next);
-                }
-                Ok(Done::Skip) => {
-                    self.record(step, attempt, millis(started.elapsed()), Value::Bool(false), None);
-                    return Ok(Flow::Skip(step.name.clone()));
-                }
-                Ok(Done::End(None)) => {
-                    self.record(step, attempt, millis(started.elapsed()), Value::Null, None);
-                    return Ok(Flow::End);
-                }
-                // Its record is made when the run goes on and the step ends.
-                Ok(Done::Pause(waiting)) => return Ok(Flow::Pause(waiting)),
-                Ok(Done::End(Some(error))) => {
-                    self.record(
-                        step,
-                        attempt,
-                        millis(started.elapsed()),
-                        Value::Null,
-                        Some(error.clone()),
-                    );
-                    return Err(fail(error));
-                }
-                Err(error) if attempt < step.attempts && not_again::worth_again(&error) => {
-                    tracing::debug!(step = step.name, attempt, error, "a step failed: trying again");
-                    tokio::time::sleep(wait).await;
-                    wait = wait.saturating_mul(2).min(Duration::from_secs(300));
-                }
-                Err(error) => {
-                    let mut result = json!({ "error": error });
-                    if let (Some(Json::Object(did)), Some(fields)) = (did.take(), result.as_object_mut()) {
-                        fields.extend(did.into_iter().filter(|(name, _)| name != "error"));
-                    }
-                    let result = Value::from_json(&result);
-                    self.record(
-                        step,
-                        attempt,
-                        millis(started.elapsed()),
-                        result,
-                        Some(error.clone()),
-                    );
-                    return if step.continue_on_error {
-                        Ok(Flow::Next)
-                    } else {
-                        Err(fail(error))
-                    };
-                }
-            }
-        }
-        Ok(Flow::Next)
-    }
-
     fn record(&mut self, step: &Step, attempts: u32, ms: u64, result: Value, error: Option<String>) {
         // A loop's own record, kept from before: its journal has it.
         let journaled = self.passed(step);
@@ -691,6 +643,8 @@ impl Run<'_> {
             place: self.place.clone(),
             print: self.print_of(&step.name),
             undo_of: self.undo_of.clone(),
+            failure: None,
+            shape_change: None,
             journaled,
         });
     }
@@ -865,53 +819,15 @@ impl Run<'_> {
             Kind::Merge(m) => Done::Value(merge::merge(m, &env)?),
             Kind::DateTime(ops) => Done::Value(more::datetime(ops, &env)?),
             Kind::Respond(respond) => Done::Value(self.respond(respond, &env).await?), // see run/respond.rs
-            Kind::RunWorkflow { workflow, input } => {
-                self.child(&step.name, workflow, input.as_ref(), &env).await? // run/child.rs
+            Kind::RunWorkflow {
+                workflow,
+                input,
+                once,
+            } => {
+                // run/child.rs: boxed, so a step's future does not hold a whole run's
+                Box::pin(self.child(&step.name, workflow, (input.as_ref(), once.as_ref()), &env)).await?
             }
-            Kind::Email(mail) => {
-                let credential = self.effects.credential(&mail.credential)?;
-                if !matches!(credential.kind.as_str(), "smtp" | "test") {
-                    return Err(format!(
-                        "{} is a {} credential: an email step takes an smtp one",
-                        mail.credential, credential.kind
-                    ));
-                }
-                let render =
-                    |t: &crate::Template, name: &str| t.render(&env).map_err(|e| format!("{name}: {e}"));
-                let list = |t: Option<&crate::Template>, name: &str| -> Result<Vec<String>, String> {
-                    Ok(match t {
-                        None => Vec::new(),
-                        Some(t) => render(t, name)?
-                            .split([',', ';'])
-                            .map(str::trim)
-                            .filter(|a| !a.is_empty())
-                            .map(str::to_owned)
-                            .collect(),
-                    })
-                };
-                let optional = |t: Option<&crate::Template>, name: &str| -> Result<Option<String>, String> {
-                    t.map(|t| render(t, name)).transpose()
-                };
-                let request = EmailRequest {
-                    credential,
-                    to: list(Some(&mail.to), "to")?,
-                    cc: list(mail.cc.as_ref(), "cc")?,
-                    bcc: list(mail.bcc.as_ref(), "bcc")?,
-                    reply_to: optional(mail.reply_to.as_ref(), "reply_to")?.filter(|r| !r.trim().is_empty()),
-                    subject: render(&mail.subject, "subject")?,
-                    text: optional(mail.text.as_ref(), "text")?,
-                    html: optional(mail.html.as_ref(), "html")?,
-                    // files
-                    attachments: crate::files::steps::attachments(
-                        self.effects,
-                        &self.files,
-                        &mail.attachments,
-                        &env,
-                    )
-                    .await?,
-                };
-                Done::Value(self.effects.email(request).await?)
-            }
+            Kind::Email(mail) => self.email_step(step, mail, &env).await?, // run/email.rs: once, suppressed
             // data tables: a script given the workflow's state.
             // steps on this machine's interpreter: run there, or shown in a test run.
             Kind::Script {
@@ -964,7 +880,10 @@ impl Run<'_> {
                 Done::Logged(fields.get("result").cloned().unwrap_or(Value::Null), logs)
             }
             Kind::App(app) => self.app_step(step, app, &env).await?, // the run's files to the model
-            Kind::Defined(d) => samples::app(self, d, &env, self.key_for(&step.name)).await?, // test runs: or its example
+            Kind::Defined(d) => match &d.sending {
+                Some(s) => self.app_send(step, d, s, &env).await?, // it sends e-mail: run/email.rs
+                None => samples::app(self, d, &env, self.key_for(&step.name)).await?, // test runs: or its example
+            },
             Kind::Http(http) => self.http_step(&step.name, http, &env).await?, // see run/http.rs
             Kind::Topic { name, key, value } => {
                 let key = key.as_ref().map(|k| k.render(&env)).transpose()?;
@@ -1027,28 +946,6 @@ impl Run<'_> {
             | Kind::Pause(_) => Done::Value(Value::Null),
         })
     }
-}
-
-/// Whether a step only works something out from what the run has - its record is written to the journal with the
-/// next step's that acts outside - rather than reach outside, or take a while.
-fn only_works_out(kind: &Kind) -> bool {
-    matches!(
-        kind,
-        Kind::Set(_)
-            | Kind::Where(_)
-            | Kind::If { .. }
-            | Kind::Switch { .. }
-            | Kind::ForEach { .. }
-            | Kind::Parallel(_)
-            | Kind::Repeat(_)
-            | Kind::List(_)
-            | Kind::Group(_)
-            | Kind::Merge(_)
-            | Kind::DateTime(_)
-            | Kind::RunData(_)
-            | Kind::Stop { .. }
-            | Kind::Lookup { .. }
-    )
 }
 
 enum Done {

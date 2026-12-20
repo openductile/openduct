@@ -261,7 +261,7 @@ impl CanSource {
 // ------------------------------------------------------------------------------------------------------ sink
 
 #[derive(Debug)]
-pub struct CanSink {
+pub(crate) struct CanSink {
     interface: String,
     filters: Vec<Filter>,
     wait: Duration,

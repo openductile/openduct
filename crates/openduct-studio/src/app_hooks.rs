@@ -8,6 +8,9 @@
 //! (answered as they ask). Where the app's API allows, turning the workflow on registers its address with the app
 //! (what that gives, the signing secret, kept sealed in the credential for that workflow alone), and turning it off
 //! takes it away. A workflow started by an app's poll is run by its runner (see `openduct_flow::runner`).
+//!
+//! Of a workflow's several triggers, each app's that takes deliveries has its own address, `/hooks/<hook>/<name>`
+//! (hooks.rs), its own registration with its app and its own signing secret.
 
 use std::sync::OnceLock;
 
@@ -22,7 +25,7 @@ use serde_json::{Value, json};
 
 use crate::State;
 use crate::http::{Answer, Call, json as answer_json, problem};
-use crate::model::{PRODUCTION, WorkflowRecord};
+use crate::model::WorkflowRecord;
 use crate::workflows::{definition_of, now_ms, queued};
 
 /// The deliveries this node took lately: one sent again is not run again.
@@ -36,10 +39,14 @@ pub(crate) fn takes_deliveries(trigger: &Trigger) -> bool {
     matches!(trigger, Trigger::App(t) if t.definition().is_some_and(|(_, d)| d.hook().is_some()))
 }
 
-/// The whole address of a workflow's hook, as the app is given it and signs it.
-fn address(state: &State, call: &Call, record: &WorkflowRecord) -> String {
+/// The whole address of a workflow's hook, as the app is given it and signs it: of several triggers, the one called
+/// `name`'s.
+fn address(state: &State, call: &Call, record: &WorkflowRecord, name: Option<&str>) -> String {
     let scheme = if state.secure_cookies { "https" } else { "http" };
-    format!("{scheme}://{}/hooks/{}", call.host, record.hook)
+    match name {
+        Some(name) => format!("{scheme}://{}/hooks/{}/{name}", call.host, record.hook),
+        None => format!("{scheme}://{}/hooks/{}", call.host, record.hook),
+    }
 }
 
 /// Headers a run is shown: not the signature, nor anything that signs in.
@@ -53,8 +60,15 @@ fn shown_headers(call: &Call, signature: &str) -> Value {
     Value::Object(shown)
 }
 
-/// A delivery from an app to a workflow it starts.
-pub(crate) async fn deliver(state: &State, call: &Call, record: &WorkflowRecord, t: &AppTrigger) -> Answer {
+/// A delivery from an app to a workflow it starts: to its trigger called `name`, of several.
+pub(crate) async fn deliver(
+    state: &State,
+    call: &Call,
+    record: &WorkflowRecord,
+    t: &AppTrigger,
+    named: &openduct_flow::Named,
+) -> Answer {
+    let name = named.name.as_deref();
     let Some((app, def)) = t.definition() else {
         return problem(StatusCode::NOT_FOUND, "no such webhook");
     };
@@ -66,7 +80,7 @@ pub(crate) async fn deliver(state: &State, call: &Call, record: &WorkflowRecord,
     };
     // messaging: an app checking the address while the workflow is being turned on (Microsoft Graph's
     // validationToken) is answered with what it asks back, before anything else.
-    let checked_at = address(state, call, record);
+    let checked_at = address(state, call, record, name);
     let check = Delivery {
         method: call.method.as_str(),
         address: &checked_at,
@@ -84,14 +98,21 @@ pub(crate) async fn deliver(state: &State, call: &Call, record: &WorkflowRecord,
     if !record.active {
         return problem(StatusCode::SERVICE_UNAVAILABLE, "the workflow is a draft");
     }
-    let Some(credential) = state.vault.get(&record.workspace, PRODUCTION, &t.credential) else {
+    // credential sharing: as the workflow's runs read it.
+    let by = crate::credential_sharing::acting(state, record).await;
+    // outside stores of secrets: a field kept in one, read from it.
+    let Some(credential) = state
+        .effects_as(&record.workspace, by.as_deref())
+        .ok()
+        .and_then(|e| e.credential(&t.credential).ok())
+    else {
         return problem(
             StatusCode::SERVICE_UNAVAILABLE,
             "the workflow's credential is missing",
         );
     };
-    let secret = hook::secret_of(hook_def, &credential, &record.id);
-    let address = address(state, call, record);
+    let secret = hook::secret_of(hook_def, &credential, &hook::registered_as(&record.id, name));
+    let address = address(state, call, record, name);
     let delivery = Delivery {
         method: call.method.as_str(),
         address: &address,
@@ -100,6 +121,12 @@ pub(crate) async fn deliver(state: &State, call: &Call, record: &WorkflowRecord,
         content_type: &call.content_type,
         body: &call.raw,
     };
+    // An approval answered in the chat: a press of its button is its answer, taken before the trigger sees it.
+    if let Some(answer) =
+        crate::presses::taken(state, record, t, (&app.id, secret.as_deref()), &delivery).await
+    {
+        return answer;
+    }
     let now = now_ms();
     let runs = match hook::check(def, secret.as_deref(), &t.settings, &delivery, now) {
         Err(refused) => {
@@ -119,15 +146,20 @@ pub(crate) async fn deliver(state: &State, call: &Call, record: &WorkflowRecord,
     let (mut started, mut repeated) = (Vec::new(), 0);
     for (id, event) in runs {
         if let Some(id) = &id
-            && !replays().first_time(&format!("{}/{id}", record.id), now)
+            && !replays().first_time(&format!("{}/{id}", hook::registered_as(&record.id, name)), now)
         {
             repeated += 1;
             continue;
         }
         let value: Value = serde_json::from_str(&event.to_json()).unwrap_or(Value::Null);
-        let details = json!({
-            "trigger": "app", "app": app.id, "when": t.when, "id": id, "at": runner::iso(now), "headers": headers,
-        });
+        let details = runner::named_json(
+            json!({
+                "trigger": "app", "app": app.id, "when": t.when, "id": id, "at": runner::iso(now), "headers": headers,
+            }),
+            name,
+        );
+        // Who sent it (the app's own sender, unless the trigger says): one sender's runs in order (model/lane.rs).
+        let details = named.keyed(&value, details);
         match queued(state, &record.id, &value, &details).await {
             Ok(run) => started.push(run),
             Err(e) => return problem(StatusCode::SERVICE_UNAVAILABLE, &e),
@@ -160,8 +192,8 @@ fn challenge(answer: &Value) -> Answer {
     response
 }
 
-/// The workflow whose hook this is, and its app trigger.
-async fn hooked(state: &State, hook: &str) -> Option<(WorkflowRecord, AppTrigger)> {
+/// The workflow whose hook this is, and the app trigger the rest of the address (`rest`) is for.
+async fn hooked(state: &State, hook: &str, rest: &str) -> Option<(WorkflowRecord, AppTrigger)> {
     let record = state
         .model
         .workflows
@@ -171,9 +203,11 @@ async fn hooked(state: &State, hook: &str) -> Option<(WorkflowRecord, AppTrigger
         .map(|(_, w)| w)
         .find(|w| w.hook == hook && w.deleted.is_none())?;
     let definition = definition_of(state, &record).await;
-    match crate::custom_apps::workflow(&record.workspace, &definition, Some(&record.id))
-        .ok()?
+    let workflow = crate::custom_apps::workflow(&record.workspace, &definition, Some(&record.id)).ok()?;
+    match crate::hooks::addressed(&workflow, rest, |t| matches!(t, Trigger::App(_)))?
+        .0
         .trigger
+        .clone()
     {
         Trigger::App(t) => Some((record, t)),
         _ => None,
@@ -182,13 +216,26 @@ async fn hooked(state: &State, hook: &str) -> Option<(WorkflowRecord, AppTrigger
 
 /// A GET to a hook: an app checking the address before it sends deliveries (Meta's), answered with its challenge.
 pub(crate) async fn confirm(state: &State, call: &Call, hook: &str) -> Answer {
-    let Some((record, t)) = hooked(state, hook).await else {
+    let rest = call
+        .path
+        .trim_start_matches('/')
+        .splitn(3, '/')
+        .nth(2)
+        .unwrap_or_default();
+    let Some((record, t)) = hooked(state, hook, rest).await else {
         return problem(StatusCode::NOT_FOUND, "no such webhook");
     };
     let Some((_, def)) = t.definition() else {
         return problem(StatusCode::NOT_FOUND, "no such webhook");
     };
-    let Some(credential) = state.vault.get(&record.workspace, PRODUCTION, &t.credential) else {
+    // credential sharing: as the workflow's runs read it.
+    let by = crate::credential_sharing::acting(state, &record).await;
+    // outside stores of secrets: a field kept in one, read from it.
+    let Some(credential) = state
+        .effects_as(&record.workspace, by.as_deref())
+        .ok()
+        .and_then(|e| e.credential(&t.credential).ok())
+    else {
         return problem(
             StatusCode::SERVICE_UNAVAILABLE,
             "the workflow's credential is missing",
@@ -212,12 +259,27 @@ pub(crate) async fn turned(
     on: bool,
 ) -> Result<(), Answer> {
     let definition = definition_of(state, record).await;
-    let Ok(workflow) = crate::custom_apps::workflow(&record.workspace, &definition, Some(&record.id)) else {
+    // Read as written: one a policy now refuses is still taken away from its app when it is turned off.
+    let Ok(workflow) = crate::custom_apps::read(&record.workspace, &definition, Some(&record.id)) else {
         return Ok(());
     };
-    let Trigger::App(t) = &workflow.trigger else {
-        return Ok(());
-    };
+    for named in workflow.triggers_where(|t| matches!(t, Trigger::App(_))) {
+        if let Trigger::App(t) = &named.trigger {
+            registered(state, call, record, t, named.name.as_deref(), on).await?;
+        }
+    }
+    Ok(())
+}
+
+/// One app trigger's address registered with its app (or taken away), as [`turned`] says.
+async fn registered(
+    state: &State,
+    call: &Call,
+    record: &WorkflowRecord,
+    t: &AppTrigger,
+    name: Option<&str>,
+    on: bool,
+) -> Result<(), Answer> {
     let Some((app, def)) = t.definition() else {
         return Ok(());
     };
@@ -230,7 +292,8 @@ pub(crate) async fn turned(
     let effects = state
         .effects_for(&record.workspace)
         .map_err(|e| problem(StatusCode::SERVICE_UNAVAILABLE, &e))?;
-    let address = address(state, call, record);
+    let address = address(state, call, record, name);
+    let kept_as = hook::registered_as(&record.id, name);
     let done = if on {
         // One registered before (turned on, and off without taking it away) goes first: the app keeps one.
         let _ = hook::unregister(
@@ -239,7 +302,7 @@ pub(crate) async fn turned(
             def,
             &t.settings,
             &t.credential,
-            &record.id,
+            &kept_as,
             &address,
         )
         .await;
@@ -249,7 +312,7 @@ pub(crate) async fn turned(
             def,
             &t.settings,
             &t.credential,
-            &record.id,
+            &kept_as,
             &address,
         )
         .await
@@ -261,7 +324,7 @@ pub(crate) async fn turned(
             def,
             &t.settings,
             &t.credential,
-            &record.id,
+            &kept_as,
             &address,
         )
         .await

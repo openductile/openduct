@@ -247,8 +247,8 @@ fn a_chat_trigger_is_checked_with_its_workflow() {
         "{e}"
     );
     let w = Workflow::parse("name: x\ntrigger:\n  chat:\n").unwrap();
-    let openduct_flow::Trigger::Chat(chat) = &w.trigger else {
-        panic!("{:?}", w.trigger)
+    let openduct_flow::Trigger::Chat(chat) = &w.triggers[0].trigger else {
+        panic!("{:?}", w.triggers[0].trigger)
     };
     assert_eq!(chat.history, 10);
     assert_eq!(chat.streamed_step(&w.steps), None, "no steps: nothing to stream");

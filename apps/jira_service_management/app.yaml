@@ -1,0 +1,121 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Jira Service Management: written by hand from Atlassian's Jira Service Management Cloud REST API, read
+# 2026-12-19: the introduction at https://developer.atlassian.com/cloud/jira/service-desk/rest/intro/ (basic
+# authentication for scripts; pages by start and limit, answered {start, limit, size, isLastPage, values, _links}),
+# Basic auth for REST APIs at https://developer.atlassian.com/cloud/jira/service-desk/basic-auth-for-rest-apis/
+# (the account's email address and an API token), and the API's description ("Service Management Public REST
+# API", OpenAPI) at https://developer.atlassian.com/cloud/jira/service-desk/swagger.v3.json: Get service desks
+# (GET /rest/servicedeskapi/servicedesk), Get queues (GET .../servicedesk/{serviceDeskId}/queue, includeCount),
+# Create customer request (POST .../request: serviceDeskId, requestTypeId, requestFieldValues, raiseOnBehalfOf,
+# requestParticipants), Get customer requests (GET .../request: searchTerm, requestStatus CLOSED_REQUESTS,
+# OPEN_REQUESTS or ALL_REQUESTS, serviceDeskId, requestTypeId), Get customer request by id or key (GET
+# .../request/{issueIdOrKey}), Create request comment (POST .../request/{issueIdOrKey}/comment: body, public);
+# refusals as {errorMessage, i18nErrorMessage}. The server https://your-domain.atlassian.net. Labels and
+# descriptions are our own words.
+format: 2
+app: jira_service_management
+name: Jira Service Management
+category: support
+description: "Service requests in Jira Service Management: a request raised, for a customer if you like, requests listed and looked up, a comment added, and the service desks and their queues listed."
+docs: https://developer.atlassian.com/cloud/jira/service-desk/rest/intro/
+hosts: ["*.atlassian.net"]
+base_url: "https://{{ credential.domain }}.atlassian.net/rest/servicedeskapi"
+sign_in:
+  - id: jira_service_management
+    label: "An Atlassian account's API token"
+    fields:
+      - { name: domain, label: "The site's name: acme for acme.atlassian.net" }
+      - { name: email, label: "The Atlassian account's email address" }
+      - { name: api_token, label: "An API token (id.atlassian.com: Security, API tokens)", secret: true }
+    basic: { username: "{{ credential.email }}", password: "{{ credential.api_token }}" }
+error: "status >= 400 && type(value) == map && has(value.errorMessage) && value.errorMessage != null ? string(value.errorMessage) : null"
+default_action: list_requests
+check: list_service_desks
+actions:
+  list_service_desks:
+    label: List service desks
+    description: "The service desks the account may see, each with its id and its project's id, key and name."
+    method: GET
+    path: /servicedesk
+    query: { limit: "50" }
+    items: "has(value.values) ? value.values : []"
+    next: &next "has(value.isLastPage) && value.isLastPage == false && has(value.size) && value.size > 0 ? {'start': value.start + value.size} : null"
+    max_pages: 10
+    output: { id: text, projectId: text, projectName: text, projectKey: text }
+  list_queues:
+    label: List a service desk's queues
+    description: "The queues of one service desk, each with its id, name, the search behind it and how many requests are in it. For the desk's agents."
+    method: GET
+    path: "/servicedesk/{{ input.service_desk_id }}/queue"
+    inputs:
+      - { name: service_desk_id, label: "The service desk's id (from List service desks)", required: true }
+    query: { includeCount: "true", limit: "50" }
+    items: "has(value.values) ? value.values : []"
+    next: *next
+    max_pages: 5
+    output: { id: text, name: text, jql: text, fields: list, issueCount: number }
+  create_request:
+    label: Raise a service request
+    description: "A new request in a service desk, of one of its request types, with a summary and a description - for a customer and with other customers taking part, if you say."
+    write: true
+    method: POST
+    path: /request
+    inputs:
+      - { name: service_desk_id, label: "The service desk's id", required: true }
+      - { name: request_type_id, label: "The request type's id", required: true }
+      - { name: summary, label: "A short summary of the request", required: true }
+      - { name: description, label: "The full description" }
+      - { name: raise_on_behalf_of, label: "The account id of the customer it is raised for" }
+      - { name: request_participants, label: "The account ids of other customers taking part", kind: list }
+    send:
+      serviceDeskId: "{{ input.service_desk_id }}"
+      requestTypeId: "{{ input.request_type_id }}"
+      requestFieldValues:
+        summary: "{{ input.summary }}"
+        description: "{{ input.description }}"
+      raiseOnBehalfOf: "{{ input.raise_on_behalf_of }}"
+      requestParticipants: "{{ input.request_participants }}"
+    output: &request { issueId: text, issueKey: text, summary: text, requestTypeId: text, serviceDeskId: text, createdDate: record, reporter: record, requestFieldValues: list, currentStatus: record }
+  list_requests:
+    label: List service requests
+    description: "The requests the account may see, those with the latest activity first - all of them, or by words in the summary, open or closed, a service desk or a request type."
+    method: GET
+    path: /request
+    inputs:
+      - { name: search_term, label: "Words to look for in the summary" }
+      - { name: request_status, label: "OPEN_REQUESTS, CLOSED_REQUESTS or ALL_REQUESTS" }
+      - { name: service_desk_id, label: "Only requests of this service desk (its id)" }
+      - { name: request_type_id, label: "Only requests of this type (its id; needs the service desk too)" }
+    query:
+      searchTerm: "{{ input.search_term }}"
+      requestStatus: "{{ input.request_status }}"
+      serviceDeskId: "{{ input.service_desk_id }}"
+      requestTypeId: "{{ input.request_type_id }}"
+      limit: "50"
+    items: "has(value.values) ? value.values : []"
+    next: *next
+    max_pages: 10
+    output: *request
+  get_request:
+    label: Look up a service request
+    description: "One request by its key or id, with its summary, the fields it was raised with, status, reporter and when it was made."
+    method: GET
+    path: "/request/{{ input.issue_id_or_key }}"
+    inputs:
+      - { name: issue_id_or_key, label: "The request's key (such as DESK-42) or id", required: true }
+    output: *request
+  add_comment:
+    label: Add a comment to a request
+    description: "A comment on a request, one the customer sees (public) or one only agents see."
+    write: true
+    method: POST
+    path: "/request/{{ input.issue_id_or_key }}/comment"
+    inputs:
+      - { name: issue_id_or_key, label: "The request's key or id", required: true }
+      - { name: body, label: "The comment's text", required: true }
+      - { name: public, label: "The customer sees it (yes unless you say no)", kind: boolean }
+    send:
+      body: "{{ input.body }}"
+      public: "{{ Coalesce(input.public, true) }}"
+    output: { id: text, body: text, public: boolean, author: record, created: record }

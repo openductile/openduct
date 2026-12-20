@@ -31,7 +31,7 @@ pub(crate) async fn roots(state: &State, call: &Call) -> Answer {
     )
 }
 
-/// The tasks a workflow's storage trigger needs beside its runner; none for another trigger.
+/// The tasks each of a workflow's storage triggers needs beside its runner; none for another trigger.
 pub(crate) fn tasks(
     id: &str,
     workflow: &Workflow,
@@ -39,22 +39,29 @@ pub(crate) fn tasks(
     effects: &Arc<dyn openduct_flow::Effects>,
     stopping: &watch::Receiver<bool>,
 ) -> Vec<tokio::task::JoinHandle<()>> {
-    let Trigger::Storage(w) = &workflow.trigger else {
-        return Vec::new();
-    };
-    match w.as_ref() {
-        Watch::Files(f) => vec![tokio::spawn(crate::manager::keep_scheduling(
-            id.to_owned(),
-            f.every,
-            Arc::clone(&state.shared),
-            stopping.clone(),
-        ))],
-        Watch::Channel(c) => vec![tokio::spawn(openduct_flow::storage::listen(
-            id.to_owned(),
-            c.clone(),
-            Arc::clone(&state.shared),
-            Arc::clone(effects),
-            stopping.clone(),
-        ))],
+    let mut tasks = Vec::new();
+    for named in &workflow.triggers {
+        let Trigger::Storage(w) = &named.trigger else {
+            continue;
+        };
+        let name = named.name.clone();
+        tasks.push(match w.as_ref() {
+            Watch::Files(f) => tokio::spawn(crate::manager::keep_scheduling(
+                id.to_owned(),
+                name,
+                f.every,
+                Arc::clone(&state.shared),
+                stopping.clone(),
+            )),
+            Watch::Channel(c) => tokio::spawn(openduct_flow::storage::listen(
+                id.to_owned(),
+                name,
+                c.clone(),
+                Arc::clone(&state.shared),
+                Arc::clone(effects),
+                stopping.clone(),
+            )),
+        });
     }
+    tasks
 }

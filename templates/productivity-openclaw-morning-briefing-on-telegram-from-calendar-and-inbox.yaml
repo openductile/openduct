@@ -1,0 +1,97 @@
+format: 2
+name: An OpenClaw morning briefing on Telegram, from today's calendar and the unanswered mail
+description: >-
+  Each weekday morning, today's meetings are read from Google Calendar and the unread mail Gmail marks important from
+  the last two days. Your OpenClaw agent writes a short briefing from them - how many meetings and when the first
+  starts, what each needs from you, and the mails to answer first - and it arrives on Telegram before the day
+  starts. The counts and times are worked out by formulas, not by the model; email addresses and phone numbers are
+  masked before OpenClaw reads anything, and of each mail it is given only who it is from by name, the subject and
+  the first lines. Needs: a Google Calendar credential called google_calendar, a Gmail credential called gmail, an
+  OpenClaw credential called openclaw (your Gateway, with its Chat Completions endpoint on), and a Telegram
+  credential called telegram.
+category: Productivity
+trigger:
+  schedule: { every: weekday, at: "07:15", timezone: Europe/Berlin }
+# What a test runs on: the time the schedule was due.
+sample:
+  scheduled_at: "2026-12-21T06:15:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the calendar, the Telegram chat the briefing goes to, your time zone, and the
+      # OpenClaw agent that writes it.
+      calendar: '{{ "primary" }}'
+      chat_id: '{{ "123456789" }}'
+      zone: '{{ "Europe/Berlin" }}'
+      agent: '{{ "default" }}'
+  - name: day
+    set:
+      from: "{{ format_time(trunc_time(now(), \"day\")) }}"
+      to: "{{ format_time(add_time(trunc_time(now(), \"day\"), 1, \"days\")) }}"
+  - name: events
+    google_calendar:
+      action: list_events
+      credential: google_calendar
+      calendar_id: "{{ steps.settings.calendar }}"
+      from: "{{ steps.day.from }}"
+      to: "{{ steps.day.to }}"
+    retry: { attempts: 3, wait: 30s }
+  # Each meeting with a start time (an all-day event has none).
+  - name: meetings
+    set:
+      list: >-
+        {{ Sort(ForAll(Filter(If(IsTable(steps.events), steps.events, []), Not(IsBlank(start.dateTime))) As e,
+        { start: e.start.dateTime, title: Coalesce(e.summary, "(no title)"), with: CountRows(Coalesce(e.attendees, [])) }), start) }}
+  - name: today
+    set:
+      count: >-
+        {{ CountRows(filter(steps.meetings.list, m -> format_time(m.start, "%Y-%m-%d", steps.settings.zone) = format_time(now(), "%Y-%m-%d", steps.settings.zone))) }}
+      first: '{{ If(CountRows(steps.meetings.list) = 0, "", format_time(First(steps.meetings.list).start, "%H:%M", steps.settings.zone)) }}'
+  - name: unread
+    gmail:
+      action: search_emails
+      credential: gmail
+      q: "is:unread is:important in:inbox newer_than:2d"
+      max: 10
+    retry: { attempts: 3, wait: 30s }
+  - name: mails
+    for_each:
+      items: "{{ FirstN(If(IsTable(steps.unread), steps.unread, []), 10) }}"
+      steps:
+        - name: mail
+          gmail: { action: read_email_text, credential: gmail, message_id: "{{ item.id }}" }
+          retry: { attempts: 3, wait: 30s }
+          on_error: continue
+  # What the agent is given: the sender's name without the address, the subject and the first lines.
+  - name: facts
+    set:
+      text: >-
+        {{ "Meetings today: " & steps.today.count & If(IsBlank(steps.today.first), "", ", the first at " & steps.today.first) & Char(10) &
+        Concat(steps.meetings.list As m, "- " & format_time(m.start, "%H:%M", steps.settings.zone) & " " & m.title & " (" & m.with & " invited)", Char(10)) &
+        Char(10) & Char(10) & "Unanswered important mail: " & CountRows(steps.mails) & Char(10) &
+        Concat(Filter(steps.mails As r, Not(IsBlank(r.mail.subject))) As r, "- From " & Trim(regex_replace(Coalesce(r.mail.from, ""), "<[^>]*>", "")) & ": " & r.mail.subject &
+        " - " & Left(regex_replace(Coalesce(r.mail.text, ""), "\s+", " "), 300), Char(10)) }}
+  - name: masked
+    guard:
+      text: "{{ steps.facts.text }}"
+      mask: personal
+  - name: briefing
+    openclaw:
+      action: ask_agent
+      credential: openclaw
+      agent: "{{ steps.settings.agent }}"
+      message: >-
+        {{ "Write my morning briefing from the facts below, for a phone screen: at most twelve short lines of plain
+        text. Start with how many meetings there are and when the first starts, exactly as given. Then what each
+        meeting needs from me, then the mails to answer first and why. Add nothing that is not in the facts." &
+        Char(10) & Char(10) & steps.masked.text }}
+    retry: { attempts: 2, wait: 30s }
+  - name: send
+    telegram:
+      action: send
+      credential: telegram
+      chat_id: "{{ steps.settings.chat_id }}"
+      text: >-
+        {{ Left(Coalesce(First(steps.briefing.choices).message.content, "Today: " & steps.today.count & " meeting(s), " &
+        CountRows(steps.mails) & " important mail(s) unanswered."), 3900) }}
+    retry: { attempts: 3, wait: 30s }

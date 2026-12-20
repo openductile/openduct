@@ -16,7 +16,11 @@ openduct workflow test <file> --input <events>   run a workflow on sample events
 openduct workflow test <file> --cases            run a workflow on its kept cases
 openduct workflow compare|replay|compare-models  versions, kept runs and models tried on kept cases
 openduct workflow pull|diff|push|rollback|promote   workflows between a folder and a running studio (see cicd.md)
-openduct app new|check|test|try|list            build an app (see apps.md)
+openduct init [folder]          a folder to write workflows in as files, with AGENTS.md for an AI coding assistant
+openduct reference [topic]      what a workflow file may say: settings, formulas, triggers, steps and apps
+openduct schema workflow        the JSON Schema of a workflow file, for an editor
+openduct mcp                    an MCP server for an AI coding assistant writing workflow files (drafts only)
+openduct app new|check|test|try|list|show       build an app (see apps.md); show: its actions and inputs
 openduct app from-openapi|from-mcp              make an app from an API description or an MCP server
 openduct packages install|list|forget           the packages code steps name, installed ahead of their runs
 openduct cluster status|rebalance|remove-broker  a cluster's brokers and partitions
@@ -50,7 +54,8 @@ settings:
 | `--model-calls-unmasked` | Send workflows' models the text as it is. By default the values with a recognisable shape in a request to a model - e-mail addresses, phone numbers, cards, IBANs, IP addresses, national id numbers, keys, tokens, passwords in links - are replaced by numbered placeholders before it leaves and put back in the answer; names, postal addresses, free text and files' contents are not ([AI steps](../ai-steps.md#what-is-masked-before-a-model-is-asked)). For models of your own, on your own machines. Also `OPENDUCT_MODEL_CALLS_UNMASKED=true`. |
 | `--apps-dir <dir>` | A folder of apps of your own (`<dir>/<id>/app.yaml`), beside those OpenDuct comes with ([apps](../apps.md)). |
 | `--setup-admin <email>`, `--admin-token-file <file>` | Set the studio up as it starts: its admin and a first workspace, and a token that acts as the admin on the API. The first visit then makes no account ([unattended setup](../studio/unattended-setup.md)). |
-| `--no-password-sign-in` | Take no passwords: people come in from the site the studio is part of, or with a token. |
+| `--no-password-sign-in` | Take no passwords: people come in from the site the studio is part of, through an identity provider, or with a token. |
+| `--sign-in-file <file>` | The identity providers people sign in with - OpenID Connect, Entra ID, SAML, LDAP, a proxy in front of the studio - and the roles their groups give ([signing in with an identity provider](../studio/sign-in.md)). Read at start; its secrets are files it names. Also `OPENDUCT_SIGN_IN_FILE`. |
 | `--studio-key-file <file>` | The key credentials are sealed with, from a file kept outside the data directory. A wrong or missing key stops the start. |
 | `--script-memory-mib <n>`, `--scripts-at-once <n>` | The memory each script may take (1024 MiB unless set), and how many run at once (the rest wait their turn). |
 | `--fastest-schedule-secs <n>` | The shortest time a schedule may leave between two runs: a workflow asking for less is refused when saved. |
@@ -68,7 +73,14 @@ settings:
 | `app from-openapi <description>` / `app from-mcp <server>` | Make an app from a vendor's API description, or from the tools of its MCP server ([apps](../apps.md)). |
 | `workflow test <file> --cases` | Run it on its kept cases: which passed, what differed ([kept cases](../studio/cases.md)). |
 | `workflow compare`, `workflow replay`, `workflow compare-models` | Two versions on the same kept cases; a kept run put through this version again, nothing sent; the kept cases run for each of several models ([kept cases](../studio/cases.md)). |
-| `workflow pull`, `diff`, `push`, `rollback`, `promote` | Workflows between a folder and a running studio, and from one environment to the next ([CI/CD](../cicd.md)). |
+| `workflow pull`, `diff`, `push`, `rollback`, `promote` | Workflows between a folder and a running studio, and from one environment to the next ([CI/CD](../cicd.md)). `push --draft` saves drafts only: switched off, a live workflow refused. |
+| `workflow sheet <file> [--out <file>]` | Its handover sheet: one page in plain words, made from the file by rules alone - printed as Markdown, or written as Markdown or a PDF ([handover sheet](../studio/handover-sheet.md)). |
+| `workflow shape <workflow> [--accept <step>]` | What a running studio keeps of the shape of a workflow's answers - the fields it reads from each step's answer, and their kinds - or a step's new answer accepted ([runs](../studio/runs.md#when-an-answer-changes-shape)). |
+| `init [folder]` | A folder to write workflows in as files: `AGENTS.md`, `workflow.schema.json` and an example in `workflows/`; nothing there is overwritten ([workflows as files](../coding-assistants.md)). |
+| `reference [topic] [--json]` | What a workflow file may say: its settings, formulas, triggers and kinds of step; `steps`, `triggers`, `apps`, one kind (`for_each`) or one app, with real examples from the templates. |
+| `app show <app> [--json]` | An app from its definition: actions, their inputs and what they give, its credentials, its triggers, a step to start from. |
+| `schema workflow [--out <file>]` | The JSON Schema (draft-07) of a workflow file, made from what the workflow reader takes and the apps' definitions. |
+| `mcp [--root <dir>] [--studio <url>]` | An MCP server on standard input and output for an AI coding assistant: the reference, the schema, a file checked and tested, workflows pushed as drafts ([building MCP server](../building-mcp.md)). |
 | `packages install <files>`, `packages list`, `packages forget <id>` | The packages the code steps of workflow files name: installed ahead of their runs, listed, or forgotten to be resolved again ([code steps](../studio/code-steps.md)). |
 | `cluster status` | The brokers, how many partitions each holds and leads, and the moves under way. |
 | `cluster rebalance` | Spread the partitions evenly over the brokers, moving as few as possible. |

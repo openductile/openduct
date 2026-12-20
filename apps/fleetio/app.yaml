@@ -1,0 +1,183 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Fleetio: written by hand from Fleetio's API description (OpenAPI, "Fleetio Developer API" 2025-05-05, at
+# https://developer.fleetio.com/schemas/2025-05-05.yaml, read 2026-12-19): the server https://secure.fleetio.com/api;
+# two headers, Authorization "Token <API key>" and Account-Token; lists answered {start_cursor, next_cursor,
+# per_page, estimated_remaining_count, records}, paged by start_cursor with per_page up to 100, filtered as
+# filter[field][operation]=value; List Vehicles, Retrieve Vehicle, Create Service Entry (required: vehicle_id,
+# completed_at, meter_entry_attributes: {value}), Create Fuel Entry (required: vehicle_id, date,
+# meter_entry_attributes; the volume in the vehicle's own unit), List Contacts, List Issues, List Service
+# Reminders; refusals as {status, title, detail, instance}, or {errors: {field: [words]}} (400, 422).
+# Labels and descriptions are our own words.
+format: 2
+app: fleetio
+name: Fleetio
+category: mobility
+description: "Fleetio fleet management: vehicles listed and looked up, service and fuel entries recorded, and service reminders, issues and contacts listed."
+docs: https://developer.fleetio.com/schemas/2025-05-05.yaml
+hosts: [secure.fleetio.com]
+base_url: https://secure.fleetio.com/api
+sign_in:
+  - id: fleetio
+    label: An API key and account token
+    fields:
+      - { name: api_key, label: "An API key (secure.fleetio.com/api_keys)", secret: true }
+      - { name: account_token, label: "The Account-Token (the same page)", secret: true }
+    headers:
+      Authorization: "Token {{ credential.api_key }}"
+      Account-Token: "{{ credential.account_token }}"
+# Fleetio refuses with {"status", "title", "detail"}, or {"errors": {"field": ["words"]}} for what it does not take.
+error: >-
+  status < 400 || type(value) != map ? null
+  : (has(value.detail) && value.detail != null ? string(value.detail)
+  : (has(value.title) ? string(value.title)
+  : (has(value.errors) ? string(value.errors) : null)))
+check: list_vehicles
+actions:
+  list_vehicles:
+    label: List vehicles
+    description: The fleet's vehicles (not archived ones), every page, each with its name, VIN, plate, make, model, year, status, group and meter - or those matching a name, a VIN, a plate, a group or a status.
+    method: GET
+    path: /vehicles
+    inputs:
+      - { name: name, label: "Only vehicles whose name holds this" }
+      - { name: vin, label: "Only the vehicle with this VIN" }
+      - { name: license_plate, label: "Only the vehicle with this plate" }
+      - { name: group_id, label: "Only one group's vehicles (its id)" }
+      - { name: vehicle_status_id, label: "Only vehicles of one status (its id)" }
+    query:
+      "filter[name][like]": "{{ input.name }}"
+      "filter[vin][eq]": "{{ input.vin }}"
+      "filter[license_plate][eq]": "{{ input.license_plate }}"
+      "filter[group_id][eq]": "{{ input.group_id }}"
+      "filter[vehicle_status_id][eq]": "{{ input.vehicle_status_id }}"
+      per_page: "100"
+    items: "has(value.records) ? value.records : []"
+    next: "has(value.next_cursor) && value.next_cursor != null && value.next_cursor != '' ? {'start_cursor': value.next_cursor} : null"
+    max_pages: 20
+    output: &vehicle { id: number, name: text, vin: text, license_plate: text, make: text, model: text, year: number, color: text, vehicle_status_id: number, vehicle_status_name: text, vehicle_type_name: text, group_id: number, group_name: text, ownership: text, fuel_volume_units: text, primary_meter_unit: text, primary_meter_value: text, primary_meter_date: text, service_reminders_count: number, issues_count: number, archived_at: text }
+  get_vehicle:
+    label: Look up a vehicle
+    description: A vehicle by its Fleetio id, with its status, group, meters and counts of entries, reminders and issues.
+    method: GET
+    path: "/vehicles/{{ input.id }}"
+    inputs:
+      - { name: id, label: "The vehicle's id", required: true }
+    output: *vehicle
+  create_service_entry:
+    label: Record a service entry
+    description: A service done on a vehicle - when it was completed and the meter's reading then, with the vendor, a reference, notes and costs if you like.
+    write: true
+    method: POST
+    path: /service_entries
+    inputs:
+      - { name: vehicle_id, label: "The vehicle's id", required: true, kind: number }
+      - { name: completed_at, label: "When it was completed, such as 2026-12-19T13:46:27-06:00", required: true }
+      - { name: meter_value, label: "The meter's reading then, in the vehicle's own unit", required: true, kind: number }
+      - { name: started_at, label: "When it was started" }
+      - { name: vendor_id, label: "The vendor's id", kind: number }
+      - { name: reference, label: "A reference number" }
+      - { name: general_notes, label: "Notes" }
+      - { name: labor_subtotal, label: "The cost of labor", kind: number }
+      - { name: parts_subtotal, label: "The cost of parts", kind: number }
+      - { name: total_amount, label: "The grand total (kept as you give it, not worked out again)", kind: number }
+    send:
+      vehicle_id: "{{ input.vehicle_id }}"
+      completed_at: "{{ input.completed_at }}"
+      started_at: "{{ input.started_at }}"
+      meter_entry_attributes:
+        value: "{{ input.meter_value }}"
+      vendor_id: "{{ input.vendor_id }}"
+      reference: "{{ input.reference }}"
+      general_notes: "{{ input.general_notes }}"
+      labor_subtotal: "{{ input.labor_subtotal }}"
+      parts_subtotal: "{{ input.parts_subtotal }}"
+      total_amount: "{{ input.total_amount }}"
+      manual_total_amount: "{{ If(IsBlank(input.total_amount), Blank(), true) }}"
+    output: { id: number, vehicle_id: number, vehicle_name: text, status: text, date: text, started_at: text, completed_at: text, reference: text, general_notes: text, vendor_id: number, vendor_name: text, labor_subtotal: number, parts_subtotal: number, subtotal: number, total_amount: number, meter_entry: record, created_at: text }
+  create_fuel_entry:
+    label: Record a fuel entry
+    description: A fill-up of a vehicle - when, the meter's reading then, and how much in the vehicle's own unit (US gallons, UK gallons or liters) - with the price a unit, the fuel type and the vendor if you like.
+    write: true
+    method: POST
+    path: /fuel_entries
+    inputs:
+      - { name: vehicle_id, label: "The vehicle's id", required: true, kind: number }
+      - { name: date, label: "When, such as 2026-12-19T13:46:27-06:00", required: true }
+      - { name: meter_value, label: "The meter's reading then, in the vehicle's own unit", required: true, kind: number }
+      - { name: us_gallons, label: "How much, in US gallons (for a vehicle set to US gallons)", kind: number }
+      - { name: uk_gallons, label: "How much, in UK gallons (for a vehicle set to UK gallons)", kind: number }
+      - { name: liters, label: "How much, in liters (for a vehicle set to liters)", kind: number }
+      - { name: price_per_volume_unit, label: "The price of one gallon or liter", kind: number }
+      - { name: fuel_type_id, label: "The fuel type's id", kind: number }
+      - { name: vendor_id, label: "The vendor's id", kind: number }
+      - { name: reference, label: "A reference, such as the receipt's number" }
+      - { name: partial, label: "Not a full tank", kind: boolean }
+      - { name: personal, label: "Personal use", kind: boolean }
+    send:
+      vehicle_id: "{{ input.vehicle_id }}"
+      date: "{{ input.date }}"
+      meter_entry_attributes:
+        value: "{{ input.meter_value }}"
+      us_gallons: "{{ input.us_gallons }}"
+      uk_gallons: "{{ input.uk_gallons }}"
+      liters: "{{ input.liters }}"
+      price_per_volume_unit: "{{ input.price_per_volume_unit }}"
+      fuel_type_id: "{{ input.fuel_type_id }}"
+      vendor_id: "{{ input.vendor_id }}"
+      reference: "{{ input.reference }}"
+      partial: "{{ input.partial }}"
+      personal: "{{ input.personal }}"
+    output: { id: number, vehicle_id: number, vehicle_name: text, date: text, us_gallons: text, uk_gallons: text, liters: text, price_per_volume_unit: number, total_amount: number, fuel_type_id: number, fuel_type_name: text, vendor_id: number, vendor_name: text, partial: boolean, personal: boolean, reference: text, meter_entry: record, created_at: text }
+  list_service_reminders:
+    label: List service reminders
+    description: The reminders of services to come, every page - one vehicle's, or only those overdue, due soon, snoozed or ok - each with its vehicle, its service task, when it is next due and at what meter reading.
+    method: GET
+    path: /service_reminders
+    inputs:
+      - { name: vehicle_id, label: "Only one vehicle's reminders (its id)" }
+      - { name: status, label: "Only ok, overdue, due_soon or snoozed reminders" }
+      - { name: service_task_id, label: "Only reminders of one service task (its id)" }
+    query:
+      "filter[vehicle_id][eq]": "{{ input.vehicle_id }}"
+      "filter[service_reminder_status][eq]": "{{ input.status }}"
+      "filter[service_task_id][eq]": "{{ input.service_task_id }}"
+      per_page: "100"
+    items: "has(value.records) ? value.records : []"
+    next: "has(value.next_cursor) && value.next_cursor != null && value.next_cursor != '' ? {'start_cursor': value.next_cursor} : null"
+    max_pages: 20
+    output: { id: number, active: boolean, vehicle_id: number, service_task_id: number, service_reminder_status: text, next_due_at: text, due_soon_at: text, next_due_primary_meter_value: text, due_soon_primary_meter_value: text, primary_meter_interval: text, time_interval: number, time_frequency: text, snooze_until: text, forecasted_next_due_at: text, vehicle: record, service_task: record, created_at: text, updated_at: text }
+  list_contacts:
+    label: List contacts
+    description: Drivers, technicians and other contacts (not archived ones), every page, each with their name, email, phones, group and job - or those matching an email, a last name or a group.
+    method: GET
+    path: /contacts
+    inputs:
+      - { name: email, label: "Only the contact with this email" }
+      - { name: last_name, label: "Only contacts whose last name holds this" }
+      - { name: group_id, label: "Only one group's contacts (its id)" }
+    query:
+      "filter[email][eq]": "{{ input.email }}"
+      "filter[last_name][like]": "{{ input.last_name }}"
+      "filter[group_id][eq]": "{{ input.group_id }}"
+      per_page: "100"
+    items: "has(value.records) ? value.records : []"
+    next: "has(value.next_cursor) && value.next_cursor != null && value.next_cursor != '' ? {'start_cursor': value.next_cursor} : null"
+    max_pages: 20
+    output: { id: number, name: text, first_name: text, last_name: text, email: text, mobile_phone_number: text, work_phone_number: text, home_phone_number: text, group_id: number, group_name: text, job_title: text, employee_number: text, technician: boolean, vehicle_operator: boolean, employee: boolean, created_at: text, updated_at: text }
+  list_issues:
+    label: List issues
+    description: The issues reported on vehicles and equipment, every page - one vehicle's, or of one state - each with its number, name, state, due date, vehicle and priority.
+    method: GET
+    path: /issues
+    inputs:
+      - { name: vehicle_id, label: "Only one vehicle's issues (its id)" }
+      - { name: state, label: "Only issues of this state, as Fleetio names it" }
+    query:
+      "filter[vehicle_id][eq]": "{{ input.vehicle_id }}"
+      "filter[state][eq]": "{{ input.state }}"
+      per_page: "100"
+    items: "has(value.records) ? value.records : []"
+    next: "has(value.next_cursor) && value.next_cursor != null && value.next_cursor != '' ? {'start_cursor': value.next_cursor} : null"
+    max_pages: 20
+    output: { id: number, number: text, name: text, description: text, state: text, reported_at: text, resolved_at: text, closed_at: text, due_date: text, overdue: boolean, asset_type: text, vehicle: record, equipment: record, reported_by: record, issue_priority: record, assigned_contacts: list, labels: list, created_at: text, updated_at: text }

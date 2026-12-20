@@ -16,6 +16,8 @@ use crate::template::Template;
 pub(super) const REQUEST: &[&str] = &["input", "credential", "page"];
 /// What a sign-in's text reads: the credential's fields alone.
 pub(super) const SIGN_IN: &[&str] = &["credential"];
+/// What an action's `refuse` reads: the step's inputs alone - never the credential, whose secrets its words would show.
+const INPUT: &[&str] = &["input"];
 
 fn said(may: &[&str]) -> String {
     match may {
@@ -99,6 +101,7 @@ pub(super) fn action(a: &Action, at: &str) -> Result<(), String> {
     ] {
         over_answer(e.as_ref(), &format!("{at}.{name}"))?;
     }
+    only(a.refuse.as_ref(), &format!("{at}.refuse"), INPUT)?;
     for (id, o) in &a.by {
         let here = format!("{at}.by.{id}");
         for (name, t) in [("url", &o.url), ("path", &o.path)] {
@@ -112,6 +115,7 @@ pub(super) fn action(a: &Action, at: &str) -> Result<(), String> {
         }
         over_answer(o.result.as_ref(), &format!("{here}.result"))?;
         over_answer(o.error.as_ref(), &format!("{here}.error"))?;
+        only(o.refuse.as_ref(), &format!("{here}.refuse"), INPUT)?;
     }
     Ok(())
 }

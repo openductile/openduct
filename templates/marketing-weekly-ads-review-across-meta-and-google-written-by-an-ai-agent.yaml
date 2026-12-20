@@ -1,0 +1,126 @@
+format: 2
+name: A weekly ads review across Meta and Google, written by an AI agent, by Gmail
+description: >-
+  Each Monday morning the last seven days' numbers are fetched from Meta Ads (Facebook and Instagram) and Google
+  Ads at the same time: what each campaign spent and how many results it brought. The sums are done by formulas -
+  spend and cost per result for each platform, and the five campaigns that bring results most cheaply, first. An AI
+  agent then compares the platforms and writes what to do next - where to move budget, what to pause, what to test
+  - from those numbers alone, and the review arrives in your Gmail with the table under it. Only campaign names and
+  numbers go to the model. Needs: a Meta Ads credential called meta_ads, a Google Ads credential called google_ads,
+  a Gmail credential called gmail, and an AI credential called model.
+category: Marketing
+trigger:
+  schedule: { every: week, on: [monday], at: "07:30", timezone: Europe/London }
+# What a test runs on: the time the schedule was due.
+sample:
+  scheduled_at: "2026-12-14T07:30:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the Google Ads account's id, who the review goes to, your currency, and which Meta
+      # actions count as a result (as Meta names them: lead, purchase, link_click ...).
+      google_customer_id: '{{ "123-456-7890" }}'
+      to: '{{ "owner@example.com" }}'
+      currency: '{{ "GBP" }}'
+      meta_results: '{{ ["lead", "purchase", "offsite_conversion.fb_pixel_purchase", "offsite_conversion.fb_pixel_lead"] }}'
+  - name: week
+    set:
+      from: '{{ format_time(add_time(now(), -7, "days"), "%Y-%m-%d") }}'
+      to: '{{ format_time(add_time(now(), -1, "days"), "%Y-%m-%d") }}'
+  # Both platforms asked at once.
+  - name: fetched
+    parallel:
+      branches:
+        meta:
+          - name: meta_campaigns
+            meta_ads: { action: list_campaigns, credential: meta_ads, effective_status: ACTIVE }
+            retry: { attempts: 3, wait: 30s }
+            on_error: continue
+          - name: meta_each
+            for_each:
+              items: "{{ FirstN(If(IsTable(steps.meta_campaigns), steps.meta_campaigns, []), 50) }}"
+              steps:
+                - name: insight
+                  meta_ads:
+                    action: get_campaign_insights
+                    credential: meta_ads
+                    campaign_id: "{{ item.id }}"
+                    date_from: "{{ steps.week.from }}"
+                    date_to: "{{ steps.week.to }}"
+                  retry: { attempts: 3, wait: 30s }
+                  on_error: continue
+                - name: named
+                  set: { campaign: "{{ item.name }}" }
+        google:
+          - name: google_rows
+            google_ads:
+              action: campaign_performance
+              credential: google_ads
+              customer_id: "{{ steps.settings.google_customer_id }}"
+              period: LAST_7_DAYS
+            retry: { attempts: 3, wait: 30s }
+            on_error: continue
+  # One row a campaign from each platform: its spend and its results.
+  - name: rows
+    javascript: |
+      const num = (v) => { const n = Number(v); return isFinite(n) ? n : 0; };
+      const counted = steps.settings.meta_results;
+      const meta = [];
+      for (const m of steps.meta_each || []) {
+        const i = Array.isArray(m.insight) ? m.insight[0] : null;
+        if (!i) continue;
+        const fromActions = (i.actions || []).filter((a) => counted.includes(a.action_type)).reduce((s, a) => s + num(a.value), 0);
+        meta.push({ platform: "Meta", campaign: i.campaign_name || (m.named || {}).campaign || "", spend: Math.round(num(i.spend) * 100) / 100, results: fromActions, clicks: num(i.clicks) });
+      }
+      const byCampaign = {};
+      for (const r of Array.isArray(steps.google_rows) ? steps.google_rows : []) {
+        const name = (r.campaign || {}).name || "";
+        const g = (byCampaign[name] = byCampaign[name] || { platform: "Google", campaign: name, spend: 0, results: 0, clicks: 0 });
+        g.spend += num((r.metrics || {}).costMicros) / 1e6;
+        g.results += num((r.metrics || {}).conversions);
+        g.clicks += num((r.metrics || {}).clicks);
+      }
+      const google = Object.values(byCampaign).map((g) => ({ ...g, spend: Math.round(g.spend * 100) / 100, results: Math.round(g.results * 10) / 10 }));
+      return { meta, google };
+  - name: sums
+    set:
+      # The five campaigns that bring a result most cheaply, the cheapest first.
+      best: >-
+        {{ With({ meta: steps.rows.meta, google: steps.rows.google },
+        firstn(sort(filter(flatten([meta, google]), r -> r.results > 0), r -> r.spend / max(1, r.results)), 5)) }}
+      platforms: >-
+        {{ ForAll([{ name: "Meta", rows: steps.rows.meta }, { name: "Google", rows: steps.rows.google }] As p,
+        { platform: p.name, campaigns: CountRows(p.rows), spend: Round(Coalesce(Sum(p.rows, spend), 0), 2), results: Coalesce(Sum(p.rows, results), 0),
+        cost_per_result: If(Coalesce(Sum(p.rows, results), 0) > 0, Round(Sum(p.rows, spend) / Sum(p.rows, results), 2), Blank()) }) }}
+      wasted: '{{ FirstN(Sort(Filter(Flatten([steps.rows.meta, steps.rows.google]), And(results = 0, spend > 0)), spend, "desc"), 5) }}'
+  - where: "{{ CountRows(steps.rows.meta) + CountRows(steps.rows.google) > 0 }}"
+  - name: table
+    set:
+      text: >-
+        {{ "By platform (" & steps.week.from & " to " & steps.week.to & ", " & steps.settings.currency & "):" & Char(10) &
+        Concat(steps.sums.platforms As p, "- " & p.platform & ": spent " & fixed(p.spend, 2) & " on " & p.campaigns & " campaign(s), " & p.results & " result(s)" &
+        If(IsBlank(p.cost_per_result), "", ", " & fixed(p.cost_per_result, 2) & " a result"), Char(10)) & Char(10) & Char(10) &
+        "Cheapest results:" & Char(10) & Concat(steps.sums.best As r, "- " & r.platform & " / " & r.campaign & ": " & fixed(r.spend / r.results, 2) & " a result (" & r.results & " for " & fixed(r.spend, 2) & ")", Char(10)) &
+        If(CountRows(steps.sums.wasted) = 0, "", Char(10) & Char(10) & "Spent with no result:" & Char(10) &
+        Concat(steps.sums.wasted As r, "- " & r.platform & " / " & r.campaign & ": " & fixed(r.spend, 2), Char(10))) }}
+  - name: review
+    ai:
+      credential: model
+      system: >-
+        You review a small business's advertising for the week from the numbers given, for its owner. Write: two
+        sentences on how the week went across the platforms; then "Do next" - three to five actions, each a line,
+        naming the campaign and the number that is the reason (move budget to it, pause it, test it). Use only the
+        numbers given and never work out new ones. Plain words, no jargon.
+      prompt: "{{ steps.table.text }}"
+      temperature: 0.2
+      max_tokens: 600
+    retry: { attempts: 2, wait: 20s }
+    on_error: continue
+  - name: send
+    gmail:
+      action: send_email
+      credential: gmail
+      to: "{{ steps.settings.to }}"
+      subject: "Your ads last week: {{ steps.week.from }} to {{ steps.week.to }}"
+      text: '{{ Coalesce(steps.review.text, "The review could not be written this week - the numbers are below.") & Char(10) & Char(10) & steps.table.text }}'
+    retry: { attempts: 3, wait: 30s }

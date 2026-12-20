@@ -1,0 +1,138 @@
+format: 2
+name: A live dashboard page of your Google Sheet, with a short note on what changed
+description: >-
+  A web page of charts made from a sheet you already keep - sales, orders, bookings, hours, anything with a date, an
+  amount and a group (a product, a channel, a person's team) in its columns. Open the workflow's address in a browser
+  and the page is drawn from the sheet as it is at that moment: this month against last month, the last 30 days day by
+  day, this month by group, and two or three sentences from a model on what stands out. Bookmark it, or put it on the
+  office screen; there is nothing to publish and nothing to keep in step. The address carries the workflow's token:
+  share it only with the people who may see the numbers. Only the totals go to the model, never the sheet's rows.
+  Needs: a Google Sheets credential called sheets and an AI credential called model.
+category: Data
+trigger:
+  # Left empty here: each workflow made from the template is given a token of its own, to add to its address as
+  # ?token=... when opening the page.
+  webhook: { token: "" }
+# What a test runs on: a page opened in a browser.
+sample: {}
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the sheet (its id is in its address), the range, the three columns by their
+      # headings, the page's title, the currency and your time zone. note: false leaves the model out.
+      spreadsheet_id: '{{ "1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcdef" }}'
+      range: '{{ "Sales!A1:F5000" }}'
+      date_column: '{{ "Date" }}'
+      amount_column: '{{ "Amount" }}'
+      group_column: '{{ "Product" }}'
+      title: '{{ "Sales" }}'
+      currency: '{{ "£" }}'
+      zone: '{{ "Europe/London" }}'
+      note: '{{ true }}'
+  - name: sheet
+    google_sheets:
+      action: read_rows
+      credential: sheets
+      spreadsheet_id: "{{ steps.settings.spreadsheet_id }}"
+      range: "{{ steps.settings.range }}"
+      render: UNFORMATTED_VALUE
+    retry: { attempts: 3, wait: 5s }
+  - name: today
+    set:
+      date: '{{ format_time(Now(), "%Y-%m-%d", steps.settings.zone) }}'
+  # The rows added up: the columns found by their headings, a date as Sheets keeps it (a number of days) or as a
+  # text such as 2026-12-14. Built in: no network, no packages; thousands of rows in well under a second.
+  - name: figures
+    javascript: |
+      const s = steps.settings;
+      const sheet = Array.isArray(steps.sheet) ? steps.sheet : [];
+      const head = (sheet[0] || []).map(h => String(h ?? "").trim().toLowerCase());
+      const at = name => head.indexOf(String(name).trim().toLowerCase());
+      const [d, a, g] = [at(s.date_column), at(s.amount_column), at(s.group_column)];
+      const missing = [[d, s.date_column], [a, s.amount_column]].filter(([i]) => i < 0).map(([, n]) => n);
+      const DAY = 86400000, EPOCH = Date.UTC(1899, 11, 30);
+      const iso = ms => new Date(ms).toISOString().slice(0, 10);
+      const dayOf = v => typeof v === "number" ? iso(EPOCH + Math.floor(v) * DAY)
+        : (typeof v === "string" && /^\d{4}-\d{2}-\d{2}/.test(v.trim()) ? v.trim().slice(0, 10) : null);
+      const today = steps.today.date, todayMs = Date.parse(today + "T00:00:00Z");
+      const thisMonth = today.slice(0, 7);
+      const lastMonth = iso(Date.parse(thisMonth + "-01T00:00:00Z") - DAY).slice(0, 7);
+      const from30 = iso(todayMs - 29 * DAY);
+      const byDay = {}, byGroup = {};
+      let thisTotal = 0, lastTotal = 0, lastSame = 0, count = 0, skipped = 0;
+      for (const row of missing.length ? [] : sheet.slice(1)) {
+        const day = dayOf(row[d]);
+        if (!day) { skipped++; continue; }
+        const amount = Number(row[a]);
+        const value = Number.isFinite(amount) ? amount : 0;
+        const month = day.slice(0, 7);
+        if (day >= from30 && day <= today) byDay[day] = (byDay[day] || 0) + value;
+        if (month === thisMonth && day <= today) {
+          thisTotal += value; count++;
+          const group = g >= 0 && row[g] != null && String(row[g]).trim() !== "" ? String(row[g]).trim() : "(none)";
+          byGroup[group] = (byGroup[group] || 0) + value;
+        } else if (month === lastMonth) {
+          lastTotal += value;
+          if (day.slice(8) <= today.slice(8)) lastSame += value;
+        }
+      }
+      const round = n => Math.round(n * 100) / 100;
+      const days = Array.from({ length: 30 }, (_, i) => iso(todayMs - (29 - i) * DAY)).map(day => ({ day, total: round(byDay[day] || 0) }));
+      const groups = Object.entries(byGroup).map(([group, total]) => ({ group, total: round(total) }))
+        .sort((x, y) => y.total - x.total).slice(0, 12);
+      return {
+        missing, skipped, count, days, groups,
+        this_month: round(thisTotal), last_month: round(lastTotal), last_same: round(lastSame),
+        percent: lastSame ? Math.round((thisTotal - lastSame) / lastSame * 1000) / 10 : null,
+      };
+  - name: noted
+    if:
+      when: "{{ And(steps.settings.note, CountRows(steps.figures.missing) = 0) }}"
+      then:
+        - name: note
+          ai:
+            credential: model
+            system: >-
+              You look at a small business's figures and say in two or three short sentences what stands out: the
+              month so far against last month (it is not over yet: say how far into it we are), a day that was very
+              high or low, the group that leads or moved. Plain words, no advice, no headings. Use only the numbers
+              given.
+            prompt: >-
+              {{ "Figures: " & steps.settings.title & ", in " & steps.settings.currency & ". Today is " &
+                 format_time(Now(), "%Y-%m-%d", steps.settings.zone) & "." & Char(10) &
+                 "This month so far: " & steps.figures.this_month & " over " & steps.figures.count & " rows. Last month: " &
+                 steps.figures.last_month & " in all, " & steps.figures.last_same & " by the same day." & Char(10) &
+                 "Last 30 days: " & Concat(steps.figures.days, day & " " & total, "; ") & Char(10) &
+                 "This month by group: " & Concat(steps.figures.groups, group & " " & total, "; ") }}
+            max_tokens: 250
+          retry: { attempts: 2, wait: 5s }
+          # A page with no note is better than no page.
+          on_error: continue
+  - name: html
+    set:
+      text: >-
+        {{ "<!doctype html><html lang=""en""><head><meta charset=""utf-8""><meta name=""viewport"" content=""width=device-width,initial-scale=1"">" &
+           "<title>" & htmlencode(steps.settings.title) & "</title>" &
+           "<script src=""https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js""></script>" &
+           "<style>body{font-family:system-ui,sans-serif;margin:24px;color:#0b111a;background:#f6f8fb}h1{font-size:22px;margin:0 0 4px}" &
+           ".sub{color:#5b6573;margin-bottom:18px}.kpis{display:flex;gap:12px;flex-wrap:wrap}.kpi{background:#fff;border-radius:10px;padding:14px 18px;min-width:160px;box-shadow:0 1px 2px #0001}" &
+           ".kpi b{display:block;font-size:24px;margin-top:4px}.up{color:#12864a}.down{color:#b42318}.note{background:#fff;border-left:4px solid #0b5fbf;padding:12px 16px;margin:18px 0;border-radius:6px}" &
+           ".charts{display:grid;grid-template-columns:repeat(auto-fit,minmax(380px,1fr));gap:16px}.card{background:#fff;border-radius:10px;padding:16px;box-shadow:0 1px 2px #0001}</style></head><body>" &
+           "<h1>" & htmlencode(steps.settings.title) & "</h1><div class=""sub"">From the sheet as it is now: " & htmlencode(format_time(Now(), "%d %B %Y, %H:%M", steps.settings.zone)) & "</div>" &
+           "<div class=""kpis""><div class=""kpi"">This month so far<b>" & htmlencode(steps.settings.currency & Text(Round(steps.figures.this_month, 2))) & "</b></div>" &
+           "<div class=""kpi"">Last month<b>" & htmlencode(steps.settings.currency & Text(Round(steps.figures.last_month, 2))) & "</b></div>" &
+           "<div class=""kpi"">Against the same days last month<b class=""" & If(IsBlank(steps.figures.percent), "", If(steps.figures.percent >= 0, "up", "down")) & """>" &
+             If(IsBlank(steps.figures.percent), "-", If(steps.figures.percent >= 0, "+", "") & Text(steps.figures.percent) & "%") & "</b></div>" &
+           "<div class=""kpi"">Rows this month<b>" & Text(steps.figures.count) & "</b></div></div>" &
+           If(CountRows(steps.figures.missing) > 0, "<div class=""note"">The sheet has no column headed " & htmlencode(Concat(steps.figures.missing, Value, " or ")) & " in its first row: change the first step to its headings.</div>", "") &
+           If(IsBlank(steps.note.text), "", "<div class=""note"">" & htmlencode(steps.note.text) & "</div>") &
+           "<div class=""charts""><div class=""card""><canvas id=""days""></canvas></div><div class=""card""><canvas id=""groups""></canvas></div></div>" &
+           "<script>const days=" & Substitute(to_json(steps.figures.days), "</", "<\/") & ";const groups=" & Substitute(to_json(steps.figures.groups), "</", "<\/") & ";" &
+           "new Chart(document.getElementById('days'),{type:'bar',data:{labels:days.map(d=>d.day.slice(5)),datasets:[{label:'Last 30 days',data:days.map(d=>d.total),backgroundColor:'#0b5fbf'}]}});" &
+           "new Chart(document.getElementById('groups'),{type:'bar',data:{labels:groups.map(g=>g.group),datasets:[{label:'This month by group',data:groups.map(g=>g.total),backgroundColor:'#12864a'}]},options:{indexAxis:'y'}});" &
+           "</script></body></html>" }}
+  - name: page
+    respond:
+      status: 200
+      headers: { Content-Type: "text/html; charset=utf-8", Cache-Control: "no-store" }
+      body: "{{ steps.html.text }}"

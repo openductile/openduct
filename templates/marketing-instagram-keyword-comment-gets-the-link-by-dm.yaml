@@ -1,0 +1,143 @@
+format: 2
+name: Comment a keyword on an Instagram post, get its link by DM
+description: >-
+  You tell people "comment GUIDE and I'll send you the link", and then answer hundreds of comments by hand - some
+  twice, some never. Here each post's keyword, message and link sit in a Google Sheet (columns A to D: the post's or
+  reel's id, the keyword, the message and the link; several rows for one post when it has several keywords), and
+  each comment on your posts and reels is answered for you: when it holds that post's keyword - as a whole word,
+  whatever the letters' case - the person gets the message and the link in a direct message from your account, once.
+  Every comment is logged in the data table instagram_keyword_comments, by its id, with what came of it: sent, no
+  keyword, no matching post, already sent (the same person on the same post again), failed (with Meta's reason), or
+  ignored (your own comments and replies inside a thread) - the log is what happened, the sheet is only what to
+  send. To see the comments that matched nothing, filter the log on outcome "no keyword" or "no matching post". A
+  post's id is in the log's media_id column: comment on the post yourself and look there. One DM per person per post
+  holds when two comments arrive together: the data table instagram_keyword_dms takes one row per post and person,
+  one run at a time, and only the run that added the row sends. Each run's goal counts DMs sent of comments that
+  matched, with a target of at least 95% (the workflow's metrics add them up by day). Meta allows one private reply
+  per comment, within seven days of it, and limits how many an account sends an hour: a refused send is tried again
+  after 1, 2 and 4 minutes. Nothing is sent to a model. Needs: an Instagram credential called instagram (a system
+  user's token for the account, your app's secret and the comments webhook pointed at this workflow) and a Google
+  Sheets credential called google-sheets. Make the two data tables once on the Tables page: instagram_keyword_comments
+  (comment_id, media_id, from_id, username, text, keyword, outcome, message_id and error as text, at as a datetime)
+  and instagram_keyword_dms (media_id and from_id, text).
+category: Marketing
+trigger:
+  instagram: { when: new_comment, credential: instagram }
+goal:
+  what: Everyone who commented a post's keyword got its link by DM
+  measure: "{{ steps.outcome.sent }}"
+  of: "{{ steps.outcome.matched }}"
+  target: at least 95%
+  unit: comments with a keyword answered by DM
+# What a test runs on: a comment as the trigger gives it.
+sample:
+  comment_id: "17900000000000042"
+  text: "Guide please!"
+  from_id: "6243000000000007"
+  username: mara.plants.example
+  media_id: "17950000000000021"
+  media_product_type: REELS
+  parent_id: null
+  account_id: "17841400000000001"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the sheet (its id is in its address) and where its rows are, header row left out.
+      spreadsheet_id: '{{ "1Kw0rdDmS3tt1ngsSh33tId" }}'
+      range: '{{ "Posts!A2:D500" }}'
+  # The comment's row in the log, taken by its id: a comment Meta delivers again is not answered again.
+  - name: first_time
+    table:
+      name: instagram_keyword_comments
+      action: upsert
+      key: comment_id
+      row: { comment_id: "{{ value.comment_id }}" }
+  - name: new_comment
+    where: "{{ steps.first_time.inserted > 0 }}"
+  - name: kind
+    set:
+      ignored: "{{ Or(value.from_id = value.account_id, Not(IsBlank(value.parent_id))) }}"
+      # The comment's words in small letters, one space apart, with a space at each end: a keyword is found whole.
+      words: '{{ " " & Trim(RegexReplace(Lower(Coalesce(value.text, "")), "[^\p{L}\p{N}]+", " ")) & " " }}'
+  - name: read
+    if:
+      when: "{{ Not(steps.kind.ignored) }}"
+      then:
+        - name: sheet
+          google_sheets:
+            action: read_rows
+            credential: google-sheets
+            spreadsheet_id: "{{ steps.settings.spreadsheet_id }}"
+            range: "{{ steps.settings.range }}"
+          retry: { attempts: 3, wait: 20s }
+  - name: match
+    set:
+      rows_for_post: >-
+        {{ ForAll(Filter(Coalesce(steps.sheet, []) As r, And(CountRows(r) >= 2, Trim(Text(r[0])) = value.media_id)) As r,
+        { keyword: Trim(RegexReplace(Lower(Text(r[1])), "[^\p{L}\p{N}]+", " ")),
+          message: Trim(Text(If(CountRows(r) >= 3, r[2], ""))), link: Trim(Text(If(CountRows(r) >= 4, r[3], ""))) }) }}
+  - name: found
+    set:
+      hit: >-
+        {{ First(Filter(steps.match.rows_for_post As p, And(Not(IsBlank(p.keyword)),
+        Not(IsBlank(Find(" " & p.keyword & " ", steps.kind.words)))))) }}
+  - name: verdict
+    set:
+      outcome: >-
+        {{ If(steps.kind.ignored, "ignored", If(IsEmpty(steps.match.rows_for_post), "no matching post",
+        If(IsBlank(steps.found.hit), "no keyword", "matched"))) }}
+  - name: answer
+    if:
+      when: '{{ steps.verdict.outcome = "matched" }}'
+      then:
+        # One row per post and person, added by one run at a time: the run that added it sends, any other does not.
+        - name: claim
+          table:
+            name: instagram_keyword_dms
+            action: upsert
+            key: [media_id, from_id]
+            row: { media_id: "{{ value.media_id }}", from_id: "{{ value.from_id }}" }
+        - name: first_for_person
+          if:
+            when: "{{ steps.claim.inserted > 0 }}"
+            then:
+              - name: dm
+                instagram:
+                  action: send_private_reply
+                  credential: instagram
+                  comment_id: "{{ value.comment_id }}"
+                  text: '{{ Trim(steps.found.hit.message & " " & steps.found.hit.link) }}'
+                retry: { attempts: 4, wait: 1m }
+                on_error: continue
+              # A send that failed lets the person's next comment on the post try again.
+              - name: released
+                if:
+                  when: "{{ Not(IsBlank(steps.dm.error)) }}"
+                  then:
+                    - name: unclaimed
+                      table:
+                        name: instagram_keyword_dms
+                        action: delete
+                        where: { media_id: "{{ value.media_id }}", from_id: "{{ value.from_id }}" }
+  - name: outcome
+    set:
+      status: >-
+        {{ If(steps.verdict.outcome <> "matched", steps.verdict.outcome, If(IsBlank(steps.dm), "already sent",
+        If(Not(IsBlank(steps.dm.error)), "failed", "sent"))) }}
+      matched: '{{ If(steps.verdict.outcome = "matched", 1, 0) }}'
+      sent: '{{ If(And(steps.verdict.outcome = "matched", Not(IsBlank(steps.dm)), IsBlank(steps.dm.error)), 1, 0) }}'
+  - name: logged
+    table:
+      name: instagram_keyword_comments
+      action: update
+      where: { comment_id: "{{ value.comment_id }}" }
+      set:
+        at: "{{ Now() }}"
+        media_id: "{{ value.media_id }}"
+        from_id: "{{ value.from_id }}"
+        username: "{{ value.username }}"
+        text: "{{ Left(Coalesce(value.text, ''), 500) }}"
+        keyword: "{{ Coalesce(steps.found.hit.keyword, '') }}"
+        outcome: "{{ steps.outcome.status }}"
+        message_id: "{{ Coalesce(steps.dm.message_id, '') }}"
+        error: "{{ Left(Coalesce(steps.dm.error, ''), 500) }}"

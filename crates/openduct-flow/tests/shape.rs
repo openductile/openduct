@@ -449,14 +449,16 @@ steps:
 fn the_failed_trigger_names_another_workflow() {
     let w = Workflow::parse("name: Tell the team\ntrigger: { failed: { workflow: orders } }\nsteps: []\n")
         .unwrap();
-    assert!(matches!(&w.trigger, Trigger::Failed { workflow, may_wait: false } if workflow == "orders"));
+    assert!(
+        matches!(&w.triggers[0].trigger, Trigger::Failed { workflow, may_wait: false } if workflow == "orders")
+    );
     let own =
         Workflow::parse("name: Orders\nid: orders\ntrigger: { failed: { workflow: orders } }\nsteps: []\n");
     assert!(own.unwrap_err().contains("not this one"));
     // With no workflow named: the failed runs every workflow naming it in its on_failure sends it.
     for written in ["trigger: { failed: {} }", "trigger: failed"] {
         let all = Workflow::parse(&format!("name: X\n{written}\n")).unwrap();
-        assert_eq!(all.trigger, Trigger::FailedRuns, "{written}");
+        assert_eq!(all.triggers[0].trigger, Trigger::FailedRuns, "{written}");
     }
     assert!(
         Workflow::parse("name: X\ntrigger: { failed: { workflow: 3 } }\n")

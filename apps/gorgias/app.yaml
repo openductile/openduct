@@ -1,0 +1,166 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Gorgias: written by hand from Gorgias's REST API reference (developers.gorgias.com, each operation's page
+# with its OpenAPI definition, "Gorgias REST API" 1.0.0), read 2026-12-19: Authentication (basic: the account's
+# email address as the user name, the API key as the password), Pagination (cursor, limit, order_by; answered
+# {data, object, uri, meta: {prev_cursor, next_cursor}}), Errors (the `error` attribute of the answer), List
+# tickets (GET /api/tickets: customer_id, view_id, external_id, order_by, limit up to 100), Retrieve a ticket
+# (GET /api/tickets/{id}), Create a ticket (POST /api/tickets, messages required, each message channel and
+# from_agent), Create a message (POST /api/tickets/{ticket_id}/messages, channel and from_agent required), List
+# customers (GET /api/customers: email, name, external_id), Create a customer (POST /api/customers, channels
+# required, each {type, address, preferred}); and the guides "Create a ticket using API" and "Create a new
+# message in ticket via API" (developers.gorgias.com/docs/...) for what an incoming message, a reply and an
+# internal note must carry. The server https://{domain}.gorgias.com. Labels and descriptions are our own words.
+format: 2
+app: gorgias
+name: Gorgias
+category: helpdesk
+description: "E-commerce helpdesk in Gorgias: support tickets listed, looked up and made, replies and internal notes added, and customers found and added."
+docs: https://developers.gorgias.com/reference/introduction
+hosts: ["*.gorgias.com"]
+base_url: "https://{{ credential.domain }}.gorgias.com/api"
+sign_in:
+  - id: gorgias
+    label: An API key
+    fields:
+      - { name: domain, label: "The account's name: acme for acme.gorgias.com" }
+      - { name: email, label: "Your email address in Gorgias" }
+      - { name: api_key, label: "The API key (Gorgias: Settings, REST API)", secret: true }
+    basic: { username: "{{ credential.email }}", password: "{{ credential.api_key }}" }
+# Gorgias says why in the answer's `error`: words, or a record with `msg`.
+error: >-
+  status < 400 || type(value) != map ? null
+  : (has(value.error) && value.error != null
+  ? (type(value.error) == map && has(value.error.msg) ? string(value.error.msg) : string(value.error))
+  : (has(value.message) ? string(value.message) : null))
+default_action: list_tickets
+check: list_tickets
+actions:
+  list_tickets:
+    label: List tickets
+    description: "Support tickets, newest first unless you say, each with its subject, status, priority, channel, customer, assignee, tags, an excerpt of the last message and how many messages it has - all of them, one customer's, or those of a view."
+    method: GET
+    path: /tickets
+    inputs:
+      - { name: customer_id, label: "Only this customer's tickets (the customer's id)" }
+      - { name: view_id, label: "Only the tickets of this view (the view's id)" }
+      - { name: external_id, label: "Only the ticket with this id in another system" }
+      - { name: order_by, label: "created_datetime:desc (the default), created_datetime:asc, updated_datetime:desc or updated_datetime:asc" }
+    query:
+      limit: "100"
+      order_by: "{{ input.order_by }}"
+      customer_id: "{{ input.customer_id }}"
+      view_id: "{{ input.view_id }}"
+      external_id: "{{ input.external_id }}"
+    items: "has(value.data) ? value.data : []"
+    next: "has(value.meta) && has(value.meta.next_cursor) && value.meta.next_cursor != null && value.meta.next_cursor != '' ? {'cursor': value.meta.next_cursor} : null"
+    max_pages: 10
+    output: { id: number, uri: text, external_id: text, language: text, status: text, priority: text, channel: text, via: text, from_agent: boolean, customer: record, assignee_user: record, assignee_team: record, subject: text, excerpt: text, tags: list, messages_count: number, is_unread: boolean, spam: boolean, created_datetime: text, opened_datetime: text, last_received_message_datetime: text, last_message_datetime: text, updated_datetime: text, closed_datetime: text, snooze_datetime: text }
+  get_ticket:
+    label: Look up a ticket
+    description: "One ticket by its id, with its messages, customer, assignee, tags and satisfaction survey."
+    method: GET
+    path: "/tickets/{{ input.ticket_id }}"
+    inputs:
+      - { name: ticket_id, label: "The ticket's id", required: true }
+    output: &ticket { id: number, uri: text, external_id: text, status: text, priority: text, channel: text, via: text, from_agent: boolean, spam: boolean, customer: record, assignee_user: record, language: text, subject: text, tags: list, messages: list, created_datetime: text, opened_datetime: text, last_received_message_datetime: text, last_message_datetime: text, updated_datetime: text, closed_datetime: text, snooze_datetime: text, satisfaction_survey: record, is_unread: boolean }
+  create_ticket:
+    label: Create a ticket
+    description: "A new ticket on the API channel, as if the customer had written in: its first message is from the customer."
+    write: true
+    method: POST
+    path: /tickets
+    inputs:
+      - { name: customer_email, label: "The customer's email address", required: true }
+      - { name: message_body, label: "The first message, as HTML", required: true }
+      - { name: message_text, label: "The first message, as plain text (Gorgias's rules on words in a message read this)" }
+      - { name: subject, label: "Subject" }
+      - { name: status, label: "open (the default) or closed" }
+      - { name: priority, label: "critical, high, normal or low" }
+      - { name: assignee_id, label: "Assign to this agent (their user id)", kind: number }
+      - { name: tags, label: "Tags, each a record with a name", kind: list }
+      - { name: external_id, label: "The ticket's id in another system" }
+    send:
+      customer: { email: "{{ input.customer_email }}" }
+      subject: "{{ input.subject }}"
+      channel: api
+      via: api
+      from_agent: false
+      status: "{{ input.status }}"
+      priority: "{{ input.priority }}"
+      external_id: "{{ input.external_id }}"
+      assignee_user: { id: "{{ input.assignee_id }}" }
+      tags: "{{ input.tags }}"
+      messages:
+        - sender: { email: "{{ input.customer_email }}" }
+          channel: api
+          via: api
+          from_agent: false
+          subject: "{{ input.subject }}"
+          body_html: "{{ input.message_body }}"
+          body_text: "{{ input.message_text }}"
+          stripped_text: "{{ input.message_text }}"
+    output: *ticket
+  add_message:
+    label: Add a message to a ticket
+    description: "A reply sent to the customer, or an internal note the customer never sees, added to a ticket as an agent. A reply by email goes out only from an address of an email integration connected to Gorgias."
+    write: true
+    method: POST
+    path: "/tickets/{{ input.ticket_id }}/messages"
+    inputs:
+      - { name: ticket_id, label: "The ticket's id", required: true }
+      - { name: body_html, label: "The message, as HTML", required: true }
+      - { name: body_text, label: "The message, as plain text" }
+      - { name: internal, label: "An internal note, not sent to the customer", kind: boolean }
+      - { name: to, label: "A reply: the customer's address it goes to", recipient: email }
+      - { name: from_address, label: "A reply: the address it is sent from (one of your email integrations in Gorgias)" }
+      - { name: channel, label: "A reply's channel: email (the default), chat, sms, ..." }
+      - { name: subject, label: "Subject" }
+      - { name: sender_email, label: "The agent it is from, by their email address in Gorgias (yours unless you say)" }
+    # The guide: an email goes out only when source.from.address is an email integration of the account.
+    refuse: "(has(input.internal) && input.internal == true) || (has(input.channel) && input.channel != null && input.channel != '' && input.channel != 'email') || (has(input.to) && input.to != null && input.to != '' && has(input.from_address) && input.from_address != null && input.from_address != '') ? null : 'a reply by email needs to (the address it goes to) and from_address (an address of an email integration in Gorgias); say internal: true for a note'"
+    send:
+      channel: '{{ If(input.internal = true, "internal-note", If(IsBlank(input.channel), "email", input.channel)) }}'
+      via: api
+      from_agent: true
+      sender: { email: "{{ If(IsBlank(input.sender_email), credential.email, input.sender_email) }}" }
+      receiver: { email: "{{ If(input.internal = true, Blank(), input.to) }}" }
+      source:
+        from: { address: "{{ If(input.internal = true, Blank(), input.from_address) }}" }
+        to: "{{ If(Or(input.internal = true, IsBlank(input.to)), Blank(), [{address: input.to}]) }}"
+      subject: "{{ input.subject }}"
+      body_html: "{{ input.body_html }}"
+      body_text: "{{ input.body_text }}"
+    output: { id: number, uri: text, ticket_id: number, channel: text, via: text, from_agent: boolean, public: boolean, sender: record, receiver: record, source: record, subject: text, body_html: text, body_text: text, created_datetime: text, sent_datetime: text, failed_datetime: text, last_sending_error: record }
+  list_customers:
+    label: Find customers
+    description: "Customers, each with their name, email address, language and time zone - all of them, or those with an email address, a name or an id in another system."
+    method: GET
+    path: /customers
+    inputs:
+      - { name: email, label: "Only the customer with this primary email address" }
+      - { name: name, label: "Only customers with this full name" }
+      - { name: external_id, label: "Only the customer with this id in another system" }
+    query: { limit: "100", email: "{{ input.email }}", name: "{{ input.name }}", external_id: "{{ input.external_id }}" }
+    # The Pagination page gives {data, meta}; the operation's own schema shows the customers as a bare list.
+    items: "type(value) == list ? value : (has(value.data) ? value.data : [])"
+    next: "type(value) == map && has(value.meta) && has(value.meta.next_cursor) && value.meta.next_cursor != null && value.meta.next_cursor != '' ? {'cursor': value.meta.next_cursor} : null"
+    max_pages: 10
+    output: { id: number, name: text, firstname: text, lastname: text, email: text, external_id: text, language: text, timezone: text, created_datetime: text, updated_datetime: text }
+  create_customer:
+    label: Add a customer
+    description: "A new customer with an email address, and a name and phone number if you like. Gorgias refuses an email address another customer has."
+    write: true
+    method: POST
+    path: /customers
+    inputs:
+      - { name: email, label: "Email address", required: true }
+      - { name: name, label: "Full name" }
+      - { name: phone, label: "Phone number" }
+      - { name: external_id, label: "The customer's id in another system" }
+    send:
+      name: "{{ input.name }}"
+      email: "{{ input.email }}"
+      external_id: "{{ input.external_id }}"
+      channels: '{{ If(IsBlank(input.phone), [{type: "email", address: input.email, preferred: true}], [{type: "email", address: input.email, preferred: true}, {type: "phone", address: input.phone, preferred: false}]) }}'
+    output: { id: number, name: text, firstname: text, lastname: text, email: text, external_id: text, channels: list, language: text, timezone: text, note: text, created_datetime: text, updated_datetime: text }

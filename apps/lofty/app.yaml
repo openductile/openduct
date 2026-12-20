@@ -3,7 +3,7 @@
 # Lofty: written by hand from Lofty's developer documentation, https://developer.lofty.com (read 2026-12-04): API
 # keys (Authorization: token) and OAuth 2.0 (authorization code at crm.lofty.com), the X-Error-Status header and the
 # {code, message} refusals, GET/POST /v1.0/leads, GET/PUT /v1.0/leads/{leadId}, POST /v1.0/notes, GET/POST
-# /v1.0/leads/{leadId}/savedSearches, and webhooks (POST /v1.0/webhook with a custom authHeader, DELETE
+# /v1.0/leads/{leadId}/savedSearches, and webhooks (POST /v1.0/webhook, its signing secret and signature, DELETE
 # /v1.0/webhook/{subscribeId}, the Lead Info payload). Labels and descriptions are our own words.
 format: 2
 app: lofty
@@ -229,9 +229,19 @@ triggers:
       - { name: actions, label: "Which: created, updated, deleted (with commas; created when empty)" }
       - { name: all_leads, label: "Every lead the key's user manages, not only those assigned to them", kind: boolean }
     webhook:
-      # Lofty also signs deliveries (Standard Webhooks, a key of its own); the header made on subscribing is what is
-      # checked here.
-      signature: { header: x-openduct-token, algorithm: token }
+      # Lofty signs each delivery as Standard Webhooks do (developer.lofty.com/concepts/webhooks, read 2026-12-12):
+      # HMAC-SHA256 over "<webhook-id>.<webhook-timestamp>.<body>" with the subscription's own secret (whsec_ and
+      # Base64), which Lofty gives once, in the answer to subscribing. That signature is what is checked: it also
+      # proves the body is as Lofty sent it and that the delivery is recent, which a header of our own did not.
+      signature:
+        header: webhook-signature
+        time_header: webhook-timestamp
+        signed: "{header.webhook-id}.{time}.{body}"
+        encoding: base64
+        prefix: "v1,"
+        separator: " "
+        secret_encoding: base64
+        secret_prefix: whsec_
       secret: webhook_secret
       id: "string(item.leadId) + '|' + item.action + '|' + string(item.updateTime)"
       # Ping probes and other kinds of event start nothing.
@@ -248,7 +258,6 @@ triggers:
             listId: 2
             callbackUrl: "{{ input.address }}"
             permissionMode: "{{ If(input.all_leads = true, 1, 0) }}"
-            authHeader: { name: X-OpenDuct-Token, value: "{{ input.secret }}" }
-      keep: { webhook_secret: input.secret, webhook_id: string(value.subscribeId) }
+      keep: { webhook_secret: value.secret, webhook_id: string(value.subscribeId) }
       unregister:
         - { method: DELETE, path: "/v1.0/webhook/{{ input.registered.webhook_id }}", headers: { Content-Type: application/json } }

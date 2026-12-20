@@ -1,9 +1,10 @@
 // Copyright 2026 Ductile AI, Inc
 // SPDX-License-Identifier: Apache-2.0
 
-//! What a workflow says of its runs, beside its steps: where its failed runs go (`on_failure`), what its history
-//! keeps (`keep_runs`), whether the studio shows its runs' values (`hide_values`), and the time each run saves a
-//! person (`time_saved`), and what each run should achieve, with a number (`goal`). Each is read with the workflow, so a mistake is said before the first run.
+//! What a workflow says of its runs, beside its steps: where its failed runs go (`on_failure`), when CatchErr tries
+//! its failed records again and alerts on them (`catcherr`), what its history keeps (`keep_runs`), whether the studio
+//! shows its runs' values (`hide_values`), and the time each run saves a person (`time_saved`), and what each run
+//! should achieve, with a number (`goal`). Each is read with the workflow, so a mistake is said before the first run.
 
 use std::time::Duration;
 
@@ -26,6 +27,8 @@ pub struct RunSettings {
     /// The workflow its failed runs are sent to, by id: one whose trigger is `failed` (every workflow's failed runs
     /// that are sent to it).
     pub on_failure: Option<String>,
+    /// Its failed records tried again later, and an alert by the oldest's age ([`crate::catcherr`]).
+    pub catcherr: Option<crate::catcherr::CatchErr>,
     /// What its history keeps, where it says (the rest as the installation says).
     pub keep: KeepRuns,
     /// The studio shows its runs' steps, how they ended and how long they took - never their values.
@@ -41,14 +44,16 @@ pub struct RunSettings {
 }
 
 /// The workflow settings read here.
-pub(crate) const SETTINGS: &[&str] = &[
+pub const SETTINGS: &[&str] = &[
     "on_failure",
+    "catcherr",
     "keep_runs",
     "hide_values",
     "time_saved",
     "goal",
     "cases",
     "budget",
+    "on_shape_change", // what a run does when an answer has changed shape (crate::shape_change)
 ];
 
 /// Reads what the workflow `id` says of its runs from its settings; `template` reads a formula as the workflow's
@@ -82,6 +87,7 @@ pub(crate) fn read(
     };
     Ok(RunSettings {
         on_failure,
+        catcherr: crate::catcherr::read(top.get("catcherr"))?,
         keep: KeepRuns::read(top.get("keep_runs"))?,
         hide_values,
         time_saved: time_saved(top.get("time_saved"))?,

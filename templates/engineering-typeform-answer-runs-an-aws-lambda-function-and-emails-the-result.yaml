@@ -1,0 +1,95 @@
+format: 2
+name: Run an AWS Lambda function from a Typeform answer and email back the result
+description: >-
+  When someone answers your Typeform - a sign-up, a quote request, an eligibility check - their answers are sent to
+  an AWS Lambda function of yours, the workflow waits for what the function works out, and the person gets it by
+  email within the minute. The function gets the answers the way a function behind a function URL or API Gateway
+  expects them: a body holding JSON text, with the email address in small letters and the plan they chose. What it
+  answers - as that same kind of answer (statusCode and a JSON body) or as a plain record - is read either way. A
+  function that fails or says no (a statusCode of 400 or more) sends nothing to the person; the team is told instead,
+  with the function's own words. An answer with no email address stops at once. Nothing is sent to a model. Needs: a
+  Typeform credential called typeform (the webhook is added to the form for you), an AWS Lambda credential called
+  aws_lambda (an access key that may invoke the function, and its region), and an email credential called mail.
+category: Engineering
+trigger:
+  # The form's id is in its address: form.typeform.com/to/<id>.
+  typeform: { when: new_answer, credential: typeform, form_id: LmB12345 }
+# What a test runs on: an answer as Typeform sends it (its form_response).
+sample:
+  form_id: LmB12345
+  token: 4b1d7e9a2c6f8a0e3d5b7c9f1a2e4c6d
+  submitted_at: "2026-12-18T10:04:12Z"
+  definition:
+    fields:
+      - { id: q1, ref: name, title: Your name, type: short_text }
+      - { id: q2, ref: email, title: Your email, type: email }
+      - { id: q3, ref: plan, title: Which plan, type: multiple_choice }
+  answers:
+    - { type: text, text: Maya Okafor, field: { id: q1, type: short_text, ref: name } }
+    - { type: email, email: Maya.Okafor@Example.com, field: { id: q2, type: email, ref: email } }
+    - { type: choice, choice: { label: Team }, field: { id: q3, type: multiple_choice, ref: plan } }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the function (its name or ARN), the refs of the form's email, name and plan
+      # questions (a question's ref is under its settings in Typeform), who hears of a failure, and the email's
+      # subject.
+      function: '{{ "quote-for-plan" }}'
+      email_ref: '{{ "email" }}'
+      name_ref: '{{ "name" }}'
+      plan_ref: '{{ "plan" }}'
+      team: '{{ "ops@example.com" }}'
+      subject: '{{ "Your answer from us" }}'
+  # The answers the function needs, by each question's ref.
+  - name: form
+    set:
+      email: '{{ find(Coalesce(answers, []), a -> a.field.ref = steps.settings.email_ref).email }}'
+      name: '{{ find(Coalesce(answers, []), a -> a.field.ref = steps.settings.name_ref).text }}'
+      plan: '{{ find(Coalesce(answers, []), a -> a.field.ref = steps.settings.plan_ref).choice.label }}'
+  - where: "{{ Not(IsBlank(steps.form.email)) }}"
+  # What the function is called with: a body of JSON text, as a function URL or API Gateway hands one over.
+  - name: call
+    set:
+      body: '{{ to_json({email: lower(trim(steps.form.email)), plan: steps.form.plan}) }}'
+  - name: result
+    aws_lambda:
+      action: invoke_function
+      credential: aws_lambda
+      function_name: "{{ steps.settings.function }}"
+      payload: '{{ { body: steps.call.body, isBase64Encoded: false, requestContext: { requestId: token } } }}'
+    retry: { attempts: 2, wait: 10s }
+    # A function that fails: the team is told below, and the person gets nothing wrong.
+    on_error: continue
+  # The answer, whether the function gave statusCode and a JSON body or a plain record.
+  - name: answer
+    set:
+      status: "{{ Coalesce(steps.result.statusCode, If(IsBlank(steps.result.error), 200, 500)) }}"
+      data: >-
+        {{ If(IsText(steps.result.body), If(StartsWith(Trim(steps.result.body), "{"), ParseJSON(steps.result.body),
+        { message: steps.result.body }), Coalesce(steps.result.body, steps.result)) }}
+  - name: outcome
+    if:
+      when: "{{ And(IsBlank(steps.result.error), steps.answer.status < 400) }}"
+      then:
+        - name: send_back
+          email:
+            credential: mail
+            to: "{{ lower(trim(steps.form.email)) }}"
+            subject: "{{ steps.settings.subject }}"
+            text: >-
+              {{ "Hello " & Coalesce(First(Split(Trim(Coalesce(steps.form.name, "")), " ")), "there") & "," & Char(10) & Char(10) &
+              Coalesce(steps.answer.data.message, "Here is what we worked out for the " & steps.form.plan & " plan:") &
+              If(IsBlank(steps.answer.data.price), "", Char(10) & "Price: " & steps.answer.data.price & " " & Coalesce(steps.answer.data.currency, "")) &
+              If(IsBlank(steps.answer.data.reference), "", Char(10) & "Reference: " & steps.answer.data.reference) }}
+          retry: { attempts: 3, wait: 30s }
+      else:
+        - name: tell_team
+          email:
+            credential: mail
+            to: "{{ steps.settings.team }}"
+            subject: '{{ "The function " & steps.settings.function & " gave no result for a form answer" }}'
+            text: >-
+              {{ "Answer " & token & " from " & lower(trim(steps.form.email)) & " (plan " & steps.form.plan & ") got no result." & Char(10) &
+              "Status: " & steps.answer.status & Char(10) &
+              "What the function said: " & Coalesce(steps.result.error, steps.answer.data.message, JSON(steps.answer.data)) }}
+          retry: { attempts: 3, wait: 30s }

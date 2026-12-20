@@ -1,0 +1,70 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# PriceLabs: written by hand from the PriceLabs Customer API reference (read 2026-12-19): Enable the API
+# (https://developers.pricelabs.co/customer-api/api-reference/enable-the-api: the key in X-API-Key, 60 requests a
+# minute), Get all listings in an account (.../customer-api/listings/all-listings: GET /v1/listings), Update one or
+# more listings (.../customer-api/listings/update-listings: POST /v1/listings; id and pms are texts, and
+# push_enabled the text "true" or "false") and Get prices for listings (.../customer-api/prices/for-listings: POST
+# /v1/listing_prices, answered with a list, one entry a listing, holding data or an error). A refusal is
+# {error, desc}. Labels and descriptions are our own words.
+format: 2
+app: pricelabs
+name: PriceLabs
+category: hospitality
+description: "Short-term rental pricing with PriceLabs: listings with their minimum, base and maximum price, the price recommended for each night, and a listing's prices changed."
+docs: https://developers.pricelabs.co/customer-api/api-reference/overview
+hosts: [api.pricelabs.co]
+base_url: "https://api.pricelabs.co/v1"
+sign_in:
+  - id: pricelabs
+    label: An API key
+    fields:
+      - { name: api_key, label: "The API key (PriceLabs: Account Settings, API Details)", secret: true }
+    headers: { X-API-Key: "{{ credential.api_key }}" }
+error: "status >= 400 && type(value) == map ? (has(value.desc) ? value.desc : (has(value.error) ? string(value.error) : null)) : null"
+default_action: list_prices
+check: list_listings
+actions:
+  list_listings:
+    label: List listings
+    description: "Every listing in the account, across every booking system connected, each with its minimum, base and maximum price, its currency and whether prices are being sent to the booking system."
+    method: GET
+    path: /listings
+    inputs:
+      - { name: skip_hidden, label: Leave out hidden listings, kind: boolean }
+      - { name: only_syncing_listings, label: Only listings whose prices are being sent, kind: boolean }
+    query: { skip_hidden: "{{ input.skip_hidden }}", only_syncing_listings: "{{ input.only_syncing_listings }}" }
+    items: value.listings
+    output: { id: text, pms: text, name: text, currency: text, min: number, base: number, max: number, push_enabled: boolean, last_date_pushed: text, last_refreshed_at: text, city_name: text, state: text, country: text, latitude: text, longitude: text, no_of_bedrooms: number, cleaning_fees: number, channel_listing_details: list, group: text, group_id: number, subgroup: text, subgroup_id: number, tags: text, notes: text, isHidden: boolean }
+  list_prices:
+    label: Read a listing's prices
+    description: "The price PriceLabs recommends for each night of a listing, with the minimum stay, the price last seen at the booking system and how busy the market is. One record for each night; a listing PriceLabs has no prices for (not there, not priced yet, or its sync turned off) fails the step with PriceLabs' words."
+    method: POST
+    path: /listing_prices
+    inputs:
+      - { name: listing_id, label: "The listing's id", required: true }
+      - { name: pms, label: "The booking system the listing is connected under, as PriceLabs names it (from List listings)", required: true }
+      - { name: date_from, label: "From this date (2026-12-01)" }
+      - { name: date_to, label: "To this date (2026-12-31)" }
+    send:
+      listings: "{{ [{'id': Text(input.listing_id), 'pms': input.pms, 'dateFrom': input.date_from, 'dateTo': input.date_to}] }}"
+    error: "status >= 400 && type(value) == map ? (has(value.desc) ? value.desc : (has(value.error) ? string(value.error) : null)) : (type(value) == list && size(value) > 0 && has(value[0].error) ? string(value[0].error) : null)"
+    items: "has(value[0].data) ? value[0].data : []"
+    output: { date: text, price: number, user_price: number, booked_price: number, uncustomized_price: number, min_stay: number, unbookable: number, booking_status: text, booked_date: text, check_in: boolean, check_out: boolean, demand_desc: text, demand_color: text, weekly_discount: number, monthly_discount: number, extra_person_fee: number, extra_person_fee_trigger: number }
+  update_listing:
+    label: Change a listing's prices
+    description: "A listing's minimum, base or maximum price changed, or the sending of its prices to the booking system turned on or off. Only what is given changes."
+    write: true
+    method: POST
+    path: /listings
+    inputs:
+      - { name: listing_id, label: "The listing's id", required: true }
+      - { name: pms, label: "The booking system the listing is connected under", required: true }
+      - { name: min, label: The minimum price, kind: number }
+      - { name: base, label: The base price, kind: number }
+      - { name: max, label: The maximum price, kind: number }
+      - { name: push_enabled, label: "Send prices to the booking system: true or false" }
+    send:
+      listings: "{{ [{'id': Text(input.listing_id), 'pms': input.pms, 'min': input.min, 'base': input.base, 'max': input.max, 'push_enabled': If(IsBlank(input.push_enabled), Blank(), Lower(Text(input.push_enabled)))}] }}"
+    result: "value.listings[0]"
+    output: { id: text, min: number, base: number, max: number, push_enabled: boolean, group_id: number, subgroup_id: number, errors: list }

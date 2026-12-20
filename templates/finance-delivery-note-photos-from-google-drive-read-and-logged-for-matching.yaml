@@ -1,0 +1,111 @@
+format: 2
+name: "Delivery note photos from Google Drive, read and logged for matching"
+description: >-
+  One of four templates that match supplier invoices against delivery notes with nothing silently lost; the others
+  are "Supplier invoices from Gmail, read and logged for matching", "A supplier invoice matched against its delivery
+  notes" and "Supplier documents: when one fails, mark it failed and say which file". Delivery notes are
+  photographed on site and dropped in a Google Drive folder. Each photo gets a row in the data table
+  supplier_documents the moment it is picked up (received), then read: a model gives the note's typed fields from
+  the picture - the supplier, the note's number, the order or reference it is for, and each line's code,
+  description, quantity and unit - with a second model as fallback, so a 429 or a used-up quota on one service does
+  not stop the run. A note neither can read well enough is marked needs review, with why - never dropped. Each note
+  read is then matched by "A supplier invoice matched against its delivery notes", with every other note for the
+  same order, so a delivery in several parts is added up first. What reaches a model: the photo of the delivery
+  note, nothing else. Needs: a Google Drive credential called google-drive, AI credentials called model and
+  second-model (its fallback, on another service), and the data table supplier_documents (as the Gmail template
+  lists it). Before it goes live, choose the matching workflow in the Run a workflow step, and the failure workflow
+  under When a run fails, also send it to.
+category: Finance
+# Change folder_id to your delivery notes folder: the end of its address in Drive.
+trigger:
+  google_drive: { when: new_file, credential: google-drive, folder_id: 1D3l1v3ryN0t3sF0ld3r }
+# on_failure: <the id of "Supplier documents: when one fails, mark it failed and say which file">
+# What a test runs on: a file as the trigger gives it.
+sample:
+  id: 1N0t3Ph0t0Hcw0412a
+  name: IMG_20261210_141502.jpg
+  mimeType: image/jpeg
+  createdTime: "2026-12-10T14:15:20.000Z"
+  modifiedTime: "2026-12-10T14:15:20.000Z"
+  webViewLink: https://drive.google.com/file/d/1N0t3Ph0t0Hcw0412a/view
+  parents: [1D3l1v3ryN0t3sF0ld3r]
+  size: "2483112"
+steps:
+  - name: a_picture
+    where: '{{ Or(StartsWith(Coalesce(value.mimeType, ""), "image/"), value.mimeType = "application/pdf") }}'
+  - name: doc
+    set:
+      key: '{{ "note:" & value.id }}'
+  # The ledger's row, taken the moment the note is picked up.
+  - name: picked_up
+    table:
+      name: supplier_documents
+      action: upsert
+      key: doc_key
+      row: { doc_key: "{{ steps.doc.key }}", kind: delivery_note, source: drive, file_name: "{{ value.name }}", link: "{{ value.webViewLink }}" }
+  - name: received
+    table:
+      name: supplier_documents
+      action: update
+      where: "{{ And(row.doc_key = steps.doc.key, IsBlank(row.status)) }}"
+      set: { status: received, at: "{{ Now() }}" }
+  - name: photo
+    google_drive: { action: download_file, credential: google-drive, file_id: "{{ value.id }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: note
+    extract:
+      credential: model
+      fallback: [second-model]
+      files: "{{ steps.photo }}"
+      instructions: >-
+        This is a photo of a supplier's delivery note. Read the lines as printed or written; a quantity crossed out and
+        corrected is the corrected one. Leave a field empty when you cannot read it, and say what you could not read.
+      schema:
+        type: object
+        properties:
+          supplier: { type: string }
+          note_number: { type: string }
+          order_ref: { type: string, description: "the buyer's order number or reference the note names" }
+          lines:
+            type: array
+            items:
+              type: object
+              properties:
+                code: { type: string, description: "the product's code or article number, empty when none" }
+                description: { type: string }
+                quantity: { type: number }
+                unit: { type: string, description: "as printed: pcs, kg, m ..." }
+              required: [description, quantity]
+          unreadable: { type: string, description: "what could not be read, empty when all of it could" }
+        required: [supplier, order_ref, lines]
+    retry: { attempts: 2, wait: 1m }
+    # A photo neither model could read is kept for a person (needs review, with why), not dropped.
+    on_error: continue
+  - name: read
+    set:
+      order_ref: '{{ Upper(RegexReplace(Coalesce(steps.note.json.order_ref, ""), "[^A-Za-z0-9]", "")) }}'
+      complete: >-
+        {{ And(IsBlank(steps.note.error), Not(IsBlank(steps.note.json.order_ref)), Not(IsEmpty(Coalesce(steps.note.json.lines, []))),
+        IsBlank(steps.note.json.unreadable)) }}
+  - name: logged
+    table:
+      name: supplier_documents
+      action: update
+      where: { doc_key: "{{ steps.doc.key }}" }
+      set:
+        supplier: "{{ steps.note.json.supplier }}"
+        supplier_key: '{{ RegexReplace(Lower(Coalesce(steps.note.json.supplier, "")), "[^\p{L}\p{N}]+", "") }}'
+        number: "{{ steps.note.json.note_number }}"
+        order_ref: "{{ steps.read.order_ref }}"
+        lines: "{{ Coalesce(steps.note.json.lines, []) }}"
+        status: '{{ If(steps.read.complete, "read", "needs review") }}'
+        note: >-
+          {{ If(steps.read.complete, "", If(Not(IsBlank(steps.note.error)), "could not be read: " & Left(steps.note.error, 300),
+          Coalesce(steps.note.json.unreadable, "no order reference or no lines could be read"))) }}
+        at: "{{ Now() }}"
+  - name: can_match
+    where: "{{ steps.read.complete }}"
+  - name: matched
+    run_workflow:
+      workflow: finance-supplier-invoice-matched-against-its-delivery-notes
+      input: '{{ { order_ref: steps.read.order_ref } }}'

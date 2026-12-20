@@ -17,6 +17,13 @@ import { AlertSettings } from "./AlertSettings";
 import { EmbedSettings } from "./EmbedSettings"; // embedding
 import { McpSettings } from "./McpSettings"; // MCP
 import { VariablesSettings } from "./Variables";
+import { RequireTwoFactor, TwoFactorSettings } from "./TwoFactor"; // two-factor sign-in
+import { EmailSettings } from "./EmailSettings"; // e-mail sent once, suppressed addresses left out
+import { WorkspaceFolderSettings } from "./WorkspaceFolder"; // where the installation keeps its work
+import { LogStreams } from "./LogStreams"; // log streaming
+import { PolicySettings } from "./PolicySettings"; // policies
+import { SecurityReport } from "./SecurityReport"; // security report
+import { TestingSafely } from "./TestingSafely"; // testing safely: in both editions, as its section below is
 
 const THEMES: { theme: Theme; label: string }[] = [
   { theme: "light", label: "Light" },
@@ -103,6 +110,9 @@ export function Settings(props: { session: Session; workspace: string; onRenamed
             <Row name="Password" about="At least 10 characters">
               <Password />
             </Row>
+            <Row name="Two-factor sign-in" about="A code from an authenticator app after the password">
+              <TwoFactorSettings account={account} />
+            </Row>
           </>
       ),
     },
@@ -179,6 +189,9 @@ export function Settings(props: { session: Session; workspace: string; onRenamed
                     <code title={`w.${mine!.id}.orders`}>w.{mine!.id}.orders</code>
                   </span>
                 </Row>
+                <Row name="Two-factor sign-in" about="Whether everyone who opens it signs in with a code, or through an identity provider">
+                  <RequireTwoFactor workspace={mine!.id} required={Boolean(mine!.two_factor_required)} admin={mine!.role === "admin"} />
+                </Row>
                 <Row name="Your role" about="What you may do in it">
                   <span className="set-value">{{ admin: "Admin: everything, members too", editor: "Editor: builds and runs", viewer: "Viewer: looks only" }[mine!.role]}</span>
                 </Row>
@@ -211,6 +224,18 @@ export function Settings(props: { session: Session; workspace: string; onRenamed
       body: () => (
           <>
             <VariablesSettings workspace={mine!.id} />
+          </>
+      ),
+    },
+    {
+      id: "email",
+      group: "Workspace",
+      label: "E-mail",
+      title: "E-mail: the suppression list and your sending domain",
+      show: !!mine,
+      body: () => (
+          <>
+            <EmailSettings workspace={mine!.id} />
           </>
       ),
     },
@@ -263,6 +288,18 @@ export function Settings(props: { session: Session; workspace: string; onRenamed
       ),
     },
     {
+      id: "security-report",
+      group: "Workspace",
+      label: "Security report",
+      title: "Security report",
+      show: mine?.role === "admin",
+      body: () => (
+          <>
+            <SecurityReport workspace={mine!.id} installation={account.admin} />
+          </>
+      ),
+    },
+    {
       id: "environment",
       group: "Workspace",
       label: "Environment",
@@ -273,6 +310,14 @@ export function Settings(props: { session: Session; workspace: string; onRenamed
             <EnvironmentSettings workspace={mine!.id} admin={mine!.role === "admin"} />
           </>
       ),
+    },
+    {
+      id: "testing",
+      group: "Workspace",
+      label: "Testing safely",
+      title: "Testing without reaching real customers",
+      show: !!mine,
+      body: () => <TestingSafely workspace={mine!.id} admin={mine!.role === "admin"} canEdit={mine!.role !== "viewer"} />,
     },
     {
       id: "git",
@@ -309,6 +354,31 @@ export function Settings(props: { session: Session; workspace: string; onRenamed
               )}
               {go("/logs", "Logs")}
             </Row>
+            <WorkspaceFolderSettings />
+          </>
+      ),
+    },
+    {
+      id: "log-streaming",
+      group: "Installation",
+      label: "Log streaming",
+      title: "Log streaming",
+      show: account.admin,
+      body: () => (
+          <>
+            <LogStreams />
+          </>
+      ),
+    },
+    {
+      id: "policies",
+      group: "Installation",
+      label: "Policies",
+      title: "Policies",
+      show: account.admin,
+      body: () => (
+          <>
+            <PolicySettings workspaces={props.session.workspaces} />
           </>
       ),
     },

@@ -56,6 +56,7 @@ const NOT_CHANGES: &[&[&str]] = &[
     &["workflows", "*", "chat"],
     &["pipelines", "check"],
     &["pipelines", "test"],
+    &["pipelines", "preview"],
     &["schedule"],
     &["assistant", "build"],
     &["credentials", "*", "test"],
@@ -198,13 +199,23 @@ pub(crate) async fn before(state: &State, call: &Call) -> Option<Asked> {
             .map(|w| cut(&w.name)),
         _ => None,
     };
+    let mut said = said(&call.body);
+    // two-factor sign-in: the code step names its person by its ticket, not by an address it sends.
+    if call.path == "/api/sign-in/code"
+        && let (Some(email), Some(kept)) = (
+            crate::two_factor::ticket_email(state, &call.body),
+            said.as_object_mut(),
+        )
+    {
+        kept.insert("email".to_owned(), json!(cut(&email)));
+    }
     Some(Asked {
         method: call.method.clone(),
         path: call.path.clone(),
         address: call.peer.to_string(),
         workspace,
         by,
-        said: said(&call.body),
+        said,
         workflow,
     })
 }
@@ -236,7 +247,27 @@ pub(crate) fn action_of(method: &Method, path: &str, said: &Value) -> (String, V
             ))
         }
         ["sign-in"] => Some(("account.signed-in".to_owned(), target("account", None))),
+        ["sign-in", "code"] => Some(("account.signed-in".to_owned(), target("account", None))),
+        ["two-factor", "confirm"] => Some(("account.two-factor-on".to_owned(), target("account", None))),
+        ["two-factor", "off"] => Some(("account.two-factor-off".to_owned(), target("account", None))),
+        ["two-factor", "recovery-codes"] => {
+            Some(("account.recovery-codes-made".to_owned(), target("account", None)))
+        }
+        ["two-factor", "reset"] => Some(("account.two-factor-reset".to_owned(), target("account", None))),
+        ["workspaces", id, "two-factor"] => Some((
+            "workspace.two-factor-required".to_owned(),
+            target("workspace", Some(id)),
+        )),
         ["sign-out"] => Some(("account.signed-out".to_owned(), target("account", None))),
+        ["roles"] => Some(("role.added".to_owned(), target("role", None))), // custom roles
+        ["log-streams"] => Some(("log-stream.added".to_owned(), target("log-stream", None))), // log streaming
+        ["log-streams", id] => Some((format!("log-stream.{verb}"), target("log-stream", Some(id)))),
+        ["log-streams", id, "try"] => Some(("log-stream.tried".to_owned(), target("log-stream", Some(id)))),
+        ["policies", scope] if verb == "removed" => {
+            Some(("policy.removed".to_owned(), target("policy", Some(scope))))
+        }
+        ["policies", scope] => Some(("policy.set".to_owned(), target("policy", Some(scope)))), // policies
+        ["roles", id] => Some((format!("role.{verb}"), target("role", Some(id)))),
         ["password"] => Some(("account.password-changed".to_owned(), target("account", None))),
         ["workflows"] => Some(("workflow.added".to_owned(), target("workflow", None))),
         ["workflows", id] => Some((
@@ -259,10 +290,21 @@ pub(crate) fn action_of(method: &Method, path: &str, said: &Value) -> (String, V
             "workflow.failed-records-run-again".to_owned(),
             target("workflow", Some(id)),
         )),
+        ["workflows", id, "failed", _, "run"] => Some((
+            "workflow.failed-record-run-again".to_owned(),
+            target("workflow", Some(id)),
+        )),
+        ["workflows", id, "failed", _, "resolve"] => Some((
+            "workflow.failed-record-resolved".to_owned(),
+            target("workflow", Some(id)),
+        )),
         ["credentials"] => Some(("credential.added".to_owned(), target("credential", None))),
         ["credentials", name] => Some((format!("credential.{verb}"), target("credential", Some(name)))),
         ["credentials", name, "rename"] => {
             Some(("credential.renamed".to_owned(), target("credential", Some(name))))
+        }
+        ["credentials", name, "sharing"] => {
+            Some(("credential.shared".to_owned(), target("credential", Some(name))))
         }
         ["variables"] => Some(("variables.changed".to_owned(), target("variables", None))),
         ["pipelines"] => Some(("pipeline.added".to_owned(), target("pipeline", None))),
@@ -295,6 +337,7 @@ pub(crate) fn action_of(method: &Method, path: &str, said: &Value) -> (String, V
         ["cicd", "promote"] => Some(("workflow.promoted".to_owned(), target("workflow", None))),
         ["cicd", "rollback"] => Some(("workflow.rolled-back".to_owned(), target("workflow", None))),
         ["files"] | ["files", ..] => Some((format!("file.{verb}"), target("file", parts.get(1)))),
+        ["links", id] => Some(("file-link.revoked".to_owned(), target("file-link", Some(id)))),
         ["tables"] => Some(("table.added".to_owned(), target("table", None))),
         ["tables", id] => Some((format!("table.{verb}"), target("table", Some(id)))),
         ["tables", id, ..] => Some(("table.rows-changed".to_owned(), target("table", Some(id)))),
@@ -330,6 +373,10 @@ pub(crate) async fn after(state: &State, asked: Asked, status: StatusCode) {
         by = json!({ "kind": "person", "email": email });
         if !status.is_success() && action == "account.signed-in" {
             "account.sign-in-refused".clone_into(&mut action);
+        }
+        // two-factor sign-in: the password was right, the code is still to come.
+        if status == StatusCode::ACCEPTED && action == "account.signed-in" {
+            "account.password-checked".clone_into(&mut action);
         }
     }
     // A name the request gave for what it made or changed (a new credential's, a workflow's), else the name the
@@ -367,7 +414,60 @@ pub(crate) async fn after(state: &State, asked: Asked, status: StatusCode) {
     }
 }
 
+/// A sign-in through an identity provider, let in or refused: the installation's own entry, as a password's is. It
+/// names the provider and the address the person gave or the provider said - never what proved it.
+pub(crate) async fn through_provider(
+    state: &State,
+    provider: &str,
+    email: &str,
+    address: std::net::IpAddr,
+    done: bool,
+) {
+    let email = cut(email);
+    let entry = json!({
+        "schema": 1,
+        "id": new_id(),
+        "at": now_ms(),
+        "action": if done { "account.signed-in" } else { "account.sign-in-refused" },
+        "target": { "kind": "account", "id": null },
+        "by": { "kind": "person", "email": email },
+        "workspace": null,
+        "address": address.to_string(),
+        "answered": if done { 200 } else { 403 },
+        "done": done,
+        "request": { "method": "GET", "path": cut(&format!("/sso/{provider}")) },
+        "said": crate::sign_in::access::said(provider, &email),
+    });
+    if let Err(e) = write(state, INSTALLATION, &entry).await {
+        tracing::error!(error = e, entry = %entry, "an audit entry could not be written");
+    }
+}
+
+/// Something done at an address outside the API (a late press on a closed request's page): the workspace's own entry,
+/// with what `said` gives (its action, target, who and what was said) and where it came from.
+pub(crate) async fn outside(state: &State, workspace: &str, call: &Call, said: Value) {
+    let field = |name: &str| said.get(name).cloned().unwrap_or(Value::Null);
+    let entry = json!({
+        "schema": 1,
+        "id": new_id(),
+        "at": now_ms(),
+        "action": field("action"),
+        "target": field("target"),
+        "by": field("by"),
+        "workspace": workspace,
+        "address": call.peer.to_string(),
+        "answered": 200,
+        "done": true,
+        "request": { "method": call.method.as_str(), "path": cut(&call.path) },
+        "said": field("said"),
+    });
+    if let Err(e) = write(state, &topic_of(workspace), &entry).await {
+        tracing::error!(error = e, entry = %entry, "an audit entry could not be written");
+    }
+}
+
 async fn write(state: &State, topic: &str, entry: &Value) -> Result<(), String> {
+    state.streams.audit(entry); // log streaming
     let value = bytes::Bytes::from(entry.to_string());
     let topic = topic.to_owned();
     state
@@ -533,6 +633,7 @@ mod tests {
         assert!(!audited(&Method::POST, "/api/workflows/w1/test"));
         assert!(!audited(&Method::POST, "/api/workflows/w1/preview"));
         assert!(!audited(&Method::POST, "/api/pipelines/check"));
+        assert!(!audited(&Method::POST, "/api/pipelines/preview"));
         // What is not the studio's API is not its log's: a webhook's delivery is a run, in the history.
         assert!(!audited(&Method::POST, "/hooks/abc"));
         assert!(!audited(&Method::POST, "/chat/abc/messages"));

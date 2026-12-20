@@ -146,7 +146,7 @@ when a run fails. A record whose run failed is kept in CatchErr with the reason,
 ![CatchErr: the failed orders, each with its reason, and a button to run them all again](docs/images/tour/catcherr.png)
 
 **[The longer tour](docs/tour.md)** has every one of these with its input, its output and more pictures - and a
-plain list of what is not there yet (single sign-on among them).
+plain list of what is not there yet.
 
 ## How fast and how small
 
@@ -193,10 +193,17 @@ and this page does not say that it has.
 Download a [release](#download) or [build from source](#build-from-source), then:
 
 ```sh
-openduct start --data-dir ./data
+openduct start
+# OpenDuct <version>: workspace /home/you/OpenDuct/workspace (the default for a person on Linux: no rights to
+#   the machine's own place)
 # OpenDuct is running.
 #   Studio:  http://127.0.0.1:5480
 ```
+
+Everything it keeps is in that one folder, its workspace - the workflows, pipelines and files among it as plain
+files - and `openduct status` says what is where. Choose another with `--workspace`; `openduct backup` writes it
+all to one file, and `openduct restore` puts it back on another machine:
+[where OpenDuct keeps your work](docs/workspace.md), [backup and restore](docs/backup.md).
 
 The first visit makes the owner's account. (A studio that other machines can reach - in a container, or with
 `--studio-listen 0.0.0.0:5480` - also asks for the setup token OpenDuct writes to its output at its start:
@@ -223,7 +230,8 @@ ssh -L 5480:127.0.0.1:5480 root@203.0.113.7    # your server's address
 Before people or webhooks reach it from the internet, put it behind HTTPS - a proxy in front of it, or the studio's
 own (`--studio-tls-cert`, `--studio-tls-key`: [the studio over HTTPS](docs/security.md#the-studio-over-https)) -
 and give it its name: [`docker-compose.yml`](docker-compose.yml) has the two settings, and
-[deployment](docs/deployment.md) the rest.
+[deployment](docs/deployment.md) the rest. On a computer at home, a tunnel gives webhooks, forms and chats an address
+on the internet while the studio stays private: [running OpenDuct at home](docs/tunnels.md).
 
 ## Read more
 
@@ -240,6 +248,8 @@ and give it its name: [`docker-compose.yml`](docker-compose.yml) has the two set
 - [What OpenDuct does, and does not do yet](docs/capabilities.md)
 - [OpenDuct beside other kinds of tools](docs/comparison.md)
 - [Deployment](docs/deployment.md) and [security](docs/security.md)
+- [Where OpenDuct keeps your work](docs/workspace.md), [backup and restore](docs/backup.md), and
+  [running it at home, reached from the internet](docs/tunnels.md)
 - [The schema registry](docs/registry.md), [pipelines](docs/pipelines.md) and [connectors](docs/connectors.md)
 - [What the broker is for](docs/use-cases.md), and [test results](docs/regression.md)
 
@@ -267,10 +277,11 @@ Everything above runs on an event broker that is part of the same program. It is
   with one short file and expressions in CEL, an open standard ([pipelines](docs/pipelines.md),
   [expressions](docs/expressions.md)).
 - **Connectors.** Pipelines read from HTTP APIs, webhooks, MQTT (3.1.1 and 5), Modbus (TCP and RTU), OPC UA,
-  BACnet/IP, serial lines, CAN buses, ROS 2 topics, other Kafka clusters, PostgreSQL, MySQL and MongoDB (every
-  change, as it happens), Salesforce, ServiceNow and Snowflake, and write to Elasticsearch, S3-compatible storage,
-  MQTT, BACnet/IP, serial lines, CAN buses, ROS 2 topics, other Kafka clusters, Salesforce, ServiceNow and
-  Snowflake, with more coming ([connectors](docs/connectors.md)).
+  BACnet/IP, serial lines, CAN buses, ROS 2 topics, devices on Device Connect, other Kafka clusters, PostgreSQL,
+  MySQL and MongoDB (every change, as it happens), Salesforce, ServiceNow and Snowflake, and write to Elasticsearch,
+  S3-compatible storage, MQTT, BACnet/IP, serial lines, CAN buses, ROS 2 topics, devices on Device Connect, other
+  Kafka clusters, Salesforce, ServiceNow and Snowflake, with more coming ([connectors](docs/connectors.md)). What
+  reaches a device is held to its `limits:`.
 - **Embeddable.** The broker is a library too. An edge gateway or vehicle computer can carry its own durable
   event log, with nothing else to install.
 
@@ -278,7 +289,8 @@ Everything above runs on an event broker that is part of the same program. It is
 
 OpenDuct is new, and it does not yet do everything Kafka does. It runs as one broker or as a cluster, with
 transactions, log compaction, consumer groups, replication, tiered storage, a schema registry, TLS and access
-rules, metrics, pipelines, connectors and the studio. **Not yet:** single sign-on.
+rules, metrics, pipelines, connectors and the studio, which people sign in to with their organisation's identity
+provider (OpenID Connect, Entra ID, SAML, LDAP) or through a proxy in front of it.
 [What OpenDuct does, and does not do yet](docs/capabilities.md) has the full list, and
 [the protocol page](docs/protocol.md) exactly what each Kafka API does.
 
@@ -304,6 +316,11 @@ shasum -a 256 -c openduct-$V-$T.tar.gz.sha256    # or: sha256sum -c
 tar xzf openduct-$V-$T.tar.gz
 ./openduct-$V-$T/openduct serve --memory
 ```
+
+On macOS, a browser marks what it downloads as coming from the internet, and macOS refuses to open `openduct` and
+`openduct-python` while they carry that mark, as they are not notarized by Apple. Once the checksum matches, clear the
+mark in the unpacked folder: `xattr -d com.apple.quarantine openduct openduct-python`. A download made with `curl`,
+as above, carries no mark.
 
 Every release is built by this repository's CI and carries signed provenance and bills of materials:
 [checking a release](docs/security.md#checking-a-release) shows how to verify one.
@@ -344,7 +361,7 @@ them; the `-slim` image leaves them out. [Code steps](docs/studio/code-steps.md)
 openduct serve \
   --listen 0.0.0.0:9092 \
   --advertise broker-1.internal:9092 \
-  --data-dir /var/lib/openduct \
+  --workspace /opt/openduct/workspace \
   --tls-cert broker.pem --tls-key broker.key \
   --credentials-file users.json --acl-file rules.json
 ```
@@ -353,7 +370,7 @@ openduct serve \
 to listen on `0.0.0.0` without it rather than hand clients an address that cannot work - and without TLS, sign-in
 and access rules, rather than serve a network it cannot trust: see [security](docs/security.md).
 
-Every option can also be set through an environment variable (`OPENDUCT_LISTEN`, `OPENDUCT_DATA_DIR`, ...),
+Every option can also be set through an environment variable (`OPENDUCT_LISTEN`, `OPENDUCT_WORKSPACE`, ...),
 except secrets: a password, the cluster secret or a storage key comes from a file, never from the environment
 ([secrets are files](docs/deployment.md#secrets-are-files)). `openduct serve --help` lists them all. [docs/deployment.md](docs/deployment.md) covers systemd, Kubernetes
 probes, small devices and sizing.
@@ -362,6 +379,9 @@ probes, small devices and sizing.
 |---|---|
 | `openduct start` | Run the broker and the studio, where workflows are built in the browser. |
 | `openduct serve` | Run the broker alone until Ctrl-C or SIGTERM, then stop cleanly. |
+| `openduct status` | Where the installation keeps its work, each folder's size, whether it runs, changes to its files not taken in, and the last backup. |
+| `openduct backup [--to <place>] [--keep N]` | The whole installation in one checked file, while it runs: to a folder, a file, `s3://` or `sftp://` (also `--list`, `--check`); see [backup and restore](docs/backup.md). |
+| `openduct restore <backup> --key-file <file>` | Put a backup back into an empty workspace, every file and the key checked first. |
 | `openduct topic create <name> [--partitions N] [--retention-ms MS]` | Create a topic. |
 | `openduct topic list` | List topics and their partition counts. |
 | `openduct topic delete <name>` | Delete a topic and its data. |
@@ -371,8 +391,11 @@ probes, small devices and sizing.
 | `openduct workflow check <file>` | Check a workflow file (also `test`, on sample events, sending nothing; `test --cases`, on its kept cases). |
 | `openduct workflow compare`, `replay`, `compare-models` | Two versions on the same kept cases; a kept run put through a version again; the kept cases run for each of several models. |
 | `openduct workflow pull`, `diff`, `push`, `rollback`, `promote` | Workflows between a folder and a running studio, and from one environment to the next ([CI/CD](docs/cicd.md)). |
+| `openduct init [folder]` | A folder to write workflows in as files: an example, the schema of a workflow file for the editor, and `AGENTS.md` for an AI coding assistant ([workflows as files](docs/coding-assistants.md)). |
+| `openduct reference [topic]` | What a workflow file may say: its settings, formulas, triggers, kinds of step and apps, with real examples (also `openduct app show <app>`, and `openduct schema workflow` for the JSON Schema). |
+| `openduct mcp` | An MCP server for an AI coding assistant writing workflow files: it pushes drafts only ([building MCP server](docs/building-mcp.md)). |
 | `openduct workflow to-formulas <files>` | Convert files made before formulas, so that what is between `{{` and `}}` is a formula (`--write` changes them). |
-| `openduct app new <id>` | Start an app (also `check`, `test`, `try`, `list`, and `from-openapi` and `from-mcp` to make one from a vendor's API description or MCP server): see [apps](docs/apps.md). |
+| `openduct app new <id>` | Start an app (also `check`, `test`, `try`, `list`, `show`, and `from-openapi` and `from-mcp` to make one from a vendor's API description or MCP server): see [apps](docs/apps.md). |
 | `openduct packages install <files>` | Install the packages the code steps of workflow files name, ahead of their runs (also `list` and `forget`). |
 | `openduct cluster status` | A cluster's brokers, what each holds and leads, and the moves under way (also `rebalance` and `remove-broker <id>`). |
 | `openduct user add --file <file> --name <name>` | Let a name sign in with SCRAM: written to the credentials file, its password read from standard input (also `user remove`). |

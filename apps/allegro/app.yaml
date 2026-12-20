@@ -1,0 +1,130 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Allegro: written by hand from Allegro's REST API description ("Allegro REST API", latest, OpenAPI at
+# https://developer.allegro.pl/swagger.yaml) and its tutorial on authentication and authorization
+# (https://developer.allegro.pl/tutorials/authentication-and-authorization-m09BlVyo7iY, served in Polish), read
+# 2026-12-19: the server https://api.allegro.pl; a user's bearer token from the authorization code flow
+# (https://allegro.pl/auth/oauth/authorize, https://allegro.pl/auth/oauth/token with the client as HTTP basic;
+# an access token lasts 12 hours, its refresh token is used once); requests and answers typed
+# application/vnd.allegro.public.v1+json; Get seller's offers (GET /sale/offers: name, publication.status, sort,
+# limit, offset; {offers, count, totalCount}), Get all data of the particular product-offer (GET
+# /sale/product-offers/{offerId}), Get the user's orders (GET /order/checkout-forms: status, buyer.login, sort,
+# limit up to 100, offset; {checkoutForms, count, totalCount}), Get an order's details, Add a parcel tracking
+# number (POST /order/checkout-forms/{id}/shipments: carrierId, waybill, carrierName for OTHER), Get a list of
+# available shipping carriers (GET /order/carriers), Get basic information about user (GET /me); refusals as
+# {errors: [{code, message, userMessage}]} or {error, error_description}. Labels and descriptions are our own
+# words.
+format: 2
+app: allegro
+name: Allegro
+category: ecommerce
+description: "Selling on Allegro, the Polish marketplace: your offers and orders listed and looked up, a parcel's tracking number added to an order, the carriers listed and your account read."
+docs: "https://developer.allegro.pl/swagger.yaml"
+hosts: [api.allegro.pl, allegro.pl]
+base_url: "https://api.allegro.pl"
+sign_in:
+  - id: allegro
+    label: Sign in with Allegro
+    oauth2:
+      authorize: https://allegro.pl/auth/oauth/authorize
+      token: https://allegro.pl/auth/oauth/token
+      client_auth: basic
+      scopes: ["allegro:api:sale:offers:read", "allegro:api:orders:read", "allegro:api:orders:write", "allegro:api:profile:read"]
+    headers: { Authorization: "Bearer {{ credential.access_token }}", Accept: application/vnd.allegro.public.v1+json }
+  - id: allegro_token
+    label: An access token you got yourself (it lasts 12 hours)
+    fields:
+      - { name: access_token, label: "The access token", secret: true }
+    headers: { Authorization: "Bearer {{ credential.access_token }}", Accept: application/vnd.allegro.public.v1+json }
+# Allegro refuses with {"errors": [{"code", "message", "userMessage"}]}, or {"error", "error_description"} for a token.
+error: >-
+  status < 400 || type(value) != map ? null
+  : (has(value.errors) && type(value.errors) == list && size(value.errors) > 0
+  ? (has(value.errors[0].userMessage) && value.errors[0].userMessage != null ? string(value.errors[0].userMessage)
+  : (has(value.errors[0].message) ? string(value.errors[0].message) : string(value.errors[0])))
+  : (has(value.error_description) ? string(value.error_description)
+  : (has(value.error) ? string(value.error) : null)))
+check: get_account
+actions:
+  list_offers:
+    label: List my offers
+    description: "Your offers, each with its name, category, price, stock, how it sells and whether it is published - all of them, or by words in the title or publication status."
+    method: GET
+    path: /sale/offers
+    inputs:
+      - { name: name, label: "Only offers with these words in the title" }
+      - { name: publication_status, label: "Only offers of this status: INACTIVE, ACTIVE, ACTIVATING or ENDED" }
+      - { name: sort, label: "Sort by sellingMode.price.amount, stock.sold or stock.available (a - before it for the highest first)" }
+    query:
+      name: "{{ input.name }}"
+      "publication.status": "{{ input.publication_status }}"
+      sort: "{{ input.sort }}"
+      limit: "100"
+    items: "has(value.offers) ? value.offers : []"
+    next: "has(value.count) && has(value.totalCount) && value.count > 0 && (page == null ? 0 : int(page.offset)) + value.count < value.totalCount ? {'offset': (page == null ? 0 : int(page.offset)) + value.count} : null"
+    max_pages: 10
+    output: { id: text, name: text, category: record, primaryImage: record, sellingMode: record, saleInfo: record, stock: record, stats: record, publication: record, external: record, delivery: record }
+  get_offer:
+    label: Look up an offer
+    description: "One offer with all its data: name, category, products, parameters, price, stock, delivery, publication and when it was made and changed."
+    method: GET
+    path: "/sale/product-offers/{{ input.offer_id }}"
+    inputs:
+      - { name: offer_id, label: "The offer's id", required: true }
+    output: { id: text, name: text, category: record, productSet: list, parameters: list, sellingMode: record, stock: record, delivery: record, publication: record, afterSalesServices: record, description: record, images: list, external: record, language: text, createdAt: text, updatedAt: text }
+  list_orders:
+    label: List orders
+    description: "Your orders, each with its buyer, payment, status, delivery, what was bought and the sums - all of them, or by status or buyer."
+    method: GET
+    path: /order/checkout-forms
+    inputs:
+      - { name: status, label: "Only orders of this status: BOUGHT, FILLED_IN, READY_FOR_PROCESSING or CANCELLED" }
+      - { name: buyer_login, label: "Only this buyer's orders (their login)" }
+      - { name: sort, label: "Sort by lineItems.boughtAt or updatedAt (a - before it for the latest first)" }
+    query:
+      status: "{{ input.status }}"
+      "buyer.login": "{{ input.buyer_login }}"
+      sort: "{{ input.sort }}"
+      limit: "100"
+    items: "has(value.checkoutForms) ? value.checkoutForms : []"
+    next: "has(value.count) && has(value.totalCount) && value.count > 0 && (page == null ? 0 : int(page.offset)) + value.count < value.totalCount ? {'offset': (page == null ? 0 : int(page.offset)) + value.count} : null"
+    max_pages: 10
+    output: &order { id: text, messageToSeller: text, buyer: record, payment: record, status: text, fulfillment: record, delivery: record, invoice: record, lineItems: list, surcharges: list, note: record, marketplace: record, summary: record, updatedAt: text, revision: text }
+  get_order:
+    label: Look up an order
+    description: "One order: the buyer, what was bought, the payment, where it is delivered, its status and sums."
+    method: GET
+    path: "/order/checkout-forms/{{ input.order_id }}"
+    inputs:
+      - { name: order_id, label: "The order's id", required: true }
+    output: *order
+  add_shipment_tracking:
+    label: Add a tracking number to an order
+    description: "A parcel's tracking number and carrier put on an order, so the buyer can follow it. It covers every item of the order."
+    write: true
+    method: POST
+    path: "/order/checkout-forms/{{ input.order_id }}/shipments"
+    headers: { Content-Type: application/vnd.allegro.public.v1+json }
+    inputs:
+      - { name: order_id, label: "The order's id", required: true }
+      - { name: carrier_id, label: "The carrier's id (List carriers gives them; OTHER for one not listed)", required: true }
+      - { name: waybill, label: "The tracking number (64 characters at most)", required: true }
+      - { name: carrier_name, label: "The carrier's name, when the carrier is OTHER (30 characters at most)" }
+    send:
+      carrierId: "{{ input.carrier_id }}"
+      waybill: "{{ input.waybill }}"
+      carrierName: "{{ input.carrier_name }}"
+    output: { id: text, waybill: text, carrierId: text, carrierName: text, lineItems: list, createdAt: text }
+  list_carriers:
+    label: List carriers
+    description: "The carriers Allegro knows, each with its id and name, for a tracking number."
+    method: GET
+    path: /order/carriers
+    items: "has(value.carriers) ? value.carriers : []"
+    output: { id: text, name: text }
+  get_account:
+    label: Look up my account
+    description: "The signed-in user: id, login, name, email, company and marketplace."
+    method: GET
+    path: /me
+    output: { id: text, login: text, firstName: text, lastName: text, email: text, baseMarketplace: record, company: record, features: list }

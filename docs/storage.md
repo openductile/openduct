@@ -53,7 +53,8 @@ one started once it reaches `--segment-mib` (64 MiB by default).
 
 By default (`--fsync always`) every append is flushed to the device (`fsync`) before Produce answers: nothing
 acknowledged is lost on power failure. `--fsync never` leaves flushing to the operating system - faster, but a power
-failure can lose recently acknowledged batches. Use it only for data that can be lost. In a cluster (`--brokers`)
+failure can lose recently acknowledged batches. Use it only for data that can be lost. A segment is still flushed
+once, when it is closed, so what a crash can lose is at the end of the newest segment only. In a cluster (`--brokers`)
 the replicated log is always flushed before a write is acknowledged; `--fsync` does not apply.
 
 Settings files (`meta.json`, `topic.json`, `start.json`, group offsets) are replaced atomically: written to a temporary file,
@@ -65,8 +66,9 @@ When the store opens, every frame of every segment is read back and checked.
 
 | What is found | What happens |
 |---|---|
-| A damaged frame at the very end of the newest segment - a partial frame, or a bad checksum on the file's last frame | An unfinished write that was never acknowledged (power loss, crash). It is cut off, and the log goes on. |
-| Damage anywhere else | Data that was acknowledged has been lost or corrupted on the device. The store **refuses to open** rather than serve a log with a hole in it. |
+| A damaged frame at the very end of the newest segment - a partial frame or frame header, or a bad checksum on the file's last frame | An unfinished write (power loss, crash): never acknowledged with `--fsync always`. It is cut off, with a warning in the log that names the file and how many bytes went, and the log goes on. |
+| Nothing but zeros from a frame's start to the end of the newest segment, or after a frame there whose checksum fails | The same: the file grew, and the data never reached the device - what a crash leaves where writes were not flushed (`--fsync never`). Cut off with the same warning. |
+| Damage anywhere else: in a closed segment, or with anything but zeros after it | Data that was acknowledged has been lost or corrupted on the device. The store **refuses to open** rather than serve a log with a hole in it, and cuts nothing. |
 | A topic directory without `topic.json` | A topic whose creation a crash interrupted. It is skipped and never served. |
 | A second process opening the same directory | Refused: the `LOCK` file is held for the store's life. |
 | A topic in `trash/` | A topic deleted before the stop whose files were not all removed yet. They are removed now. |

@@ -24,15 +24,17 @@ actions:
     method: POST
     path: "/bot{{ credential.bot_token }}/sendMessage"
     inputs:
-      - { name: chat_id, label: The chat, required: true, description: "Its id, or @channelname" }
+      - { name: chat_id, label: The chat, required: true, description: "Its id, or @channelname", recipient: chat }
       - { name: text, label: The message, required: true }
       - { name: parse_mode, label: How the text is marked up, description: "MarkdownV2 or HTML" }
       - { name: buttons, label: "Buttons under it: rows of {text, callback_data} or {text, url}", kind: list }
+      - { name: reply_to, label: "The id of the message it answers, shown as its reply", kind: number }
     send:
       chat_id: "{{ input.chat_id }}"
       text: "{{ input.text }}"
       parse_mode: "{{ input.parse_mode }}"
       reply_markup: "{{ If(And(Not(IsMissing(input.buttons)), (input.buttons <> Blank())), If(IsBlank(input.buttons), Blank(), { inline_keyboard: input.buttons }), Blank()) }}"
+      reply_parameters: "{{ If(And(Not(IsMissing(input.reply_to)), (input.reply_to <> Blank())), If(IsBlank(input.reply_to), Blank(), { message_id: input.reply_to, allow_sending_without_reply: true }), Blank()) }}"
     result: "{'sent': true, 'message': value.result}"
     description: A message to a chat, with buttons under it (an inline keyboard) when given.
     output: { sent: boolean, message: record }
@@ -43,7 +45,7 @@ actions:
     method: POST
     path: "/bot{{ credential.bot_token }}/sendPhoto"
     inputs:
-      - { name: chat_id, label: The chat, required: true, description: "Its id, or @channelname" }
+      - { name: chat_id, label: The chat, required: true, description: "Its id, or @channelname", recipient: chat }
       - { name: photo, label: "The photo: its address (https://...) or file_id", required: true }
       - { name: caption, label: A caption }
       - { name: parse_mode, label: How the caption is marked up, description: "MarkdownV2 or HTML" }
@@ -63,7 +65,7 @@ actions:
     method: POST
     path: "/bot{{ credential.bot_token }}/sendDocument"
     inputs:
-      - { name: chat_id, label: The chat, required: true, description: "Its id, or @channelname" }
+      - { name: chat_id, label: The chat, required: true, description: "Its id, or @channelname", recipient: chat }
       - { name: document, label: "The file: its address (https://...) or file_id", required: true }
       - { name: caption, label: A caption }
       - { name: parse_mode, label: How the caption is marked up, description: "MarkdownV2 or HTML" }
@@ -76,6 +78,109 @@ actions:
       reply_markup: "{{ If(And(Not(IsMissing(input.buttons)), (input.buttons <> Blank())), If(IsBlank(input.buttons), Blank(), { inline_keyboard: input.buttons }), Blank()) }}"
     result: value.result
     output: { message_id: number, chat: record, document: record, caption: text }
+  send_file:
+    label: Send a run's file
+    description: >-
+      A run's file uploaded to a chat - as a photo, a video, or a document (any file) - with a caption and buttons
+      under it. Bots upload photos of up to 10 MB and other files of up to 50 MB.
+    write: true
+    method: POST
+    path: "/bot{{ credential.bot_token }}/{{ If(input.as = \"photo\", \"sendPhoto\", If(input.as = \"video\", \"sendVideo\", \"sendDocument\")) }}"
+    body: multipart
+    inputs:
+      - { name: chat_id, label: The chat, required: true, description: "Its id, or @channelname", recipient: chat }
+      - { name: file, label: "The file (a run's, from an earlier step)", required: true, kind: record }
+      - { name: as, label: "photo, video or document (the default)" }
+      - { name: caption, label: "A caption (up to 1,024 characters)" }
+      - { name: buttons, label: "Buttons under it: rows of {text, callback_data} or {text, url}", kind: list }
+    send:
+      chat_id: "{{ input.chat_id }}"
+      photo: '{{ If(input.as = "photo", input.file, Blank()) }}'
+      video: '{{ If(input.as = "video", input.file, Blank()) }}'
+      document: '{{ If(Or(input.as = "photo", input.as = "video"), Blank(), input.file) }}'
+      caption: "{{ input.caption }}"
+      reply_markup: "{{ If(And(Not(IsMissing(input.buttons)), (input.buttons <> Blank())), If(IsBlank(input.buttons), Blank(), { inline_keyboard: input.buttons }), Blank()) }}"
+    result: "{'sent': true, 'message': value.result}"
+    output: { sent: boolean, message: record }
+  send_audio:
+    label: Send audio
+    description: >-
+      An audio file shown in the chat's music player, with its title and performer: a run's file (uploaded; MP3 or
+      M4A, up to 50 MB for a bot), its address on the internet (Telegram fetches it: up to 20 MB, sent as audio/mpeg)
+      or its Telegram file_id. Gives the message's id and the audio's file_id, to send it again without uploading.
+    write: true
+    method: POST
+    path: "/bot{{ credential.bot_token }}/sendAudio"
+    body: multipart
+    inputs:
+      - { name: chat_id, label: The chat, required: true, description: "Its id, or @channelname", recipient: chat }
+      - { name: audio, label: "The audio: a run's file, its address (https://...) or file_id", required: true }
+      - { name: caption, label: "A caption (up to 1,024 characters)" }
+      - { name: parse_mode, label: How the caption is marked up, description: "MarkdownV2 or HTML" }
+      - { name: title, label: The track's name }
+      - { name: performer, label: The performer }
+      - { name: duration, label: "How long it is, in seconds", kind: number }
+      - { name: buttons, label: "Buttons under it: rows of {text, callback_data} or {text, url}", kind: list }
+      - { name: reply_to, label: "The id of the message it answers, shown as its reply", kind: number }
+    send:
+      chat_id: "{{ input.chat_id }}"
+      audio: "{{ input.audio }}"
+      caption: "{{ input.caption }}"
+      parse_mode: "{{ input.parse_mode }}"
+      title: "{{ input.title }}"
+      performer: "{{ input.performer }}"
+      duration: "{{ input.duration }}"
+      reply_markup: "{{ If(And(Not(IsMissing(input.buttons)), (input.buttons <> Blank())), If(IsBlank(input.buttons), Blank(), { inline_keyboard: input.buttons }), Blank()) }}"
+      reply_parameters: "{{ If(And(Not(IsMissing(input.reply_to)), (input.reply_to <> Blank())), If(IsBlank(input.reply_to), Blank(), { message_id: input.reply_to, allow_sending_without_reply: true }), Blank()) }}"
+    result: "{'sent': true, 'message_id': value.result.message_id, 'file_id': has(value.result.audio) ? value.result.audio.file_id : null, 'duration': has(value.result.audio) ? value.result.audio.duration : null, 'message': value.result}"
+    output: { sent: boolean, message_id: number, file_id: text, duration: number, message: record }
+  send_voice:
+    label: Send a voice message
+    description: >-
+      An audio file shown in the chat as a voice message to play: a run's file (uploaded; OGG with Opus, MP3 or M4A,
+      up to 50 MB for a bot - Telegram may send another format as audio or as a document), its address on the
+      internet (an audio/ogg file of up to 1 MB; a larger one is sent as a file) or its Telegram file_id. Gives the
+      message's id and the voice message's file_id.
+    write: true
+    method: POST
+    path: "/bot{{ credential.bot_token }}/sendVoice"
+    body: multipart
+    inputs:
+      - { name: chat_id, label: The chat, required: true, description: "Its id, or @channelname", recipient: chat }
+      - { name: voice, label: "The audio: a run's file, its address (https://...) or file_id", required: true }
+      - { name: caption, label: "A caption (up to 1,024 characters)" }
+      - { name: parse_mode, label: How the caption is marked up, description: "MarkdownV2 or HTML" }
+      - { name: duration, label: "How long it is, in seconds", kind: number }
+      - { name: buttons, label: "Buttons under it: rows of {text, callback_data} or {text, url}", kind: list }
+      - { name: reply_to, label: "The id of the message it answers, shown as its reply", kind: number }
+    send:
+      chat_id: "{{ input.chat_id }}"
+      voice: "{{ input.voice }}"
+      caption: "{{ input.caption }}"
+      parse_mode: "{{ input.parse_mode }}"
+      duration: "{{ input.duration }}"
+      reply_markup: "{{ If(And(Not(IsMissing(input.buttons)), (input.buttons <> Blank())), If(IsBlank(input.buttons), Blank(), { inline_keyboard: input.buttons }), Blank()) }}"
+      reply_parameters: "{{ If(And(Not(IsMissing(input.reply_to)), (input.reply_to <> Blank())), If(IsBlank(input.reply_to), Blank(), { message_id: input.reply_to, allow_sending_without_reply: true }), Blank()) }}"
+    result: "{'sent': true, 'message_id': value.result.message_id, 'file_id': has(value.result.voice) ? value.result.voice.file_id : null, 'duration': has(value.result.voice) ? value.result.voice.duration : null, 'message': value.result}"
+    output: { sent: boolean, message_id: number, file_id: text, duration: number, message: record }
+  edit_caption:
+    label: Edit a caption
+    description: The caption (and buttons) of a photo, video or document the bot sent, changed.
+    write: true
+    method: POST
+    path: "/bot{{ credential.bot_token }}/editMessageCaption"
+    inputs:
+      - { name: chat_id, label: The chat, required: true, recipient: chat }
+      - { name: message_id, label: "The message's id", required: true, kind: number }
+      - { name: caption, label: "The new caption (up to 1,024 characters)", required: true }
+      - { name: buttons, label: "Buttons under it (none takes them away)", kind: list }
+    send:
+      chat_id: "{{ input.chat_id }}"
+      message_id: "{{ input.message_id }}"
+      caption: "{{ input.caption }}"
+      reply_markup: "{{ If(And(Not(IsMissing(input.buttons)), (input.buttons <> Blank())), If(IsBlank(input.buttons), Blank(), { inline_keyboard: input.buttons }), Blank()) }}"
+    result: value.result
+    output: { message_id: number, chat: record, caption: text, edit_date: number }
   edit_message:
     label: Edit a message
     description: The text (and buttons) of a message the bot sent, changed - after a button is pressed, say.
@@ -83,7 +188,7 @@ actions:
     method: POST
     path: "/bot{{ credential.bot_token }}/editMessageText"
     inputs:
-      - { name: chat_id, label: The chat, required: true }
+      - { name: chat_id, label: The chat, required: true, recipient: chat }
       - { name: message_id, label: "The message's id", required: true, kind: number }
       - { name: text, label: The new text, required: true }
       - { name: parse_mode, label: How the text is marked up, description: "MarkdownV2 or HTML" }
@@ -140,6 +245,8 @@ triggers:
     description: >-
       Each message people send the bot, asked for every minute. A bot is either asked for its messages or sent them:
       while a workflow with "A new message to the bot, as it comes" is on, Telegram refuses this one.
+    key: string(value.chat.id)
+    text: "has(value.text) ? value.text : ''"
     poll:
       method: GET
       path: "/bot{{ credential.bot_token }}/getUpdates"
@@ -155,6 +262,8 @@ triggers:
     description: >-
       Telegram sends each message to the workflow's address as it comes. Turning the workflow on gives Telegram the
       address (and a secret it sends with each delivery); turning it off takes it away.
+    key: string(value.chat.id)
+    text: "has(value.text) ? value.text : ''"
     webhook:
       signature: { header: x-telegram-bot-api-secret-token, algorithm: token }
       secret: webhook_secret
@@ -178,6 +287,8 @@ triggers:
       Each message people send the bot and each press of a button under its messages, sent to the workflow's
       address. A bot has one address: this trigger takes the place of "A new message to the bot, as it comes", for a
       workflow that answers both (switch on kind).
+    key: "value.chat_id == null ? '' : string(value.chat_id)"
+    text: value.text
     webhook:
       signature: { header: x-telegram-bot-api-secret-token, algorithm: token }
       secret: webhook_secret

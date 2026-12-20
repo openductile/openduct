@@ -1,0 +1,68 @@
+format: 2
+name: "An order in pieces: paid, stocked and confirmed, in one run"
+description: >-
+  One big workflow that charges a card, changes the stock and sends the confirmation fails as a whole: run it again
+  and the customer may be charged twice. This set splits the work where it can fail - each piece that has its own
+  outside service and its own tries is a workflow of its own - and this workflow calls them in order with "Run a
+  workflow": "Order piece: take the payment" (Stripe), "Order piece: write the stock movements" (Airtable) and "Order
+  piece: send the confirmation" (Resend). They run inside this run, so one run id and one trace cover the order, and
+  the Runs page finds it by its order number. When a piece fails, the run stops there and waits in CatchErr; Run
+  again runs it from the piece that failed, with the order as it came: the pieces before it are not run again, so the
+  card is not charged twice. Each piece is also safe to repeat on its own (Stripe's and Resend's idempotency keys,
+  stock lines written once per order). "Order pieces: when one fails, tell the team and log it" looks after the
+  failures. To set it up, make a workflow from each of the five templates; in this one, pick each piece in its Run a
+  workflow step, and choose the failure workflow under When a run fails, also send it to. Orders come in by webhook,
+  from a trade customer's reorder form or a shop whose customers keep a card on file. Nothing is sent to a model.
+  Needs: the credentials the pieces name - a Stripe credential called stripe, an Airtable credential called airtable,
+  a Resend credential called resend, and a Slack credential called slack for the failures.
+category: E-commerce
+trigger:
+  webhook: { token: "" }
+# The workflow its failed runs go to - set it in the studio, under When a run fails, also send it to:
+# on_failure: <the id of "Order pieces: when one fails, tell the team and log it">
+time_saved: 5m
+# What a test runs on: an order as the reorder form sends it.
+sample:
+  order: A-1042
+  email: buyer@greenleaf-cafe.example
+  name: Greenleaf Cafe
+  stripe_customer: cus_RkP3q9Lm2
+  payment_method: pm_1QfAz82eZvKYlo2C
+  currency: eur
+  lines:
+    - { sku: POT-TERRA-20, name: "Terracotta pot, 20 cm", qty: 12, price: 6.5 }
+    - { sku: SAUCER-20, name: "Saucer, 20 cm", qty: 12, price: 1.9 }
+steps:
+  - name: order
+    set:
+      number: "{{ Trim(value.order) }}"
+      total: "{{ Round(Sum(value.lines, qty * price), 2) }}"
+      cents: "{{ Round(Sum(value.lines, qty * price) * 100, 0) }}"
+      ok: >-
+        {{ And(Not(IsBlank(value.order)), Not(IsBlank(value.email)), Not(IsBlank(value.stripe_customer)),
+        Not(IsBlank(value.payment_method)), CountRows(Coalesce(value.lines, [])) > 0) }}
+  - name: checked
+    if:
+      when: "{{ Not(steps.order.ok) }}"
+      then:
+        - stop: { error: "the order needs order, email, stripe_customer, payment_method and at least one line" }
+  # The order number and customer kept with the run: the Runs page finds it by order=A-1042.
+  - name: label
+    run_data: { order: "{{ steps.order.number }}", customer: "{{ value.stripe_customer }}" }
+  # Each piece runs inside this run. The tries are set on each piece's own steps, where the outside service is.
+  - name: payment
+    run_workflow:
+      workflow: e-commerce-order-in-pieces-take-the-payment
+      input: >-
+        {{ { order: steps.order.number, customer: value.stripe_customer, payment_method: value.payment_method,
+        amount: steps.order.cents, currency: value.currency } }}
+  - name: stock
+    run_workflow:
+      workflow: e-commerce-order-in-pieces-write-the-stock-movements
+      input: "{{ { order: steps.order.number, lines: value.lines } }}"
+  - name: confirmation
+    run_workflow:
+      workflow: e-commerce-order-in-pieces-send-the-confirmation
+      input: >-
+        {{ { order: steps.order.number, email: value.email, name: value.name, lines: value.lines,
+        total: steps.order.total, currency: value.currency, payment: steps.payment.result.payment_intent } }}

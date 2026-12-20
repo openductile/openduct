@@ -120,6 +120,7 @@ curl -sX PUT $S/api/variables -H "$H" -H "$J" -d '{"values": {"region": "eu-west
 | `POST /api/workflows/{id}/active` | `workflows` | editor | Turn a workflow on or off |
 | `POST /api/check` | `workflows` | editor | Check a definition without saving it |
 | `GET /api/workflows/{id}/versions` | `workflows:read` | viewer | A workflow's versions, newest first |
+| `GET /api/workflows/{id}/sheet` | `workflows:read` | viewer | A workflow's handover sheet: one page in plain words, made from its newest version |
 | `PUT /api/workflows/{id}/versions/{n}/name` | `workflows` | editor | Name a version, with a note |
 | `GET /api/workflows/{id}/compare` | `workflows:read` | viewer | Two versions side by side |
 | `POST /api/workflows/{id}/versions/{n}/restore` | `workflows` | editor | Make an older version the newest |
@@ -134,10 +135,14 @@ curl -sX PUT $S/api/variables -H "$H" -H "$J" -d '{"values": {"region": "eu-west
 | `POST /api/workflows/{id}/test` | `runs` | editor | Try a workflow on sample input or the newest item its trigger finds, sending nothing |
 | `POST /api/workflows/{id}/preview` | `runs` | editor | Preview a workflow on the last input, the newest item its trigger finds, or a sample |
 | `GET /api/workflows/{id}/metrics` | `runs:read` | viewer | How a workflow's runs went, step by step |
+| `GET /api/workflows/{id}/shape` | `runs:read` | viewer | What is kept of the shape of each step's answer: the fields the workflow reads, and their kinds |
+| `POST /api/workflows/{id}/shape/accept` | `runs` | editor | Accept an answer's new shape: what was kept of a step's answer is learned again |
 | `GET /api/workflows/{id}/failed` | `runs:read` | viewer | The runs of a workflow that failed |
 | `POST /api/workflows/{id}/failed/run` | `runs` | editor | Run a workflow's failed runs again, from the step each failed at or from the start |
 | `GET /api/workflows/{id}/waiting` | `runs:read` | viewer | A workflow's runs waiting for a form or an answer |
 | `GET /api/runs/file` | `runs:read` | viewer | A file a run made, as a download |
+| `GET /api/links` | `runs:read` | viewer | The workspace's file links that still work: never their addresses |
+| `DELETE /api/links/{id}` | `runs` | editor | Revoke a file link: its address answers nothing from then on, and its file is taken away |
 | `GET /api/credentials` | `credentials:read` | viewer | Credentials by name and kind: never a value |
 | `GET /api/variables` | `variables:read` | viewer | The workspace's variables |
 | `PUT /api/variables` | `variables` | editor | Set every variable of the workspace |
@@ -177,5 +182,6 @@ between releases.
 
 The admin token is the one [unattended setup](studio/unattended-setup.md) gives. Other pages document the studio's
 own requests of their part: [the installation's API](studio/installation.md), [keep nothing](studio/keep-nothing.md),
-[what models cost](studio/cost.md), [embedding](studio/embedding.md) and the approvals of an agent's browser actions
+[what models cost](studio/cost.md), [embedding](studio/embedding.md), [e-mail's suppression list and sending
+domain](studio/email-and-messengers.md#the-studios-requests-for-e-mail) and the approvals of an agent's browser actions
 ([browser](studio/browser.md)).

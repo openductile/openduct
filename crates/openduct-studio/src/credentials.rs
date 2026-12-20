@@ -31,8 +31,37 @@ const MAX_FIELD: usize = 16 * 1024;
 /// The credentials, opened, for runs; and the key they are sealed with.
 pub(crate) struct Vault {
     key: LessSafeKey,
+    held: RwLock<Held>,
+}
+
+/// What the vault holds opened.
+#[derive(Default)]
+struct Held {
     /// By `workspace/environment/name`.
-    opened: RwLock<BTreeMap<String, Credential>>,
+    opened: BTreeMap<String, Opened>,
+    /// credential sharing: by `workspace/environment/name`, the key of the credential another workspace shares
+    /// with it under that name.
+    shared_in: BTreeMap<String, String>,
+    /// The send guard: those marked as production accounts, by the same keys as `opened`.
+    production: std::collections::BTreeSet<String>,
+}
+
+/// A credential opened, with who may use it.
+struct Opened {
+    credential: Credential,
+    /// credential sharing: a personal credential's owner and the people it is shared with.
+    owner: Option<String>,
+    people: Vec<String>,
+}
+
+/// credential sharing: whether a run acting as `by` may use a credential that is `whose` (its owner's; none: the
+/// workspace's own) and shared with `people` - any run for the workspace's own, only its owner's and theirs for a
+/// personal one.
+pub(crate) fn allowed(whose: Option<&str>, people: &[String], by: Option<&str>) -> bool {
+    match whose {
+        None => true,
+        Some(o) => by.is_some_and(|b| b == o || people.iter().any(|p| p == b)),
+    }
 }
 
 impl std::fmt::Debug for Vault {
@@ -52,7 +81,7 @@ impl Vault {
         let key = UnboundKey::new(&AES_256_GCM, bytes).map_err(|_| "not a key for AES-256-GCM")?;
         Ok(Self {
             key: LessSafeKey::new(key),
-            opened: RwLock::new(BTreeMap::new()),
+            held: RwLock::new(Held::default()),
         })
     }
 
@@ -97,17 +126,30 @@ impl Vault {
     /// Opens every credential kept, for runs; one that cannot be opened (sealed under another key) is left out.
     pub(crate) async fn refresh(&self, model: &Model) {
         let mut opened = BTreeMap::new();
+        let mut production = std::collections::BTreeSet::new();
+        let mut shared_in = BTreeMap::new();
         for (key, record) in model.credentials.all().await {
             if record.deleted.is_some() {
                 continue;
             }
+            if record.production {
+                production.insert(key.clone());
+            }
             match self.open(&key, &record.sealed) {
                 Some(fields) => {
+                    // credential sharing: found under its name in each workspace it is shared with.
+                    for w in &record.workspaces {
+                        shared_in.insert(credential_key(w, &record.environment, &record.name), key.clone());
+                    }
                     opened.insert(
                         key,
-                        Credential {
-                            kind: record.kind,
-                            fields,
+                        Opened {
+                            credential: Credential {
+                                kind: record.kind,
+                                fields,
+                            },
+                            owner: record.owner,
+                            people: record.people,
                         },
                     );
                 }
@@ -117,40 +159,154 @@ impl Vault {
                 ),
             }
         }
-        if let Ok(mut held) = self.opened.write() {
-            *held = opened;
+        // Dropping one shared in where the workspace has its own of the name: its own is what it means.
+        shared_in.retain(|k, _| !opened.contains_key(k));
+        if let Ok(mut held) = self.held.write() {
+            *held = Held {
+                opened,
+                shared_in,
+                production,
+            };
         }
     }
 
-    pub(crate) fn get(&self, workspace: &str, environment: &str, name: &str) -> Option<Credential> {
-        self.opened
-            .read()
-            .ok()?
-            .get(&credential_key(workspace, environment, name))
-            .cloned()
+    /// Whether the credential a workspace finds under `name` - its own, else one shared with it - is marked as a
+    /// production account: the mark is the credential's, so it follows it into every workspace it is shared with.
+    pub(crate) fn production(&self, workspace: &str, environment: &str, name: &str) -> bool {
+        let own = credential_key(workspace, environment, name);
+        self.held.read().is_ok_and(|h| {
+            if h.opened.contains_key(&own) {
+                h.production.contains(&own)
+            } else {
+                h.shared_in
+                    .get(&own)
+                    .is_some_and(|from| h.production.contains(from))
+            }
+        })
     }
 
-    /// A workspace's credentials by name, their secret fields as •••: what a test run needs, no secret in it.
+    /// The credential kept under `workspace/environment/name`, whoever asks: for the install's own registrations
+    /// and for a change made through the API, which checks who may make it.
+    pub(crate) fn get(&self, workspace: &str, environment: &str, name: &str) -> Option<Credential> {
+        self.held
+            .read()
+            .ok()?
+            .opened
+            .get(&credential_key(workspace, environment, name))
+            .map(|o| o.credential.clone())
+    }
+
+    /// credential sharing: where the credential called `name` that a run of `workspace` acting as `by` may use is
+    /// kept - the workspace's own, else one shared with the workspace; a personal one only if `by` is its owner or
+    /// someone it is shared with. A name the workspace has its own credential of never means another's.
+    pub(crate) fn usable_key(
+        &self,
+        workspace: &str,
+        environment: &str,
+        name: &str,
+        by: Option<&str>,
+    ) -> Option<String> {
+        let held = self.held.read().ok()?;
+        let own = credential_key(workspace, environment, name);
+        let key = if held.opened.contains_key(&own) {
+            own
+        } else {
+            held.shared_in.get(&own)?.clone()
+        };
+        let opened = held.opened.get(&key)?;
+        allowed(opened.owner.as_deref(), &opened.people, by).then_some(key)
+    }
+
+    /// The credential a run of `workspace` acting as `by` may use under `name` ([`Vault::usable_key`]).
+    pub(crate) fn usable(
+        &self,
+        workspace: &str,
+        environment: &str,
+        name: &str,
+        by: Option<&str>,
+    ) -> Option<Credential> {
+        let key = self.usable_key(workspace, environment, name, by)?;
+        self.held
+            .read()
+            .ok()?
+            .opened
+            .get(&key)
+            .map(|o| o.credential.clone())
+    }
+
+    /// Whether `workspace` keeps a credential called `name` itself.
+    pub(crate) fn own(&self, workspace: &str, environment: &str, name: &str) -> bool {
+        let own = credential_key(workspace, environment, name);
+        self.held.read().is_ok_and(|h| h.opened.contains_key(&own))
+    }
+
+    /// Whether a credential called `name` is found in `workspace`, its own or shared with it, whoever may use it.
+    pub(crate) fn found(&self, workspace: &str, environment: &str, name: &str) -> bool {
+        let own = credential_key(workspace, environment, name);
+        self.held
+            .read()
+            .is_ok_and(|h| h.opened.contains_key(&own) || h.shared_in.contains_key(&own))
+    }
+
+    /// A workspace's credentials by name, its own and those shared with it, their secret fields as •••: what a test
+    /// run needs, no secret in it.
     pub(crate) fn masked(&self, workspace: &str, environment: &str) -> BTreeMap<String, Credential> {
         let prefix = format!("{workspace}/{environment}/");
-        self.opened
+        self.held
             .read()
-            .map(|o| {
-                o.iter()
-                    .filter_map(|(k, c)| k.strip_prefix(&prefix).map(|name| (name.to_owned(), c.masked())))
-                    .collect()
+            .map(|h| {
+                let own = h.opened.iter().filter_map(|(k, o)| {
+                    k.strip_prefix(&prefix)
+                        .map(|name| (name.to_owned(), o.credential.masked()))
+                });
+                let shared = h.shared_in.iter().filter_map(|(k, from)| {
+                    let name = k.strip_prefix(&prefix)?;
+                    Some((name.to_owned(), h.opened.get(from)?.credential.masked()))
+                });
+                own.chain(shared).collect()
             })
             .unwrap_or_default()
     }
 }
 
-/// A workspace's credentials, as its runs see them: no other workspace's.
+/// A workspace's credentials, as its runs see them: its own and those shared with it, no other.
 #[derive(Debug)]
 pub(crate) struct Secrets {
     pub(crate) vault: Arc<Vault>,
     pub(crate) model: Arc<Model>,
     pub(crate) workspace: String,
     pub(crate) environment: String,
+    /// credential sharing: the person the runs act as (who saved the version that runs, or who previews it);
+    /// `None` uses no one's personal credential.
+    pub(crate) by: Option<String>,
+    /// outside stores of secrets: values read from them, kept for a moment; and whether a store at an address of
+    /// this machine's network may be reached.
+    pub(crate) stores: Arc<crate::secret_stores::Stores>,
+    pub(crate) allow_private: bool,
+}
+
+impl Secrets {
+    /// The credential called `name` this run may use, a field kept in an outside store read from it.
+    fn read_named(&self, name: &str) -> Result<Credential, String> {
+        let credential = self
+            .vault
+            .usable(&self.workspace, &self.environment, name, self.by.as_deref())
+            .ok_or_else(|| format!("there is no credential called {name:?}: add it under Credentials"))?;
+        if let Some(why) = crate::policies::credential_refused(&self.workspace, &credential.kind) {
+            return Err(format!("credential {name:?}: {why}")); // policies
+        }
+        if !crate::secret_stores::refers(&credential) {
+            return Ok(credential);
+        }
+        let store_of = |store: &str| {
+            self.vault
+                .usable(&self.workspace, &self.environment, store, self.by.as_deref())
+                .filter(|s| crate::policies::credential_refused(&self.workspace, &s.kind).is_none()) // policies
+        };
+        self.stores
+            .resolve(&credential, store_of, &self.workspace, self.allow_private)
+            .map_err(|e| format!("credential {name:?}: {e}"))
+    }
 }
 
 /// Where the install's own registrations with vendors are kept: beside the credentials, in no workspace.
@@ -163,11 +319,19 @@ pub(crate) fn registration(vault: &Vault, app: &str) -> Option<Credential> {
 
 impl openduct_flow::Secrets for Secrets {
     fn get(&self, name: &str) -> Option<Credential> {
-        self.vault.get(&self.workspace, &self.environment, name)
+        self.read_named(name).ok()
+    }
+
+    fn read(&self, name: &str) -> Result<Credential, String> {
+        self.read_named(name)
     }
 
     fn registration(&self, app: &str) -> Option<Credential> {
         registration(&self.vault, app)
+    }
+
+    fn production(&self, name: &str) -> bool {
+        self.vault.production(&self.workspace, &self.environment, name)
     }
 
     fn keep<'a>(
@@ -177,7 +341,11 @@ impl openduct_flow::Secrets for Secrets {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<openduct_expr::Value, String>> + Send + 'a>>
     {
         Box::pin(async move {
-            let key = credential_key(&self.workspace, &self.environment, name);
+            // credential sharing: kept where it is kept, if this run may use it at all.
+            let key = self
+                .vault
+                .usable_key(&self.workspace, &self.environment, name, self.by.as_deref())
+                .ok_or_else(|| format!("there is no credential called {name:?}"))?;
             let mut record = self
                 .model
                 .credentials
@@ -187,7 +355,7 @@ impl openduct_flow::Secrets for Secrets {
                 .ok_or_else(|| format!("there is no credential called {name:?}"))?;
             let mut all = self
                 .vault
-                .get(&self.workspace, &self.environment, name)
+                .usable(&self.workspace, &self.environment, name, self.by.as_deref())
                 .map(|c| c.fields)
                 .unwrap_or_default();
             all.extend(fields);
@@ -211,6 +379,9 @@ pub(crate) async fn route(state: &State, call: &Call) -> Option<Answer> {
             crate::credential_check::check(state, call, name).await // a credential checked
         }
         (&Method::POST, ["api", "credentials"]) => create(state, call).await,
+        (&Method::POST, ["api", "credentials", name, "production"]) => {
+            crate::testing::api::mark(state, call, name).await
+        }
         (&Method::PUT, ["api", "credentials", name]) => update(state, call, name).await,
         (&Method::DELETE, ["api", "credentials", name]) => delete(state, call, name).await,
         (&Method::POST, ["api", "credentials", name, "rename"]) => {
@@ -277,16 +448,17 @@ async fn kinds(state: &State, call: &Call) -> Answer {
 /// (when a person last gave it its values) are null for one made before they were kept: `first_seen` is then when
 /// this studio first saw it, so its key is at least that old. `updated` is the record's last write, a run renewing a
 /// token included.
-fn shown(record: &CredentialRecord) -> Value {
+pub(crate) fn shown(record: &CredentialRecord) -> Value {
     json!({
         "name": record.name, "kind": record.kind, "fields": record.fields, "updated": record.updated,
         "created": record.created, "changed": record.changed, "first_seen": record.first_seen,
+        "personal": record.owner.is_some(), // credential sharing
     })
 }
 
 /// When a token nothing renews runs out, in seconds since 1970: a sign-in's `expires_at` (not a secret) when the
 /// credential holds no refresh token. None for a token that is renewed, or one with no end.
-fn expires(fields: &BTreeMap<String, String>) -> Option<u64> {
+pub(crate) fn expires(fields: &BTreeMap<String, String>) -> Option<u64> {
     if fields.contains_key("refresh_token") {
         return None;
     }
@@ -320,8 +492,22 @@ async fn models(state: &State, call: &Call, name: &str) -> Answer {
         Err(answer) => return answer,
     };
     let workspace = access.workspace.id.clone();
-    let Some(credential) = state.vault.get(&workspace, PRODUCTION, name) else {
+    // credential sharing: one this person may use.
+    if state
+        .vault
+        .usable(&workspace, PRODUCTION, name, Some(&access.user.id))
+        .is_none()
+    {
         return problem(StatusCode::NOT_FOUND, "no such credential");
+    }
+    let effects = match state.effects_as(&workspace, Some(&access.user.id)) {
+        Ok(e) => e,
+        Err(e) => return problem(StatusCode::SERVICE_UNAVAILABLE, &e),
+    };
+    // outside stores of secrets: a field kept in one, read from it.
+    let credential = match effects.credential(name) {
+        Ok(c) => c,
+        Err(e) => return problem(StatusCode::BAD_GATEWAY, &e),
     };
     if credential.kind != "ai" {
         return problem(
@@ -332,10 +518,6 @@ async fn models(state: &State, call: &Call, name: &str) -> Answer {
     let request = match openduct_flow::models_request(&credential) {
         Ok(r) => r,
         Err(e) => return problem(StatusCode::UNPROCESSABLE_ENTITY, &e),
-    };
-    let effects = match state.effects_for(&workspace) {
-        Ok(e) => e,
-        Err(e) => return problem(StatusCode::SERVICE_UNAVAILABLE, &e),
     };
     match effects
         .http(request)
@@ -358,25 +540,8 @@ async fn list(state: &State, call: &Call) -> Answer {
         Ok(a) => a,
         Err(answer) => return answer,
     };
-    let _ = state.model.credentials.refresh().await;
-    let mut out: Vec<Value> = state
-        .model
-        .credentials
-        .all()
-        .await
-        .iter()
-        .filter(|(_, c)| {
-            c.workspace == access.workspace.id && c.environment == PRODUCTION && c.deleted.is_none()
-        })
-        .map(|(_, c)| {
-            let mut one = shown(c);
-            let held = state.vault.get(&c.workspace, &c.environment, &c.name);
-            if let Some(fields) = one.as_object_mut() {
-                fields.insert("expires".to_owned(), json!(held.and_then(|h| expires(&h.fields))));
-            }
-            one
-        })
-        .collect();
+    // credential sharing: its own, and those shared with it, each with who may use it.
+    let mut out = crate::credential_sharing::listed(state, &access).await;
     crate::organise::api::tag_credentials(state, &access.workspace.id, &mut out).await; // folders and tags
     json(StatusCode::OK, &json!({ "credentials": out }))
 }
@@ -473,6 +638,7 @@ async fn create(state: &State, call: &Call) -> Answer {
         .get(&key)
         .await
         .is_some_and(|c| c.deleted.is_none())
+        || state.vault.found(&access.workspace.id, PRODUCTION, &name)
     {
         return problem(StatusCode::CONFLICT, "a credential has this name already");
     }
@@ -489,11 +655,18 @@ async fn create(state: &State, call: &Call) -> Answer {
             &format!("{kind:?} is not a kind of credential"),
         );
     }
+    if let Some(why) = crate::policies::credential_refused(&access.workspace.id, &kind) {
+        return problem(StatusCode::FORBIDDEN, &why); // policies
+    }
     let fields = match fields_of(&kind, &call.body, None) {
         Ok(f) => f,
         Err(e) => return problem(StatusCode::UNPROCESSABLE_ENTITY, &e),
     };
     let mut record = CredentialRecord::new(&access.workspace.id, &name, &kind, &access.user.id);
+    // credential sharing: a personal one is its maker's.
+    if call.body.get("personal").and_then(Value::as_bool) == Some(true) {
+        record.owner = Some(access.user.id.clone());
+    }
     keep(state, &mut record, &fields, StatusCode::CREATED).await
 }
 
@@ -512,6 +685,9 @@ async fn update(state: &State, call: &Call, name: &str) -> Answer {
     else {
         return problem(StatusCode::NOT_FOUND, "no such credential");
     };
+    if let Err(answer) = crate::credential_sharing::may_change(&access, &record) {
+        return answer; // credential sharing
+    }
     let Some(old) = state.vault.open(&key, &record.sealed) else {
         return problem(
             StatusCode::CONFLICT,
@@ -541,6 +717,9 @@ async fn delete(state: &State, call: &Call, name: &str) -> Answer {
     else {
         return problem(StatusCode::NOT_FOUND, "no such credential");
     };
+    if let Err(answer) = crate::credential_sharing::may_remove(&access, &record) {
+        return answer; // credential sharing
+    }
     // Its sealed value goes with it: a credential removed opens nowhere.
     record.deleted = Some(now());
     record.sealed = String::new();
@@ -649,6 +828,7 @@ mod tests {
                 "first_seen",
                 "kind",
                 "name",
+                "personal",
                 "updated"
             ]
         );

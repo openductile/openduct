@@ -49,6 +49,17 @@ pub(crate) async fn rename(state: &State, call: &Call, from: &str) -> Answer {
     let Some(old) = state.model.credentials.get(&old_key).await.filter(live) else {
         return problem(StatusCode::NOT_FOUND, "no such credential");
     };
+    // credential sharing: a personal one is renamed by its owner alone; one other workspaces find under this name
+    // keeps it, since their workflows name it and are not this workspace's to rewrite.
+    if let Err(answer) = crate::credential_sharing::may_change(&access, &old) {
+        return answer;
+    }
+    if !old.workspaces.is_empty() {
+        return problem(
+            StatusCode::CONFLICT,
+            "it is shared with other workspaces, whose workflows name it: end those shares first",
+        );
+    }
     let new_key = credential_key(&workspace, PRODUCTION, &to);
     if state
         .model
@@ -56,6 +67,8 @@ pub(crate) async fn rename(state: &State, call: &Call, from: &str) -> Answer {
         .get(&new_key)
         .await
         .is_some_and(|r| live(&r))
+        // credential sharing: nor over a name another workspace's credential is found under here.
+        || state.vault.found(&workspace, PRODUCTION, &to)
     {
         return problem(StatusCode::CONFLICT, "to: a credential has this name already");
     }
@@ -177,18 +190,31 @@ pub(crate) async fn rename(state: &State, call: &Call, from: &str) -> Answer {
     )
 }
 
-/// A trigger of `record` that polls through the credential renamed goes on where it was (see
-/// [`openduct_flow::runner::carry_seen`]). Said in the log when it cannot: its next poll is then a first one.
+/// Each trigger of `record` that polls through the credential renamed goes on where it was (see
+/// [`openduct_flow::runner::carry_seen`]) - of several, each by its name. Said in the log when it cannot: its next
+/// poll is then a first one.
 async fn carry(state: &State, record: &WorkflowRecord, before: &Value, after: &Value) {
-    let trigger =
-        |d: &Value| crate::custom_apps::workflow(&record.workspace, d, Some(&record.id)).map(|w| w.trigger);
-    let (Ok(was), Ok(now)) = (trigger(before), trigger(after)) else {
+    let triggers =
+        |d: &Value| crate::custom_apps::workflow(&record.workspace, d, Some(&record.id)).map(|w| w.triggers);
+    let (Ok(was), Ok(now)) = (triggers(before), triggers(after)) else {
         return;
     };
+    let pairs: Vec<_> = now
+        .into_iter()
+        .filter_map(|after| {
+            let before = was.iter().find(|b| b.name == after.name)?.trigger.clone();
+            Some((after.name, before, after.trigger))
+        })
+        .collect();
     let id = record.id.clone();
     let kept = state
         .with_client(move |client| {
-            Box::pin(async move { openduct_flow::runner::carry_seen(client, &id, &was, &now).await })
+            Box::pin(async move {
+                for (name, was, now) in &pairs {
+                    openduct_flow::runner::carry_seen(client, &id, name.as_deref(), was, now).await?;
+                }
+                Ok(())
+            })
         })
         .await;
     if let Err(e) = kept {

@@ -2,14 +2,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // A schedule's settings, in the trigger's window: how often (every so often, every hour, every day, weekdays, weekly,
-// monthly, or a cron expression), at what times, on which days or dates, in which time zone - and the next times it
-// runs, as the studio works them out, or what is wrong, in its words.
+// monthly, or a cron expression), at what times, on which days or dates, in which time zone, give or take how long -
+// and the next times it runs, as the studio works them out, or what is wrong, in its words.
 
 import { useEffect, useState } from "react";
 import { api, type ScheduleTimes } from "./api";
-import { FORMS, WEEKDAYS, formOf, listOf, oneOrList, startForm, type ScheduleSettings } from "./scheduleWords";
+import { FORMS, WEEKDAYS, formOf, listOf, oneOrList, startForm, withSpread, type ScheduleSettings } from "./scheduleWords";
 
 const EVERY = ["1m", "5m", "15m", "1h", "6h", "1d"];
+/** The usual give or take. */
+const SPREADS = ["5m", "15m", "1h"];
 /** As many times (or cron expressions) as one schedule takes. */
 const MOST = 24;
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
@@ -39,7 +41,24 @@ export function shownTime(local: string): string {
   return `${weekday} ${Number(d)} ${MONTHS[Number(mo) - 1]} ${y}, ${h}:${mi}${s === "00" ? "" : `:${s}`}`;
 }
 
-export function Schedule(props: { settings: ScheduleSettings; onChange: (s: ScheduleSettings) => void }) {
+/** A time in UTC ("2026-11-30T08:07:12Z") as a scheduled run's record shows it: on this browser's clock. */
+function shownMoment(iso: unknown): string {
+  return typeof iso === "string" ? new Date(iso).toLocaleString() : "";
+}
+
+/** A scheduled run with a give or take, in its record: when it was due, and when it ran as planned. */
+export function PlannedLine(props: { trigger?: Record<string, unknown> }) {
+  const t = props.trigger;
+  if (t?.trigger !== "schedule" || typeof t.planned_at !== "string") return null;
+  return (
+    <p className="hint">
+      Due {shownMoment(t.at)}; started at {shownMoment(t.planned_at)}, the time its give or take planned.
+    </p>
+  );
+}
+
+/** `workflow`: the id of the workflow whose schedule it is - a give or take plans each workflow's runs at times of its own. */
+export function Schedule(props: { settings: ScheduleSettings; workflow?: string; onChange: (s: ScheduleSettings) => void }) {
   const s = props.settings;
   const form = formOf(s);
   const patch = (fields: ScheduleSettings) => {
@@ -67,7 +86,7 @@ export function Schedule(props: { settings: ScheduleSettings; onChange: (s: Sche
           ))}
         </div>
       </div>
-      {form === "interval" && <Interval every={String(s.every ?? "")} onChange={(every) => props.onChange({ every })} />}
+      {form === "interval" && <Interval every={String(s.every ?? "")} onChange={(every) => props.onChange({ every, ...withSpread(s) })} />}
       {form === "hour" && <Minute at={s.at} onChange={(at) => patch({ at })} />}
       {form === "week" && <Days on={s.on} onChange={(on) => patch({ on })} />}
       {form === "month" && <Dates on={s.on} onChange={(on) => patch({ on })} />}
@@ -96,9 +115,38 @@ export function Schedule(props: { settings: ScheduleSettings; onChange: (s: Sche
         </>
       )}
       {form !== "interval" && <Zone zone={typeof s.timezone === "string" ? s.timezone : ""} onChange={(z) => patch({ timezone: z || undefined })} />}
-      <NextTimes settings={s} />
+      <GiveOrTake spread={typeof s.spread === "string" ? s.spread : ""} onChange={(spread) => patch({ spread: spread || undefined })} />
+      <NextTimes settings={s} workflow={props.workflow} />
     </div>
   );
+}
+
+/** Give or take: how long after each time its run may start, so that runs do not all start on the dot. */
+function GiveOrTake(props: { spread: string; onChange: (spread: string) => void }) {
+  return (
+    <div className="tg-field">
+      <span className="tg-name">
+        Give or take <span className="tg-optional">none unless it says</span>
+      </span>
+      <input className="code" aria-label="Give or take" value={props.spread} placeholder="15m" spellCheck={false} onChange={(e) => props.onChange(e.target.value.trim())} />
+      <div className="tg-chips" role="group" aria-label="Usual give or take">
+        <button type="button" className={props.spread === "" ? "here" : ""} onClick={() => props.onChange("")}>
+          None
+        </button>
+        {SPREADS.map((v) => (
+          <button key={v} type="button" className={props.spread === v ? "here" : ""} onClick={() => props.onChange(v)}>
+            {v}
+          </button>
+        ))}
+      </div>
+      <p className="tg-hint">Each run starts up to this long after its time - never before it, and always in order - so runs do not all go out on the dot. At most half the time between two runs, and 12h.</p>
+    </div>
+  );
+}
+
+/** A time on the schedule's clock, beside the time planned for it: the time of day alone when it is the same day. */
+function dueShown(due: string, planned: string): string {
+  return due.slice(0, 10) === planned.slice(0, 10) ? shownTime(due).replace(/^.*, /, "") : shownTime(due);
 }
 
 function Interval(props: { every: string; onChange: (every: string) => void }) {
@@ -246,14 +294,16 @@ function Zone(props: { zone: string; onChange: (zone: string) => void }) {
   );
 }
 
-/** The next times it runs, as the studio works them out - or what is wrong with the settings. */
-function NextTimes(props: { settings: ScheduleSettings }) {
-  const key = JSON.stringify(props.settings);
+/** The next times it runs, as the studio works them out - or what is wrong with the settings. With a give or take, the
+ * times planned for this workflow, each with the time it is due. */
+function NextTimes(props: { settings: ScheduleSettings; workflow?: string }) {
+  const key = JSON.stringify([props.settings, props.workflow ?? null]);
   const [found, setFound] = useState<{ key: string; times?: ScheduleTimes; error?: string } | null>(null);
   useEffect(() => {
     let gone = false;
     const wait = setTimeout(() => {
-      api.schedule(JSON.parse(key), 5).then(
+      const [settings, workflow] = JSON.parse(key) as [ScheduleSettings, string | null];
+      api.schedule(settings, 5, workflow ?? undefined).then(
         (times) => !gone && setFound({ key, times }),
         (e: unknown) => !gone && setFound({ key, error: e instanceof Error ? e.message : String(e) }),
       );
@@ -273,11 +323,15 @@ function NextTimes(props: { settings: ScheduleSettings }) {
         <>
           <p className="tg-hint">Runs {now.times.says}. In a cluster each time runs once.</p>
           <ol className="tg-next" aria-label="Next runs">
-            {now.times.local.map((l, i) => (
-              <li key={l} title={now.times?.next[i]}>
-                {shownTime(l)}
-              </li>
-            ))}
+            {now.times.local.map((l, i) => {
+              const due = now.times?.due_local?.[i];
+              return (
+                <li key={l} title={now.times?.next[i]}>
+                  {shownTime(l)}
+                  {due && <span className="tg-optional"> - due {dueShown(due, l)}</span>}
+                </li>
+              );
+            })}
           </ol>
         </>
       )}

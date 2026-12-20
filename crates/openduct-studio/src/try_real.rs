@@ -15,7 +15,9 @@
 //! - any other (a webhook, a form, a topic ...): the last real record it was given, where the installation keeps
 //!   them; with none, it says so.
 //!
-//! A request may name what it runs on: `"input"`, a record of the caller's own, or `"from": "newest" | "last"`.
+//! A request may name what it runs on: `"input"`, a record of the caller's own, or `"from": "newest" | "last"`. Of a
+//! workflow's several triggers, it may name which (`"trigger"`, its name; the first when it names none): the run is
+//! that trigger's, and runs on what that one gives.
 
 use hyper::StatusCode;
 use openduct_expr::Value as Data;
@@ -71,7 +73,8 @@ async fn try_out(state: &State, call: &Call, id: &str, changes: bool) -> Answer 
     if changes && let Value::Object(d) = &mut details {
         d.insert("by".to_owned(), json!(access.user.email));
     }
-    let live = match state.effects_for(&access.workspace.id) {
+    // credential sharing: a preview or a run made here acts as who makes it.
+    let live = match state.effects_as(&access.workspace.id, Some(&access.user.id)) {
         Ok(e) => e,
         Err(e) => return problem(StatusCode::SERVICE_UNAVAILABLE, &e),
     };
@@ -79,10 +82,17 @@ async fn try_out(state: &State, call: &Call, id: &str, changes: bool) -> Answer 
         value: Data::from_json(&value),
         details: Data::from_json(&details),
     };
-    let ran = if changes {
-        openduct_flow::run(&workflow, &event, live.as_ref()).await
-    } else {
-        openduct_flow::run(&workflow, &event, &openduct_flow::Preview::new(live)).await
+    let ran = crate::apart::apart(async move {
+        if changes {
+            openduct_flow::run(&workflow, &event, live.as_ref()).await
+        } else {
+            openduct_flow::run(&workflow, &event, &openduct_flow::Preview::new(live)).await
+        }
+    })
+    .await;
+    let ran = match ran {
+        Ok(ran) => ran,
+        Err(e) => return problem(StatusCode::INTERNAL_SERVER_ERROR, &e),
     };
     // What the trigger gave with it too (when, which session...): the step window shows it beside the record.
     json(
@@ -100,49 +110,81 @@ async fn input_of(
     sent: &Value,
 ) -> Result<(Value, Value), Answer> {
     let at = runner::iso(now_ms());
+    let asked = call.body.get("trigger").and_then(Value::as_str);
+    let named = chosen(workflow, asked)?;
+    let name = named.name.as_deref();
     if let Some(input) = call.body.get("input") {
-        return Ok((input.clone(), json!({ "trigger": "given", "at": at })));
+        return Ok((
+            input.clone(),
+            runner::named_json(json!({ "trigger": "given", "at": at }), name),
+        ));
     }
     match call.body.get("from").and_then(Value::as_str) {
-        Some("newest") => return newest_event(state, record, workflow, sent).await,
-        Some("last") => return last_record(state, record).await,
+        Some("newest") => return newest_event(state, record, workflow, sent, asked).await,
+        Some("last") => return last_record(state, record, name).await,
         _ => {}
     }
-    match &workflow.trigger {
-        Trigger::Manual => Ok((json!({}), json!({ "trigger": "manual", "at": at }))),
-        Trigger::Every(_) | Trigger::Calendar(_) => {
-            Ok((json!({}), json!({ "trigger": "schedule", "at": at })))
-        }
-        Trigger::App(_) => match newest_of(state, record, workflow, sent).await? {
+    match &named.trigger {
+        Trigger::Manual => Ok((
+            json!({}),
+            runner::named_json(json!({ "trigger": "manual", "at": at }), name),
+        )),
+        Trigger::Every(_) | Trigger::Calendar(_) => Ok((
+            json!({}),
+            runner::named_json(json!({ "trigger": "schedule", "at": at }), name),
+        )),
+        Trigger::App(_) => match newest_of(state, record, workflow, sent, name).await? {
             Some(found) => Ok(found),
             // An app's trigger the app calls (a webhook of its own): what it last gave.
-            None => last_record(state, record).await,
+            None => last_record(state, record, name).await,
         },
-        _ => last_record(state, record).await,
+        _ => last_record(state, record, name).await,
     }
 }
 
-/// The newest item the workflow's trigger finds in its app now: refused for a trigger that checks no app.
+/// The trigger a preview or a test is for: the one asked for by name, or the first.
+fn chosen<'w>(workflow: &'w Workflow, asked: Option<&str>) -> Result<&'w openduct_flow::Named, Answer> {
+    let found = match asked {
+        Some(asked) => workflow.trigger_named(Some(asked)),
+        None => workflow.triggers.first(),
+    };
+    found.ok_or_else(|| {
+        let why = openduct_flow::test_details(&workflow.triggers, asked).err();
+        problem(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            &why.unwrap_or_else(|| "the workflow has no trigger".to_owned()),
+        )
+    })
+}
+
+/// The newest item the workflow's trigger (of several, the one `asked` names, or the first) finds in its app now:
+/// refused for a trigger that checks no app.
 pub(crate) async fn newest_event(
     state: &State,
     record: &WorkflowRecord,
     workflow: &Workflow,
     sent: &Value,
+    asked: Option<&str>,
 ) -> Result<(Value, Value), Answer> {
-    newest_of(state, record, workflow, sent).await?.ok_or_else(|| {
-        problem(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "its trigger does not check an app for new items",
-        )
-    })
+    let name = chosen(workflow, asked)?.name.as_deref();
+    newest_of(state, record, workflow, sent, name)
+        .await?
+        .ok_or_else(|| {
+            problem(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "its trigger does not check an app for new items",
+            )
+        })
 }
 
-/// The newest item, as [`newest_event`]; none for a trigger that checks no app.
+/// The newest item, as [`newest_event`], of the trigger called `name` (none: its one); none for a trigger that checks
+/// no app.
 async fn newest_of(
     state: &State,
     record: &WorkflowRecord,
     workflow: &Workflow,
     sent: &Value,
+    name: Option<&str>,
 ) -> Result<Option<(Value, Value)>, Answer> {
     // A workflow that hides its runs' values shows no one what a real record holds. The kept definition is asked, so
     // a draft sent without the setting cannot lift it, and the one sent, so a workflow being set to hide them is not
@@ -158,7 +200,7 @@ async fn newest_of(
     let live = state
         .effects_for(&record.workspace)
         .map_err(|e| problem(StatusCode::SERVICE_UNAVAILABLE, &e))?;
-    match openduct_flow::newest(workflow, live.as_ref()).await {
+    match openduct_flow::newest(workflow, name, live.as_ref()).await {
         Ok(openduct_flow::Newest::Found { value, details }) => Ok(Some((value, details))),
         Ok(openduct_flow::Newest::NotPolled) => Ok(None),
         Ok(openduct_flow::Newest::Nothing) => Err(problem(
@@ -170,8 +212,13 @@ async fn newest_of(
     }
 }
 
-/// The last real record the workflow's trigger gave it, where the installation keeps them.
-async fn last_record(state: &State, record: &WorkflowRecord) -> Result<(Value, Value), Answer> {
+/// The last real record the workflow's trigger (of several, the one called `name`) gave it, where the installation
+/// keeps them.
+async fn last_record(
+    state: &State,
+    record: &WorkflowRecord,
+    name: Option<&str>,
+) -> Result<(Value, Value), Answer> {
     let none = "there is no real record to run it on yet: its trigger gives it one once it is live";
     if !openduct_flow::keep_values::keeps() {
         return Err(problem(
@@ -185,7 +232,7 @@ async fn last_record(state: &State, record: &WorkflowRecord) -> Result<(Value, V
             "this workflow hides its runs' values: it can only be tried live",
         ));
     }
-    crate::history::last_event(state, &record.id)
+    crate::history::last_event(state, &record.id, name)
         .await
         .ok_or_else(|| problem(StatusCode::NOT_FOUND, none))
 }

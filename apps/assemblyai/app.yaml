@@ -1,0 +1,96 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# AssemblyAI: written by hand from AssemblyAI's API reference for pre-recorded audio (each page carries the
+# OpenAPI description "AssemblyAI API" 1.3.4), read 2026-12-19:
+# https://www.assemblyai.com/docs/api-reference/transcripts/submit (POST /v2/transcript: audio_url required; the
+# optional parameters; answered with the Transcript), .../transcripts/get (GET /v2/transcript/{transcript_id}),
+# .../transcripts/list (GET /v2/transcript: limit 1 to 200, status, created_on, before_id, after_id; answered
+# {page_details, transcripts}, newest first, page_details.prev_url the page of OLDER transcripts) and
+# .../transcripts/delete (DELETE /v2/transcript/{transcript_id}, answered with the Transcript). The server
+# https://api.assemblyai.com; the API key as the Authorization header's whole value; refusals as {error}.
+# The documentation's index (https://www.assemblyai.com/docs/llms.txt) lists no LeMUR pages, so the two LeMUR
+# actions this app had (summarise, ask_transcript) are gone. Labels and descriptions are our own words.
+format: 2
+app: assemblyai
+name: AssemblyAI
+category: ai
+description: "Speech-to-text with AssemblyAI: audio and video at an address sent for transcription, and transcripts looked up, listed and deleted."
+docs: https://www.assemblyai.com/docs/api-reference/transcripts/submit
+hosts: [api.assemblyai.com]
+base_url: "https://api.assemblyai.com"
+sign_in:
+  - id: assemblyai
+    label: An API key
+    fields:
+      - { name: api_key, label: "The API key (assemblyai.com dashboard, API Keys)", secret: true }
+    headers: { Authorization: "{{ credential.api_key }}" }
+# AssemblyAI refuses with {"error": "words"}. A transcript that failed is answered 200 with status "error" and
+# its own error field: that is the transcript's state, not a refusal.
+error: "status >= 400 && type(value) == map && has(value.error) && value.error != null ? string(value.error) : null"
+default_action: transcribe
+check: list_transcripts
+actions:
+  transcribe:
+    label: Start a transcription
+    description: "Audio or video at an address sent to AssemblyAI to be transcribed. It gives the transcript's id and status at once (queued or processing); look the transcript up later, or give an address to be told at when it is ready."
+    write: true
+    method: POST
+    path: /v2/transcript
+    inputs:
+      - { name: audio_url, label: "The address of the audio or video file", required: true }
+      - { name: language_code, label: "The language, as AssemblyAI names it (en_us, es, fr, de, ...); detected when left empty" }
+      - { name: speaker_labels, label: "Tell speakers apart", kind: boolean }
+      - { name: speakers_expected, label: "How many speakers to expect", kind: number }
+      - { name: punctuate, label: "Add punctuation", kind: boolean }
+      - { name: format_text, label: "Format the text (numbers, dates, capital letters)", kind: boolean }
+      - { name: speech_models, label: "The speech models to use, as a list (such as assemblyai-stt-3-7, universal-2)", kind: list }
+      - { name: webhook_url, label: "An address AssemblyAI tells when the transcript is ready or has failed" }
+      - { name: webhook_auth_header_name, label: "A header AssemblyAI sends to that address" }
+      - { name: webhook_auth_header_value, label: "That header's value" }
+    send:
+      audio_url: "{{ input.audio_url }}"
+      language_code: "{{ input.language_code }}"
+      speaker_labels: "{{ input.speaker_labels }}"
+      speakers_expected: "{{ input.speakers_expected }}"
+      punctuate: "{{ input.punctuate }}"
+      format_text: "{{ input.format_text }}"
+      speech_models: "{{ input.speech_models }}"
+      webhook_url: "{{ input.webhook_url }}"
+      webhook_auth_header_name: "{{ input.webhook_auth_header_name }}"
+      webhook_auth_header_value: "{{ input.webhook_auth_header_value }}"
+    output: &transcript { id: text, status: text, audio_url: text, text: text, words: list, utterances: list, confidence: number, audio_duration: number, language_code: text, language_model: text, acoustic_model: text, punctuate: boolean, format_text: boolean, speaker_labels: boolean, webhook_url: text, webhook_status_code: number, error: text }
+  get_transcript:
+    label: Look up a transcript
+    description: "A transcript by its id: its status (queued, processing, completed or error) and, once completed, the text, each word with its times, the speakers when asked for, the confidence and the audio's length in seconds. A failed one says why in error."
+    method: GET
+    path: "/v2/transcript/{{ input.transcript_id }}"
+    inputs:
+      - { name: transcript_id, label: "The transcript's id", required: true }
+    output: *transcript
+  list_transcripts:
+    label: List transcripts
+    description: "The transcripts you made, newest first, each with its id, status, the audio's address, when it was made and completed, and its error if it failed."
+    method: GET
+    path: /v2/transcript
+    inputs:
+      - { name: status, label: "Only this status: queued, processing, completed or error" }
+      - { name: created_on, label: "Only transcripts made on this date (2026-12-19)" }
+      - { name: limit, label: "At most this many, 1 to 200 (every page, 100 at a time, when left empty)", kind: number }
+    query:
+      limit: '{{ If(IsBlank(input.limit), "100", input.limit) }}'
+      status: "{{ input.status }}"
+      created_on: "{{ input.created_on }}"
+    items: "has(value.transcripts) ? value.transcripts : []"
+    # Newest first: prev_url is the page of older transcripts, next_url of newer ones.
+    next: "has(input.limit) && input.limit != null ? null : (has(value.page_details) && has(value.page_details.prev_url) && value.page_details.prev_url != null && size(value.transcripts) > 0 ? value.page_details.prev_url : null)"
+    max_pages: 10
+    output: { id: text, resource_url: text, status: text, created: text, completed: text, audio_url: text, error: text }
+  delete_transcript:
+    label: Delete a transcript
+    description: "A transcript's data removed from AssemblyAI, and the transcript marked as deleted. A file uploaded to AssemblyAI for it is deleted with it."
+    write: true
+    method: DELETE
+    path: "/v2/transcript/{{ input.transcript_id }}"
+    inputs:
+      - { name: transcript_id, label: "The transcript's id", required: true }
+    output: *transcript

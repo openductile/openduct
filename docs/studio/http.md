@@ -121,6 +121,18 @@ to any endpoint of that app - also the ones the app's actions do not cover:
 - `url` is the whole address, or a path from the app's address (`/repos/...`).
 - A header or query value the step gives under the same name as the sign-in's is replaced by the sign-in's.
 
+## When no answer settles it
+
+A request that fails is *not sent* (the name did not resolve, the connection was refused, the TLS handshake failed),
+*answered* with its status, or *may have arrived*: sent whole, then no answer in time, a connection reset or closed,
+a 500, a 502 or a 504. A `POST` or a `PATCH` that may have arrived is not tried again under `retry`: the service may
+have done it, and a repeat may do it twice. A `GET`, `HEAD`, `PUT` or `DELETE` is tried again as before. The step
+says it may be sent again with `retry: { attempts: 3, wait: 10s, after_may_have_arrived: true }`; a step signed in
+with an app's credential is tried again when that app says its service honours the key it carries
+([apps](../apps.md#a-service-that-honours-a-requests-key)). A failed step's result has `error_kind` (`not_sent`,
+`answered`, `may_have_arrived`), `error_status` and `may_send_twice`, for the steps after an `on_error: continue`
+([runs](runs.md#a-write-is-never-repeated-blindly)).
+
 ## A certificate of the server's own making, and a proxy
 
 `certificate: unchecked` takes whatever certificate the server shows, unchecked - for a device on your network or a

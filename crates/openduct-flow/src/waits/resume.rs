@@ -33,6 +33,8 @@ pub(crate) struct Taken<'a> {
     /// What it kept of its steps before it was cut short, or was given to run again from its failed step; where it
     /// writes its journal.
     pub resume: crate::journal::Resume,
+    /// One at a time: the sender it holds, should it wait (runner/lanes.rs).
+    pub lane: Option<String>,
 }
 
 /// The token an event names when it says a run's answer is in.
@@ -49,14 +51,19 @@ fn resume_token(event: &Event) -> Option<String> {
         .filter(|t| super::is_token(t))
 }
 
-/// Whether an event says a waiting run's answer is in.
+/// Whether an event is the runs that wait's own, for a run that waits: its answer is in, or a reminder is due.
 pub(crate) fn is_resume(event: &Event) -> bool {
-    resume_token(event).is_some()
+    resume_token(event).is_some() || is_reminder(event)
+}
+
+/// Whether an event says a reminder of a waiting run is due.
+pub(crate) fn is_reminder(event: &Event) -> bool {
+    super::store::reminder_of(&event.details).is_some()
 }
 
 /// Whether this record's run is one for [`launch`]: a workflow with steps that wait, or an event taking a run up.
 pub(crate) fn takes(workflow: &Workflow, event: &Event) -> bool {
-    !waiting_steps(workflow).is_empty() || resume_token(event).is_some()
+    !waiting_steps(workflow).is_empty() || is_resume(event)
 }
 
 fn meter(record: &RunRecord) {
@@ -91,6 +98,10 @@ pub(crate) async fn launch(
     if let Some(token) = resume_token(taken.event) {
         return go_on(workflow, shared, effects, &waits, &token, &taken.id, taken.resume).await;
     }
+    // A reminder due: sent, and nothing kept in the run's history.
+    if let Some((token, n)) = super::store::reminder_of(&taken.event.details) {
+        return super::follow::remind(effects, &waits, &token, n).await;
+    }
     let tokens = waits.tokens(workflow, &taken.id, &BTreeMap::new(), "").await?;
     let resume = taken.resume;
     // What does not read is not taken: the run starts from its first step.
@@ -107,6 +118,7 @@ pub(crate) async fn launch(
         ms_before: 0,
         tokens,
         key_base,
+        lane: taken.lane.clone(),
     };
     finish(workflow, shared, &waits, part, record).await
 }
@@ -121,6 +133,8 @@ struct Part<'a> {
     tokens: BTreeMap<String, String>,
     /// What its requests' keys are made from, when not its own id.
     key_base: Option<String>,
+    /// One at a time: the sender it holds while it waits.
+    lane: Option<String>,
 }
 
 /// Keeps what a part of a run came to: a run that waits, kept to go on later; a run that ended, in its history.
@@ -149,6 +163,7 @@ async fn finish(
             ms: record.ms,
             used: crate::usage::so_far().unwrap_or(Json::Null),
             key_base: part.key_base.clone(),
+            lane: part.lane.clone(),
             waiting: (**waiting).clone(),
         };
         // Kept before its history is: a run whose wait is not kept is run again.
@@ -182,6 +197,8 @@ async fn go_on(
     let Some((paused, claim)) = waits.take(token, id).await? else {
         return Ok(());
     };
+    // Asked in a messenger: its message (and its reminders' copies) now says what it came to.
+    super::follow::closed(effects, waits, &paused.waiting, &claim).await;
     let event = Event {
         value: Value::from_json(&paused.value),
         details: Value::from_json(&paused.details),
@@ -216,6 +233,7 @@ async fn go_on(
             trace: None,
             lineage: crate::lineage::Lineage::default(),
             goal: None,
+            shape_change: None,
         },
     };
     let part = Part {
@@ -226,6 +244,7 @@ async fn go_on(
         ms_before: paused.ms,
         tokens,
         key_base: paused.key_base.clone(),
+        lane: paused.lane.clone(),
     };
     finish(workflow, shared, waits, part, record).await?;
     waits.done(token).await
@@ -273,8 +292,17 @@ pub(crate) fn answer_of(waiting: &Waiting, claim: &Claim) -> Answer {
             Json::Object(answer)
         }
     };
-    // send and wait in a messenger: what the messenger answered when the question was sent.
     let mut result = result;
+    // What an approval was about, kept with its answer - whoever answered, and on a timeout too.
+    let about = waiting
+        .form
+        .as_ref()
+        .and_then(|f| f.pointer("/approval/about"))
+        .filter(|a| a.as_str().is_some_and(|a| !a.is_empty()));
+    if let (Some(about), Some(fields)) = (about, result.as_object_mut()) {
+        fields.insert("about".to_owned(), about.clone());
+    }
+    // send and wait in a messenger: what the messenger answered when the question was sent.
     if let (Some(sent), Some(fields)) = (&waiting.sent, result.as_object_mut()) {
         fields.insert("sent".to_owned(), sent.clone());
     }
@@ -285,6 +313,7 @@ pub(crate) fn answer_of(waiting: &Waiting, claim: &Claim) -> Answer {
         waited_ms,
         failed,
         agent: waiting.agent.clone(),
+        held: waiting.held.clone(),
     }
 }
 
@@ -314,7 +343,9 @@ mod tests {
             on_timeout,
             since: 0,
             sent: None,
+            asked: None,
             agent: None,
+            held: None,
             within: Vec::new(),
         }
     }
@@ -342,6 +373,28 @@ mod tests {
             (r["approved"].as_bool(), r["decision"].as_str()),
             (Some(false), Some("timed_out"))
         );
+    }
+
+    #[test]
+    fn what_an_approval_is_about_is_kept_with_its_answer_and_its_timeout() {
+        let mut asked = waiting("approval", OnTimeout::Continue);
+        asked.form = Some(
+            json!({ "title": "Post?", "button": "", "thanks": "", "approval": {
+            "approve": "Approve", "reject": "Reject", "comment": false, "about": "version 3, a1b2c3" } }),
+        );
+        let answered = answer_of(&asked, &claim_now("answer", json!({ "approved": true })));
+        let late = Claim {
+            by: "timeout".to_owned(),
+            at: 3 * 86_400_000,
+            answer: Json::Null,
+        };
+        for a in [answered, answer_of(&asked, &late)] {
+            let r: Json = serde_json::from_str(&a.result.to_json()).unwrap();
+            assert_eq!(r["about"], "version 3, a1b2c3");
+        }
+        // One about nothing says nothing of it.
+        let plain = answer_of(&waiting("approval", OnTimeout::Continue), &late);
+        assert!(!plain.result.to_json().contains("about"));
     }
 
     #[test]

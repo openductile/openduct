@@ -1,0 +1,199 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# fal: written by hand from fal's Queue API reference (https://fal.ai/docs/api-reference/inference-api/queue/submit,
+# .../queue/status, .../queue/result, .../queue/cancel), its queue guide
+# (https://fal.ai/docs/documentation/model-apis/inference/queue), its key-based authentication page and its Platform
+# API's model list (https://fal.ai/docs/api-reference/platform-apis/v1/models), read 2026-12-13: the header
+# "Authorization: Key <key>"; POST https://queue.fal.run/{endpoint id} with the model's input as the body and
+# ?fal_webhook=, X-Fal-Request-Start-Timeout and X-Fal-No-Retry, answered {status IN_QUEUE, request_id, response_url,
+# status_url, cancel_url, queue_position}; GET /{owner}/{app}/requests/{id}/status (202 IN_QUEUE or IN_PROGRESS,
+# 200 COMPLETED with metrics, and error and error_type when it failed; ?logs=1); GET /{owner}/{app}/requests/{id}
+# (the model's output, or 400 "Request is still in progress", 422 the model's refusal, 499 cancelled); PUT .../cancel
+# (200 OK, 202 CANCELLATION_REQUESTED, 400 ALREADY_COMPLETED, 404 NOT_FOUND); GET https://api.fal.ai/v1/models (q,
+# category, status, sort, limit, cursor, endpoint_id, expand=openapi-3.0; models, next_cursor, has_more). Media files
+# are on fal.media and its subdomains, public. Refusals are {detail}, a list of {loc, msg} from a model, {error} or
+# {error: {type, message}}. Labels and descriptions are OpenDuct's own words.
+format: 2
+app: fal
+name: fal
+category: ai
+description: "Any model on fal run through its queue by its endpoint id and its input - video, images, audio: submitted, its status, its result once done or waited on, cancelled; its files downloaded into the run; models found and their API schemas."
+docs: https://fal.ai/docs/documentation/model-apis/inference/queue
+hosts: [queue.fal.run, api.fal.ai, fal.media, "*.fal.media"]
+base_url: https://queue.fal.run
+sign_in:
+  - id: fal
+    label: An API key
+    fields:
+      - { name: api_key, label: "The API key (fal.ai dashboard: API Keys)", secret: true }
+    headers:
+      Authorization: "Key {{ credential.api_key }}"
+check: search_models
+# The queue refuses with {detail} (a text, or a model's list of {loc, msg}) or {error}; a cancel that comes too late
+# with {status}; the model list with {error: {type, message}}.
+error: >-
+  status < 400 || type(value) != map ? null
+  : (has(value.detail) && type(value.detail) == list
+    ? value.detail.map(d, type(d) == map && has(d.msg)
+      ? (has(d.loc) && type(d.loc) == list ? d.loc.map(l, string(l)).join('.') + ': ' : '') + string(d.msg)
+      : string(d)).join('; ')
+  : has(value.detail) && value.detail != null ? string(value.detail)
+  : has(value.error) && type(value.error) == map && has(value.error.message) ? string(value.error.message)
+  : has(value.error) && value.error != null ? string(value.error)
+  : has(value.status) && value.status == 'ALREADY_COMPLETED' ? 'the request had already finished'
+  : has(value.status) && value.status == 'NOT_FOUND' ? 'no such request on this account'
+  : null)
+actions:
+  submit:
+    label: Run a model
+    description: >-
+      Puts a request to a model in fal's queue with its input and gives the request at once - its id and the addresses
+      to follow it. Wait for a result follows it until it is done; a webhook address (a waiting step's) is called with
+      the result instead, with no run held while the model works.
+    write: true
+    method: POST
+    path: "/{{ input.model }}"
+    inputs:
+      - { name: model, label: "The model's endpoint id, as on its API page (fal-ai/veo3.1, fal-ai/veo3.1/image-to-video)", required: true }
+      - name: input
+        label: "The model's input, as its schema names it ({prompt, aspect_ratio, duration ...})"
+        kind: record
+        required: true
+        description: "Pictures and other files go as https addresses (image_url), or as data: addresses."
+      - { name: webhook, label: "An address fal calls with the result when it is done (a waiting step's links.<step>)" }
+      - { name: start_within, label: "Give up if it has not started within this many seconds (queue time included)", kind: number }
+      - { name: no_retry, label: "Do not retry it on a passing runner error", kind: boolean }
+    query:
+      fal_webhook: "{{ input.webhook }}"
+    headers:
+      X-Fal-Request-Start-Timeout: "{{ input.start_within }}"
+      X-Fal-No-Retry: '{{ If(input.no_retry = true, "true", Blank()) }}'
+    send: "{{ input.input }}"
+    result: &status >-
+      {'request_id': value.request_id, 'status': value.status,
+      'queue_position': has(value.queue_position) ? value.queue_position : null,
+      'response_url': has(value.response_url) ? value.response_url : null,
+      'status_url': has(value.status_url) ? value.status_url : null,
+      'cancel_url': has(value.cancel_url) ? value.cancel_url : null,
+      'inference_time': has(value.metrics) && value.metrics != null && has(value.metrics.inference_time) ? value.metrics.inference_time : null,
+      'error': has(value.error) ? value.error : null, 'error_type': has(value.error_type) ? value.error_type : null,
+      'logs': has(value.logs) && value.logs != null ? value.logs.map(l, l.message) : []}
+    output: &status_out { request_id: text, status: text, queue_position: number, response_url: text, status_url: text, cancel_url: text, inference_time: number, error: text, error_type: text, logs: list }
+  get_status:
+    label: Get a request's status
+    description: "Where a request is: IN_QUEUE (with its place), IN_PROGRESS, or COMPLETED - with the seconds it ran, or the error when it failed."
+    method: GET
+    path: '/{{ Index(Split(input.model, "/"), 1) }}/{{ Index(Split(input.model, "/"), 2) }}/requests/{{ input.request_id }}/status'
+    inputs:
+      - &model_in { name: model, label: "The model's endpoint id, as it was submitted", required: true }
+      - &request_in { name: request_id, label: "The request's id (from Run a model)", required: true }
+      - { name: logs, label: "With the runner's logs (only for a model of the account's own)", kind: boolean }
+    query:
+      logs: '{{ If(input.logs = true, "1", Blank()) }}'
+    result: *status
+    output: *status_out
+  get_result:
+    label: Get a request's result
+    description: "The output of a finished request, as the model gives it, with the addresses of the files in it; fal keeps it an hour (6 minutes when it is 10 KB or more). One not finished is refused: Request is still in progress."
+    method: GET
+    path: '/{{ Index(Split(input.model, "/"), 1) }}/{{ Index(Split(input.model, "/"), 2) }}/requests/{{ input.request_id }}'
+    inputs: [*model_in, *request_in]
+    result: &result >-
+      {'output': value,
+      'files': value.filter(k, type(value[k]) == map && has(value[k].url) && type(value[k].url) == string).map(k, value[k].url)
+        + (has(value.images) && type(value.images) == list ? value.images.filter(i, type(i) == map && has(i.url)).map(i, i.url) : [])
+        + (has(value.videos) && type(value.videos) == list ? value.videos.filter(v, type(v) == map && has(v.url)).map(v, v.url) : [])}
+    output: &result_out { output: record, files: list }
+  wait_for_result:
+    label: Wait for a result
+    description: >-
+      Follows a request every 5 seconds until it is COMPLETED, for at most 10 minutes, then gives its output and the
+      addresses of its files; one that failed fails the step with fal's error. For a model that takes longer, give Run a
+      model a webhook address and wait for that call instead.
+    method: GET
+    path: '/{{ Index(Split(input.model, "/"), 1) }}/{{ Index(Split(input.model, "/"), 2) }}/requests/{{ input.request_id }}/status'
+    inputs: [*model_in, *request_in]
+    result: *status
+    then:
+      - method: GET
+        path: '/{{ Index(Split(input.model, "/"), 1) }}/{{ Index(Split(input.model, "/"), 2) }}/requests/{{ input.request_id }}/status'
+        until: "value.status == 'COMPLETED'"
+        every: 5
+        tries: 120
+        error: "value.status == 'COMPLETED' && has(value.error) && value.error != null && value.error != '' ? value.error : null"
+        result: *status
+      - method: GET
+        path: '/{{ Index(Split(input.model, "/"), 1) }}/{{ Index(Split(input.model, "/"), 2) }}/requests/{{ input.request_id }}'
+        result: *result
+    output: *result_out
+  cancel:
+    label: Cancel a request
+    description: "Takes a request out of the queue (OK), or asks the runner to stop one in progress (CANCELLATION_REQUESTED - it may still finish); one already finished is refused."
+    write: true
+    method: PUT
+    path: '/{{ Index(Split(input.model, "/"), 1) }}/{{ Index(Split(input.model, "/"), 2) }}/requests/{{ input.request_id }}/cancel'
+    inputs: [*model_in, *request_in]
+    body: none
+    result: "{'status': value.status}"
+    output: { status: text }
+  download_file:
+    label: Download a file
+    description: "One file a model made (an address from a result), as a file of the run to save, attach or post. fal keeps them as the account's media settings say: save the ones to keep."
+    method: GET
+    path: /
+    by:
+      fal: { url: "{{ input.url }}" }
+    response: file
+    inputs:
+      - { name: url, label: "The file's address (on fal.media)", required: true }
+    output: { file: text, name: text, type: text, size: number }
+  search_models:
+    label: Find models
+    description: "Models on fal by words, category (text-to-video, image-to-video, text-to-image ...) or status, in fal's own order (trending, or what fits the words best) or the newest first; each with its endpoint id, name, category and description."
+    method: GET
+    path: /
+    by:
+      fal: { url: https://api.fal.ai/v1/models }
+    inputs:
+      - { name: query, label: "Words, such as veo or product video" }
+      - { name: category, label: "A category: text-to-video, image-to-video, text-to-image, text-to-speech ..." }
+      - { name: status, label: "active or deprecated (both when empty)" }
+      - { name: sort, label: "relevant (fal's own order, the default) or recent (the newest first)" }
+      - { name: limit, label: "At most this many a page", kind: number }
+    query:
+      q: "{{ input.query }}"
+      category: "{{ input.category }}"
+      status: "{{ input.status }}"
+      sort: "{{ input.sort }}"
+      limit: "{{ input.limit }}"
+    items: &models >-
+      value.models.map(m, {'endpoint_id': m.endpoint_id,
+      'name': has(m.metadata) && m.metadata != null && has(m.metadata.display_name) ? m.metadata.display_name : null,
+      'category': has(m.metadata) && m.metadata != null && has(m.metadata.category) ? m.metadata.category : null,
+      'description': has(m.metadata) && m.metadata != null && has(m.metadata.description) ? m.metadata.description : null,
+      'status': has(m.metadata) && m.metadata != null && has(m.metadata.status) ? m.metadata.status : null,
+      'tags': has(m.metadata) && m.metadata != null && has(m.metadata.tags) ? m.metadata.tags : [],
+      'model_url': has(m.metadata) && m.metadata != null && has(m.metadata.model_url) ? m.metadata.model_url : null})
+    next: "value.has_more && has(value.next_cursor) && value.next_cursor != null ? {'cursor': value.next_cursor} : null"
+    max_pages: 10
+    output: { endpoint_id: text, name: text, category: text, description: text, status: text, tags: list, model_url: text }
+  get_model:
+    label: Get a model's API schema
+    description: "A model by its endpoint id, with the OpenAPI description of its endpoint: the input it takes - each field's type, choices and default - and the output it gives."
+    method: GET
+    path: /
+    by:
+      fal: { url: https://api.fal.ai/v1/models }
+    inputs:
+      - { name: model, label: "The model's endpoint id (fal-ai/veo3.1)", required: true }
+    query:
+      endpoint_id: "{{ input.model }}"
+      expand: openapi-3.0
+    result: >-
+      size(value.models) == 0 ? null
+      : {'endpoint_id': value.models[0].endpoint_id,
+      'name': has(value.models[0].metadata) && has(value.models[0].metadata.display_name) ? value.models[0].metadata.display_name : null,
+      'category': has(value.models[0].metadata) && has(value.models[0].metadata.category) ? value.models[0].metadata.category : null,
+      'description': has(value.models[0].metadata) && has(value.models[0].metadata.description) ? value.models[0].metadata.description : null,
+      'openapi': has(value.models[0].openapi) ? value.models[0].openapi : null}
+    output: { endpoint_id: text, name: text, category: text, description: text, openapi: record }

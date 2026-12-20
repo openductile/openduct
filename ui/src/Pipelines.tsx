@@ -2,11 +2,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Pipelines: read a topic, change each message, write another - continuously. The workspace's pipelines on the left,
-// each with how its run is going; the one chosen on the right: its file, checked as it is written, tried over sample
-// messages, kept, turned on or off. Turned on, OpenDuct runs it - its topics made if they are not there yet.
+// each with how its run is going; the one chosen on the right: its file, checked as it is written, previewed on the
+// newest messages of the topic it reads (read only, nothing written), kept, turned on or off. Turned on, OpenDuct runs
+// it - its topics made if they are not there yet.
 
 import { useEffect, useState } from "react";
-import { api, type PipelineCheck, type PipelineSummary } from "./api";
+import { api, type PipelineCheck, type PipelinePreviewed, type PipelineSummary } from "./api";
 import { Sym } from "./Sym";
 import { Grow } from "./Grow";
 import { usePages } from "./Pager";
@@ -27,10 +28,6 @@ on_error:
   topic: orders-rejected
 `;
 }
-
-const SAMPLE = `{"id": "A-100", "status": "paid", "qty": 2, "price": 5}
-{"id": "T-1", "status": "test", "qty": 1, "price": 1}
-{"id": "A-101", "status": "paid", "qty": "lots", "price": 4}`;
 
 function stateOf(p: PipelineSummary): "error" | "running" | "starting" | "off" {
   if (!p.active) return "off";
@@ -131,8 +128,8 @@ function Editor(props: { pipeline: PipelineSummary; canEdit: boolean; onChanged:
   const [source, setSource] = useState(p.source);
   const [checked, setChecked] = useState<{ ok: PipelineCheck } | { error: string } | null>(null);
   const [note, setNote] = useState<{ ok: boolean; text: string } | null>(null);
-  const [input, setInput] = useState(SAMPLE);
-  const [output, setOutput] = useState<unknown[] | null>(null);
+  const [previewed, setPreviewed] = useState<{ topic: string; messages: PipelinePreviewed[] } | { error: string } | null>(null);
+  const [previewing, setPreviewing] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const dirty = source !== p.source;
   // Checked as it is written, a moment after the last key.
@@ -155,12 +152,16 @@ function Editor(props: { pipeline: PipelineSummary; canEdit: boolean; onChanged:
       setNote({ ok: false, text: e instanceof Error ? e.message : "cannot do it" });
     }
   };
-  const test = async () => {
-    setOutput(null);
+  // The file as it is being edited, on the newest real messages of its topic: read, never written.
+  const preview = async () => {
+    setPreviewed(null);
+    setPreviewing(true);
     try {
-      setOutput(await api.testPipeline(source, input));
+      setPreviewed(await api.previewPipeline(source));
     } catch (e) {
-      setOutput([{ error: e instanceof Error ? e.message : "cannot test it" }]);
+      setPreviewed({ error: e instanceof Error ? e.message : "cannot preview it" });
+    } finally {
+      setPreviewing(false);
     }
   };
   const s = stateOf(p);
@@ -247,30 +248,39 @@ function Editor(props: { pipeline: PipelineSummary; canEdit: boolean; onChanged:
         </div>
         <div className="pipe-test">
           <div className="card-head">
-            <span>Try it</span>
-            <span className="hint">one message per line, nothing sent</span>
-            <button className="quiet" onClick={test}>
-              Test
+            <span>Preview</span>
+            <span className="hint">on the newest messages of its topic, read only: nothing written</span>
+            <button className="quiet" onClick={preview} disabled={previewing}>
+              {previewing ? "Previewing…" : "Preview"}
             </button>
           </div>
-          <Grow className="code pipe-input" aria-label="Sample messages" rows={6} max={320} value={input} onChange={setInput} />
-          {output && (
+          {previewed && "error" in previewed && <p className="error">{previewed.error}</p>}
+          {previewed && "messages" in previewed && previewed.messages.length === 0 && (
+            <p className="hint">Nothing on {previewed.topic} yet: once a message is written there, Preview runs on the newest.</p>
+          )}
+          {previewed && "messages" in previewed && previewed.messages.length > 0 && (
             <ol className="pipe-output" aria-label="What it would write">
-              {output.length === 0 && <li className="hint">Nothing would be written: every message was left out.</li>}
-              {output.map((o, i) => {
-                const line = o as { key?: unknown; value?: unknown; error?: string; line?: number };
-                return line.error ? (
-                  <li key={i} className="bad">
-                    {line.line ? `line ${line.line}: ` : ""}
-                    {line.error}
-                  </li>
-                ) : (
-                  <li key={i}>
-                    {line.key != null && <span className="out-key">{String(line.key)}</span>}
-                    <code>{JSON.stringify(line.value)}</code>
-                  </li>
-                );
-              })}
+              {previewed.messages.map((m) => (
+                <li key={m.in.offset} className={m.error ? "bad" : undefined}>
+                  <span className="out-key" title={m.in.key ? `Its key: ${m.in.key}` : "Its place on the topic"}>
+                    #{m.in.offset}
+                  </span>
+                  <code>{JSON.stringify(m.in.value)}</code>
+                  <span aria-hidden="true">→</span>
+                  {m.error ? (
+                    <span>{m.error}</span>
+                  ) : m.out && m.out.length > 0 ? (
+                    m.out.map((o, i) => (
+                      <code key={i}>
+                        {o.key != null ? `${o.key}: ` : ""}
+                        {JSON.stringify(o.value)}
+                      </code>
+                    ))
+                  ) : (
+                    <span className="hint">left out</span>
+                  )}
+                </li>
+              ))}
             </ol>
           )}
         </div>

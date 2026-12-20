@@ -1,8 +1,8 @@
 // Copyright 2026 Ductile AI, Inc
 // SPDX-License-Identifier: Apache-2.0
 
-// The web step in the builder - fetch a page, pick fields out of it, crawl a site, read a sitemap or a feed - and the
-// feed trigger's settings. Each form writes only the settings its action takes, as the engine reads them.
+// The web step in the builder - fetch a page, pick fields out of it, read its tables as rows, crawl a site, read a
+// sitemap or a feed - and the feed trigger's settings. Each form writes only the settings its action takes, as the engine reads them.
 
 import { Expr, Text } from "./Steps";
 
@@ -17,6 +17,7 @@ export function freshWeb(name: string): Record<string, unknown> {
 const ACTIONS: [string, string][] = [
   ["fetch", "Read a page"],
   ["select", "Pick fields out of a page"],
+  ["tables", "A page's tables as rows"],
   ["crawl", "Crawl a site"],
   ["sitemap", "A site's sitemap"],
   ["feed", "A feed's items (RSS, Atom)"],
@@ -26,6 +27,7 @@ const ACTIONS: [string, string][] = [
 const OWN: Record<string, string[]> = {
   fetch: ["format", "content", "within", "links", "images", "max_chars", "html", "from", "headers", "fail_on_status"],
   select: ["fields", "html", "from", "headers", "fail_on_status"],
+  tables: ["table", "within", "caption", "header", "links", "max_tables", "max_rows", "csv", "from", "headers", "fail_on_status"],
   crawl: ["format", "content", "within", "links", "images", "max_chars", "html", "depth", "max_pages", "include", "exclude", "sitemap", "robots", "rate", "time"],
   sitemap: ["max_urls", "headers"],
   feed: ["max_items", "from", "headers"],
@@ -177,6 +179,49 @@ function FieldsEditor(props: { value: Fields; onChange: (v: Fields) => void }) {
   );
 }
 
+/** Which of a page's tables, how its columns are named, and what else it gives. */
+function TablesSettings(props: { fields: Fields; set: Put }) {
+  const { fields, set } = props;
+  const all = fields.table === "all";
+  return (
+    <>
+      <div className="row">
+        <label className="narrow">
+          Which
+          <select value={all ? "all" : "one"} onChange={(e) => set("table", e.target.value === "all" ? "all" : undefined)}>
+            <option value="one">one table</option>
+            <option value="all">every table</option>
+          </select>
+        </label>
+        {!all && (
+          <label className="narrow">
+            The table, counted from 1
+            <input type="number" min={1} max={1000} value={Number(fields.table ?? 1)} onChange={(e) => set("table", Number(e.target.value) > 1 ? Number(e.target.value) : undefined)} />
+          </label>
+        )}
+        <Text label="Within" value={String(fields.within ?? "")} onChange={(v) => set("within", v || undefined)} placeholder="the whole page (or #rates, table.data)" />
+        <Text label="Caption or heading" value={String(fields.caption ?? "")} onChange={(v) => set("caption", v || undefined)} placeholder="any (or its words: exchange rates)" />
+      </div>
+      <div className="row">
+        <label className="narrow">
+          Columns named by
+          <select value={String(fields.header ?? "auto")} onChange={(e) => set("header", e.target.value === "auto" ? undefined : e.target.value)}>
+            <option value="auto">its header row</option>
+            <option value="first_row">its first row</option>
+            <option value="none">their place (Column 1, 2 ...)</option>
+          </select>
+        </label>
+        <label className="narrow">
+          Rows at most
+          <input type="number" min={1} max={50000} value={Number(fields.max_rows ?? 1000)} onChange={(e) => set("max_rows", Number(e.target.value) === 1000 ? undefined : Number(e.target.value))} />
+        </label>
+        <Check label="Its links" on={fields.links === true} set={(v) => set("links", v || undefined)} />
+        <Check label="A CSV file of it too" on={fields.csv === true} set={(v) => set("csv", v || undefined)} />
+      </div>
+    </>
+  );
+}
+
 function CrawlSettings(props: { fields: Fields; set: Put }) {
   const { fields, set } = props;
   const list = (v: unknown) => (Array.isArray(v) ? v.join(", ") : String(v ?? ""));
@@ -256,6 +301,7 @@ export function WebBody(props: { fields: Fields; set: Put; setBody: (v: unknown)
       />
       {(action === "fetch" || action === "crawl") && <Reading fields={fields} set={set} crawl={action === "crawl"} />}
       {action === "select" && <FieldsEditor value={(fields.fields ?? {}) as Fields} onChange={(v) => set("fields", v)} />}
+      {action === "tables" && <TablesSettings fields={fields} set={set} />}
       {action === "crawl" && <CrawlSettings fields={fields} set={set} />}
       {action === "sitemap" && (
         <label className="narrow">
@@ -280,7 +326,7 @@ export function WebBody(props: { fields: Fields; set: Put; setBody: (v: unknown)
           </label>
         </div>
         <Text label="User-Agent" value={String(fields.user_agent ?? "")} onChange={(v) => set("user_agent", v || undefined)} placeholder="OpenDuct's own (it names OpenDuct)" />
-        {(action === "fetch" || action === "select") && (
+        {(action === "fetch" || action === "select" || action === "tables") && (
           <Check label="A page that answers 400 or above fails the step" on={fields.fail_on_status !== false} set={(v) => set("fail_on_status", v ? undefined : false)} />
         )}
       </details>
@@ -289,7 +335,9 @@ export function WebBody(props: { fields: Fields; set: Put; setBody: (v: unknown)
           ? "Each page as Read a page gives it, nearest first, one at a time on a site. A test run reads a sample page; a preview fetches for real."
           : action === "select"
             ? "Its result's fields: each the first element's text (or every one's), or the attribute named - addresses in full."
-            : "A test run fetches nothing and reads a sample page in its place; a preview fetches for real. Only the web's addresses, never this machine's network."}
+            : action === "tables"
+              ? "Its result's rows: each a record of the table's columns, named by its header row, spans laid out. A test run reads a sample table; a preview fetches for real."
+              : "A test run fetches nothing and reads a sample page in its place; a preview fetches for real. Only the web's addresses, never this machine's network."}
       </p>
     </>
   );

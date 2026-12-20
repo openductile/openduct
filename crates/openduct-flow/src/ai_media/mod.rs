@@ -174,6 +174,24 @@ pub(crate) async fn read(
     Ok(out)
 }
 
+/// The text of the documents among `given` (a PDF's text layer, a web page, a spreadsheet, plain text), one after
+/// another: what a quote from them is looked for in. `None` when none has any - pictures, a scanned PDF.
+pub(crate) async fn document_text(given: &[Given]) -> Option<String> {
+    let mut all = String::new();
+    for one in given.iter().filter(|g| matches!(g.kind, Kind::Pdf | Kind::Text)) {
+        let read = one.text.get_or_init(|| text_of(one.file.clone())).await;
+        if let Ok(text) = read
+            && !text.trim().is_empty()
+        {
+            if !all.is_empty() {
+                all.push('\n');
+            }
+            all.push_str(text);
+        }
+    }
+    (!all.is_empty()).then_some(all)
+}
+
 /// A document's text: a web page's and a PDF's as their readers give it, a spreadsheet as CSV, anything else as it
 /// is. Read off the run's own thread, in a bounded time.
 async fn text_of(file: FileData) -> Result<String, String> {

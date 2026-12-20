@@ -12,6 +12,12 @@ use indexmap::IndexMap;
 use rust_decimal::Decimal;
 
 /// A record: named fields, in the order they came.
+pub mod links;
+pub mod matching;
+mod spreadsheet;
+pub mod written;
+pub use spreadsheet::{runs_as_formula, spreadsheet_safe};
+
 pub type Record = IndexMap<String, Value>;
 
 /// One value. Lists, records and text are shared, so reading a field of a large message never copies it.

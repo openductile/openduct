@@ -36,13 +36,13 @@ prices before deciding.
 | MCP | Yes: workflows as tools for AI assistants, any server's tools in a step | Yes | Yes | Yes |
 | Approvals and forms mid-run | Yes: forms, approvals, waits for a call or a time, kept on the log | Yes | Yes | Yes, or partly |
 | Audit log | Yes: every change, who made it and how it was answered | Paid plans | Enterprise plans | Yes |
-| Single sign-on | No | Paid plans | Enterprise plans | Yes |
+| Single sign-on | Yes: OpenID Connect, Entra ID, SAML, LDAP, or a proxy in front | Paid plans | Enterprise plans | Yes |
 | Speaks Kafka to your systems | It is the broker | Through an app | Through an app | Through a connector |
 
 **Where they are stronger.** Hosted automation services cover thousands of apps, with triggers for each, and there
 is nothing to run; the best of them map data from one shape to another by drawing. Self-hosted automation tools have
 deep AI tooling - agents, tools, memory, MCP - and large communities. Enterprise integration platforms bring
-governance: environments and promotion, single sign-on, audit, API management, and connectors for SAP, mainframes
+governance: environments and promotion, audit, API management, and connectors for SAP, mainframes
 and EDI.
 
 **Where OpenDuct differs.** Every event a workflow handles is first kept on a durable, replicated log. That gives

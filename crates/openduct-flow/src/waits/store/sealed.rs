@@ -7,6 +7,9 @@
 //! nothing else. A record written sealed is read in either mode; one written while the installation keeps values is
 //! written as it is.
 //!
+//! A record that holds a file link's token ([`crate::files::share`]) is sealed whole in either mode: the token is
+//! never written as it is.
+//!
 //! In either mode, the values a waiting agent's masked conversation stands for ([`crate::agent::park::Held`]), and
 //! the page that shows a person the call's arguments as they will run, are sealed on their own within its record,
 //! whenever there is a key to seal them with: the record holds no more than the model was shown, and the values come
@@ -24,9 +27,12 @@ pub trait Seal: Send + Sync + std::fmt::Debug {
     fn open(&self, bound: &str, sealed: &str) -> Option<Vec<u8>>;
 }
 
-/// Whether records of this key hold a run's values: its record, an answer, both written again.
+/// Whether records of this key hold a run's values: its record, an answer, both written again - and where its
+/// reminders went (an address may be the record's).
 fn holds_values(key: &str) -> bool {
-    ["wait/", "claim/", "again/"].iter().any(|p| key.starts_with(p))
+    ["wait/", "claim/", "again/", "reminded/"]
+        .iter()
+        .any(|p| key.starts_with(p))
 }
 
 /// Where a waiting run is in a record: a `wait/` record is one, and an `again/` record holds one.
@@ -74,7 +80,7 @@ pub(super) fn sealed(seal: Option<&Arc<dyn Seal>>, key: &str, value: &Json) -> R
             *own = json!({ "sealed": text });
         }
     }
-    if crate::keep_values::keeps() {
+    if crate::keep_values::keeps() && !crate::files::share::holds_token(&value) {
         return Ok(value);
     }
     let text = seal.seal(key, value.to_string().as_bytes())?;
@@ -136,6 +142,19 @@ mod tests {
 
     fn hex(b: &[u8]) -> String {
         b.iter().map(|x| format!("{x:02x}")).collect()
+    }
+
+    #[test]
+    fn a_waiting_run_that_holds_a_link_s_token_is_sealed_even_when_values_are_kept() {
+        crate::keep_values::on_this_thread(crate::keep_values::KeepValues::All);
+        let seal: Arc<dyn Seal> = Arc::new(Backwards);
+        let token = format!("odl_{}", "x".repeat(43));
+        let value = json!({ "run": "1-1", "steps": [{ "result": { "url": format!("https://f.example/links/{token}/a.png") } }] });
+        let kept = sealed(Some(&seal), "wait/abc", &value).unwrap();
+        assert!(!kept.to_string().contains(&token), "{kept}");
+        assert_eq!(opened(Some(&seal), "wait/abc", kept), value);
+        let plain = json!({ "run": "1-1", "value": "kept as it is" });
+        assert_eq!(sealed(Some(&seal), "wait/abc", &plain).unwrap(), plain);
     }
 
     #[test]

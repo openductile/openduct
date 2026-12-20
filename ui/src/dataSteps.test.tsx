@@ -133,16 +133,49 @@ describe("compare", () => {
   });
 });
 
+describe("compare against last time", () => {
+  it("swaps the second list for what is kept, and writes rules the engine reads", () => {
+    const seen = show("compare", { a: "{{ steps.read.items }}", b: "{{ value.after }}", on: "site" }, DataBody);
+    fireEvent.change(screen.getByLabelText("Compare with"), { target: { value: "last_time" } });
+    expect(seen.body).toEqual({ a: "{{ steps.read.items }}", on: "site", against: "last_time" });
+    expect(screen.queryByLabelText("List B", { exact: false })).toBeNull();
+    fireEvent.change(screen.getByLabelText("Keep the list"), { target: { value: "table" } });
+    fireEvent.change(screen.getByLabelText("Table"), { target: { value: "brand_snapshots" } });
+    fireEvent.change(screen.getByLabelText("Versions kept"), { target: { value: "30" } });
+    fireEvent.change(screen.getByLabelText("Gone after"), { target: { value: "3" } });
+    fireEvent.click(screen.getByLabelText("Tell the first run", { exact: false }));
+    expect(seen.body).toMatchObject({ keep: { table: "brand_snapshots", history: 30 }, gone_after: 3, report_first: true });
+    fireEvent.click(screen.getByText("Add a rule"));
+    expect(seen.body.rules).toEqual({ field_1: "set" });
+    fireEvent.change(screen.getByLabelText("Field 1"), { target: { value: "price" } });
+    fireEvent.change(screen.getByLabelText("Compared as"), { target: { value: "number" } });
+    fireEvent.change(screen.getByLabelText("Alike within 1"), { target: { value: "1%" } });
+    expect(seen.body.rules).toEqual({ price: { as: "number", within: "1%" } });
+    fireEvent.change(screen.getByLabelText("Compared as"), { target: { value: "text" } });
+    fireEvent.click(screen.getByLabelText("Capitals don't count"));
+    expect(seen.body.rules).toEqual({ price: { as: "text", case: false } });
+    expect(summaryOf("compare", { compare: seen.body })).toBe("{{ steps.read.items }} since last time, by site");
+    // Back to two lists: what only goes with last time is left out.
+    fireEvent.change(screen.getByLabelText("Compare with"), { target: { value: "list" } });
+    expect(seen.body).toEqual({ a: "{{ steps.read.items }}", on: "site", rules: { price: { as: "text", case: false } }, b: "{{ value.after }}" });
+    fireEvent.click(screen.getByLabelText("Remove rule 1"));
+    expect(seen.body.rules).toBeUndefined();
+  });
+});
+
 describe("only_new", () => {
   it("passes new keys, or higher ones, and can forget instead", () => {
     const seen = show("only_new", { items: "{{ steps.orders.rows }}", key: "{{ item.id }}" }, DataBody);
     expect(summaryOf("only_new", { only_new: seen.body })).toBe("{{ steps.orders.rows … by {{ item.id }}");
     fireEvent.change(screen.getByLabelText("Remember"), { target: { value: "5000" } });
     expect(seen.body.remember).toBe(5000);
-    // Higher numbers remember only the highest: no remember for the engine to refuse.
+    fireEvent.change(screen.getByLabelText("Forget after"), { target: { value: "30d" } });
+    expect(seen.body.forget_after).toBe("30d");
+    // Higher numbers remember only the highest, never forgotten: no remember or forget_after for the engine to refuse.
     fireEvent.change(select("Pass"), { target: { value: "higher" } });
     expect(seen.body).toEqual({ items: "{{ steps.orders.rows }}", key: "{{ item.id }}", keep: "higher" });
     expect(screen.queryByLabelText("Remember")).toBeNull();
+    expect(screen.queryByLabelText("Forget after")).toBeNull();
     fireEvent.change(screen.getByLabelText("History"), { target: { value: "orders" } });
     fireEvent.click(screen.getByText("Forget the history instead"));
     expect(seen.body).toEqual({ clear: true, history: "orders" });

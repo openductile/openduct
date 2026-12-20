@@ -7,6 +7,8 @@
 //! ```yaml
 //! - name: known
 //!   table: { name: leads, action: get, where: { email: "{{ value.email }}" }, limit: 1 }
+//! - name: like_it
+//!   table: { name: notes, action: get, nearest: { column: embedding, to: "{{ steps.vector.embedding }}", limit: 5 } }
 //! - table: { name: leads, action: upsert, key: email, row: { email: "{{ value.email }}", score: "{{ value.score }}" } }
 //! - table: { name: leads, action: update, where: "row.score > 50", set: { hot: true } }
 //! - state: { set: { seen: "{{ If(IsBlank(state.seen), 1, state.seen + 1) }}" } }
@@ -19,10 +21,15 @@ use super::{Kind, Reader, Tree, text};
 use crate::tables::{DEFAULT_GET, MAX_GET, key_problem, name_problem};
 use crate::template::Template;
 
+pub(in crate::model) mod agent_tool; // a data table as an agent's tool
+
 /// The most comparisons one condition holds.
 const MAX_TESTS: usize = 20;
 /// The most columns a sort, a key or a row names.
 const MAX_NAMED: usize = 50;
+/// The rows nearest a vector a `get` gives when it does not say; the most it gives.
+const DEFAULT_NEAREST: usize = 5;
+const MAX_NEAREST: usize = 1_000;
 
 /// A step on a data table: which table, and what it does there.
 #[derive(Debug, Clone)]
@@ -33,12 +40,16 @@ pub struct TableStep {
 
 #[derive(Debug, Clone)]
 pub enum TableAction {
-    /// The rows that match, sorted (column, descending), from `offset`, at most `limit`.
+    /// The rows that match, sorted (column, descending), from `offset`, at most `limit` - or, with `nearest`, the
+    /// rows that match nearest a vector, nearest first.
     Get {
         filter: Filter,
         sort: Vec<(String, bool)>,
         limit: usize,
         offset: usize,
+        nearest: Option<Nearest>,
+        /// Whether the rows keep their vectors: left out unless asked for, each being hundreds of numbers.
+        vectors: bool,
     },
     /// How many rows match.
     Count { filter: Filter },
@@ -56,6 +67,16 @@ pub enum TableAction {
     },
     /// The rows that match, taken away.
     Delete { filter: Filter },
+}
+
+/// The rows nearest a vector, by meaning: those whose vector in `column` points nearest the one `to` gives (see
+/// [`crate::tables::vectors`]), at most `limit`, each at least `min_score` when it says.
+#[derive(Debug, Clone)]
+pub struct Nearest {
+    pub column: String,
+    pub to: Tree,
+    pub limit: usize,
+    pub min_score: Option<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -102,7 +123,7 @@ pub enum Op {
 }
 
 impl Op {
-    fn parse(text: &str) -> Option<Self> {
+    pub(crate) fn parse(text: &str) -> Option<Self> {
         Some(match text {
             "=" | "==" | "equal" => Self::Equal,
             "!=" | "not_equal" => Self::NotEqual,
@@ -200,7 +221,25 @@ impl Reader {
         let filter = |required: bool| self.filter(s, required, at);
         let action = match action {
             "get" => {
-                allowed(s, action, &["where", "match", "sort", "limit", "offset"], at)?;
+                allowed(
+                    s,
+                    action,
+                    &["where", "match", "sort", "limit", "offset", "nearest", "vectors"],
+                    at,
+                )?;
+                let nearest = match s.get("nearest") {
+                    None | Some(Json::Null) => None,
+                    Some(v) => Some(self.nearest(v, &format!("{at}.nearest"))?),
+                };
+                let given = |k: &str| s.get(k).is_some_and(|v| !v.is_null());
+                if let Some(k) = ["sort", "limit", "offset"]
+                    .into_iter()
+                    .find(|k| nearest.is_some() && given(k))
+                {
+                    return Err(format!(
+                        "{at}.{k}: with nearest, the rows come nearest first, as many as nearest.limit says"
+                    ));
+                }
                 let sort = match s.get("sort") {
                     None | Some(Json::Null) => Vec::new(),
                     Some(v) => names(v, &format!("{at}.sort"))?
@@ -224,6 +263,12 @@ impl Reader {
                         0,
                         crate::tables::MAX_ROWS,
                     )?,
+                    nearest,
+                    vectors: match s.get("vectors") {
+                        None | Some(Json::Null) => false,
+                        Some(Json::Bool(b)) => *b,
+                        Some(_) => return Err(format!("{at}.vectors: true or false")),
+                    },
                 }
             }
             "count" => {
@@ -290,6 +335,54 @@ impl Reader {
             table: table.to_owned(),
             action,
         }))
+    }
+
+    /// `nearest`: `{column, to, limit, min_score}` - the vector column, the vector (a formula giving a list of
+    /// numbers), how many rows at most, and the least score a row needs.
+    fn nearest(&self, v: &Json, at: &str) -> Result<Nearest, String> {
+        let n = v.as_object().ok_or_else(|| {
+            format!("{at}: {{column: embedding, to: \"{{{{ steps.vector.embedding }}}}\", limit: 5}}")
+        })?;
+        if let Some(k) = n
+            .keys()
+            .find(|k| !matches!(k.as_str(), "column" | "to" | "limit" | "min_score"))
+        {
+            return Err(format!(
+                "{at}.{k}: not a setting of nearest (column, to, limit, min_score)"
+            ));
+        }
+        let column = column_name(
+            text(n.get("column")).ok_or_else(|| format!("{at}.column: the vector column compared"))?,
+            &format!("{at}.column"),
+        )?;
+        let to = match n.get("to") {
+            None | Some(Json::Null) => {
+                return Err(format!(
+                    "{at}.to: the vector to compare with, as \"{{{{ steps.vector.embedding }}}}\""
+                ));
+            }
+            Some(v) => self.tree(v, &format!("{at}.to"))?,
+        };
+        let min_score = match n.get("min_score") {
+            None | Some(Json::Null) => None,
+            Some(j) => Some(
+                j.as_f64()
+                    .filter(|s| (-1.0..=1.0).contains(s))
+                    .ok_or_else(|| format!("{at}.min_score: a number from -1 to 1"))?,
+            ),
+        };
+        Ok(Nearest {
+            column,
+            to,
+            limit: count(
+                n.get("limit"),
+                &format!("{at}.limit"),
+                DEFAULT_NEAREST,
+                MAX_NEAREST,
+            )?
+            .max(1),
+            min_score,
+        })
     }
 
     /// A row's values by column: each JSON whose texts may be formulas.
@@ -518,6 +611,105 @@ mod tests {
                 "where",
             ),
             (r#"table: { name: leads, action: get, sort: "-" }"#, "sort"),
+        ];
+        for (yaml, says) in wrong {
+            let e = step(yaml).unwrap_err();
+            assert!(e.contains(says), "{yaml}: {e}");
+        }
+    }
+
+    #[test]
+    fn a_get_finds_the_rows_nearest_a_vector() {
+        let Kind::Table(t) = step(
+            r#"table: { name: notes, action: get, where: { source: telegram }, nearest: { column: embedding, to: "{{ steps.vector.embedding }}", limit: 3, min_score: 0.5 } }"#,
+        )
+        .unwrap() else {
+            panic!()
+        };
+        let super::TableAction::Get {
+            nearest: Some(n),
+            filter: super::Filter::Tests { .. },
+            ..
+        } = t.action
+        else {
+            panic!()
+        };
+        assert_eq!(
+            (n.column.as_str(), n.limit, n.min_score),
+            ("embedding", 3, Some(0.5))
+        );
+        // Five unless it says; a list of numbers given as it is.
+        let Kind::Table(t) =
+            step(r#"table: { name: notes, action: get, nearest: { column: embedding, to: [0.1, 0.2] } }"#)
+                .unwrap()
+        else {
+            panic!()
+        };
+        let super::TableAction::Get {
+            nearest: Some(n),
+            vectors,
+            ..
+        } = t.action
+        else {
+            panic!()
+        };
+        assert_eq!((n.limit, n.min_score, vectors), (5, None, false));
+        let Kind::Table(t) = step(r#"table: { name: notes, action: get, vectors: true }"#).unwrap() else {
+            panic!()
+        };
+        assert!(matches!(
+            t.action,
+            super::TableAction::Get {
+                vectors: true,
+                nearest: None,
+                ..
+            }
+        ));
+        let wrong = [
+            (
+                r#"table: { name: notes, action: get, nearest: { column: embedding } }"#,
+                "nearest.to: the vector",
+            ),
+            (
+                r#"table: { name: notes, action: get, nearest: { to: "{{ value.v }}" } }"#,
+                "nearest.column",
+            ),
+            (
+                r#"table: { name: notes, action: get, nearest: { column: "my vector", to: "{{ value.v }}" } }"#,
+                "letters, digits",
+            ),
+            (
+                r#"table: { name: notes, action: get, nearest: { column: e, to: "{{ value.v }}", top: 3 } }"#,
+                "not a setting of nearest",
+            ),
+            (
+                r#"table: { name: notes, action: get, nearest: { column: e, to: "{{ value.v }}", min_score: 2 } }"#,
+                "from -1 to 1",
+            ),
+            (
+                r#"table: { name: notes, action: get, nearest: { column: e, to: "{{ value.v }}", limit: 5000 } }"#,
+                "at most 1000",
+            ),
+            (
+                r#"table: { name: notes, action: get, nearest: { column: e, to: "{{ value.v }}" }, sort: "-id" }"#,
+                "sort: with nearest",
+            ),
+            (
+                r#"table: { name: notes, action: get, nearest: { column: e, to: "{{ value.v }}" }, limit: 5 }"#,
+                "limit: with nearest",
+            ),
+            (
+                r#"table: { name: notes, action: get, nearest: embedding }"#,
+                "nearest: {column",
+            ),
+            (
+                r#"table: { name: notes, action: get, vectors: "yes" }"#,
+                "vectors: true or false",
+            ),
+            (
+                r#"table: { name: notes, action: count, nearest: { column: e, to: "{{ value.v }}" } }"#,
+                "not a setting of a table's count",
+            ),
         ];
         for (yaml, says) in wrong {
             let e = step(yaml).unwrap_err();

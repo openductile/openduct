@@ -8,18 +8,20 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { useState } from "react";
-import { Schedule, shownTime } from "./Schedule";
+import { PlannedLine, Schedule, shownTime } from "./Schedule";
 import { formOf, scheduleLine, startForm, type ScheduleSettings } from "./scheduleWords";
 import { triggerSummary } from "./flow/look";
+import { triggerShape } from "./flow/Input";
 
 type Answer = { status?: number; body: unknown };
+type Asked = { schedule: ScheduleSettings; count: number; workflow?: string };
 
 /** A fetch that answers `POST /api/schedule` with `answer`, and keeps what was asked. */
-function standIn(answer: (asked: { schedule: ScheduleSettings; count: number }) => Answer) {
-  const asked: { schedule: ScheduleSettings; count: number }[] = [];
+function standIn(answer: (asked: Asked) => Answer) {
+  const asked: Asked[] = [];
   vi.stubGlobal("fetch", async (path: string, init: RequestInit = {}) => {
     if (path !== "/api/schedule" || init.method !== "POST") return new Response(JSON.stringify({ error: "no such request" }), { status: 404 });
-    const body = JSON.parse(String(init.body)) as { schedule: ScheduleSettings; count: number };
+    const body = JSON.parse(String(init.body)) as Asked;
     asked.push(body);
     const a = answer(body);
     return new Response(JSON.stringify(a.body), { status: a.status ?? 200 });
@@ -28,11 +30,12 @@ function standIn(answer: (asked: { schedule: ScheduleSettings; count: number }) 
 }
 
 /** The schedule's settings as a person changes them, each change kept. */
-function Harness(props: { start: ScheduleSettings; seen: ScheduleSettings[] }) {
+function Harness(props: { start: ScheduleSettings; seen: ScheduleSettings[]; workflow?: string }) {
   const [settings, setSettings] = useState(props.start);
   return (
     <Schedule
       settings={settings}
+      workflow={props.workflow}
       onChange={(s) => {
         props.seen.push(s);
         setSettings(s);
@@ -137,5 +140,58 @@ describe("a schedule", () => {
     expect(triggerSummary({ schedule: { every: "1h" } }).line).toBe("every 1h");
     expect(shownTime("2026-11-30T09:00:00+01:00")).toBe("Mon 30 Nov 2026, 09:00");
     expect(shownTime("2026-11-30T09:00:30Z")).toBe("Mon 30 Nov 2026, 09:00:30");
+  });
+});
+
+describe("give or take", () => {
+  const planned = {
+    says: "every weekday at 08:30 (Europe/Berlin), each run up to 15m after its time",
+    timezone: "Europe/Berlin",
+    next: ["2026-11-30T07:37:12Z", "2026-12-01T07:31:05Z"],
+    local: ["2026-11-30T08:37:12+01:00", "2026-12-01T08:31:05+01:00"],
+    due: ["2026-11-30T07:30:00Z", "2026-12-01T07:30:00Z"],
+    due_local: ["2026-11-30T08:30:00+01:00", "2026-12-01T08:30:00+01:00"],
+  };
+
+  it("is set in plain words, and kept as the schedule changes", () => {
+    standIn(() => ({ body: weekdays }));
+    const seen: ScheduleSettings[] = [];
+    render(<Harness start={{ every: "4h" }} seen={seen} />);
+    const usual = screen.getByRole("group", { name: "Usual give or take" });
+    expect(within(usual).getByText("None").className).toBe("here");
+    fireEvent.click(within(usual).getByText("15m"));
+    expect(seen.at(-1)).toEqual({ every: "4h", spread: "15m" });
+    // Changing how often keeps it.
+    fireEvent.click(within(screen.getByRole("group", { name: "Usual intervals" })).getByText("6h"));
+    expect(seen.at(-1)).toEqual({ every: "6h", spread: "15m" });
+    fireEvent.click(screen.getByRole("radio", { name: "Weekdays" }));
+    expect(seen.at(-1)).toEqual({ every: "weekday", at: "09:00", spread: "15m" });
+    fireEvent.change(screen.getByLabelText("Give or take"), { target: { value: "10m" } });
+    expect(seen.at(-1)).toEqual({ every: "weekday", at: "09:00", spread: "10m" });
+    fireEvent.click(within(usual).getByText("None"));
+    expect(seen.at(-1)).toEqual({ every: "weekday", at: "09:00" });
+    expect(screen.getByText(/never before it, and always in order/)).toBeTruthy();
+  });
+
+  it("shows the times planned for this workflow, each with the time it is due", async () => {
+    const asked = standIn(() => ({ body: planned }));
+    render(<Harness start={{ every: "weekday", at: "08:30", timezone: "Europe/Berlin", spread: "15m" }} seen={[]} workflow="daily-report" />);
+    expect(await screen.findByText("Mon 30 Nov 2026, 08:37:12")).toBeTruthy();
+    expect(screen.getAllByText(/- due 08:30/)).toHaveLength(2);
+    expect(screen.getByText(/each run up to 15m after its time/)).toBeTruthy();
+    await waitFor(() => expect(asked.at(-1)).toEqual({ schedule: { every: "weekday", at: "08:30", timezone: "Europe/Berlin", spread: "15m" }, count: 5, workflow: "daily-report" }));
+  });
+
+  it("is said on the canvas, offered to the steps, and shown in a run's record", () => {
+    expect(scheduleLine({ every: "4h", spread: "15m" })).toBe("every 4h, up to 15m later");
+    expect(scheduleLine({ every: "day", at: "09:30", spread: "10m", timezone: "UTC" })).toBe("every day at 09:30 (UTC), up to 10m later");
+    expect(startForm("cron", { every: "1h", spread: "5m" })).toEqual({ cron: "0 9 * * 1-5", spread: "5m" });
+    expect(triggerShape({ schedule: { every: "4h", spread: "15m" } }).planned_at).toBeTruthy();
+    expect(triggerShape({ schedule: { every: "4h" } }).planned_at).toBeUndefined();
+    const { container } = render(<PlannedLine trigger={{ trigger: "schedule", at: "2026-11-30T07:30:00Z", planned_at: "2026-11-30T07:37:12Z" }} />);
+    expect(container.textContent).toMatch(/^Due .*; started at .*, the time its give or take planned\.$/);
+    cleanup();
+    expect(render(<PlannedLine trigger={{ trigger: "schedule", at: "2026-11-30T07:30:00Z" }} />).container.textContent).toBe("");
+    expect(render(<PlannedLine trigger={{ trigger: "webhook", at: "2026-11-30T07:30:00Z" }} />).container.textContent).toBe("");
   });
 });

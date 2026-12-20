@@ -28,6 +28,16 @@ pub(crate) const MAX_PASSWORD: usize = 256;
 /// Failed sign-ins from one address in a minute before it waits.
 const FAILURES: u32 = 10;
 
+/// What a session cookie says: whose, at which generation, bound to which proxy identity, and how it was signed in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Session {
+    pub email: String,
+    pub generation: u64,
+    pub bound: Option<String>,
+    /// `password`, `code` or `sso` (two_factor.rs).
+    pub how: String,
+}
+
 /// The key sessions are signed with.
 #[derive(Debug)]
 pub(crate) struct Keys {
@@ -47,16 +57,56 @@ impl Keys {
         }
     }
 
-    /// A session cookie's value for `email`, at the account's session generation `generation`.
+    /// A session cookie's value for `email`, at the account's session generation `generation`, signed in with a
+    /// password.
+    #[cfg(test)]
     pub(crate) fn session(&self, email: &str, generation: u64) -> String {
-        let expires = now().saturating_add(SESSION.as_secs());
-        let payload = format!("{}|{expires}|{generation}", B64.encode(email));
+        self.session_for(email, generation, SESSION, "password")
+    }
+
+    /// As [`Keys::session`], lasting `lasts` (a session made through an identity provider lasts as it says), signed
+    /// in `how` (`password`, `code`, `sso`: two_factor.rs).
+    pub(crate) fn session_for(&self, email: &str, generation: u64, lasts: Duration, how: &str) -> String {
+        self.session_bound(email, generation, lasts, "", how)
+    }
+
+    /// As [`Keys::session_for`], made for the identity a proxy passed on, as `bound` (letters, digits, `-` and `_`)
+    /// says it: good only on requests that carry that identity (sign_in/proxy). Empty: bound to none.
+    pub(crate) fn session_bound(
+        &self,
+        email: &str,
+        generation: u64,
+        lasts: Duration,
+        bound: &str,
+        how: &str,
+    ) -> String {
+        self.signed_session(format!(
+            "{}|{}|{generation}|{bound}|{how}",
+            B64.encode(email),
+            now().saturating_add(lasts.as_secs())
+        ))
+    }
+
+    fn signed_session(&self, payload: String) -> String {
         let tag = hmac::sign(&self.session, payload.as_bytes());
         format!("{payload}|{}", B64.encode(tag.as_ref()))
     }
 
     /// The account and generation a cookie's value was made for, if it is ours and has not expired.
     pub(crate) fn check(&self, value: &str) -> Option<(String, u64)> {
+        self.check_bound(value)
+            .map(|(email, generation, _)| (email, generation))
+    }
+
+    /// As [`Keys::check`], and the identity the session is bound to, if it was made for a proxy's.
+    pub(crate) fn check_bound(&self, value: &str) -> Option<(String, u64, Option<String>)> {
+        self.read(value).map(|s| (s.email, s.generation, s.bound))
+    }
+
+    /// Everything a cookie's value says, if it is ours and has not expired. A cookie made before sessions said how
+    /// they were signed in (`email|expires|generation`, a proxy's with `|bound`) was signed in with a password: it
+    /// opens no workspace that asks for two-factor sign-in.
+    pub(crate) fn read(&self, value: &str) -> Option<Session> {
         let (payload, tag) = value.rsplit_once('|')?;
         let tag = B64.decode(tag).ok()?;
         hmac::verify(&self.session, payload.as_bytes(), &tag).ok()?;
@@ -64,7 +114,19 @@ impl Keys {
         let email = String::from_utf8(B64.decode(parts.next()?).ok()?).ok()?;
         let expires: u64 = parts.next()?.parse().ok()?;
         let generation: u64 = parts.next()?.parse().ok()?;
-        (expires > now()).then_some((email, generation))
+        let rest: Vec<&str> = parts.collect();
+        let (bound, how) = match rest.as_slice() {
+            [] => (None, "password"),
+            [bound] => (Some(*bound), "password"),
+            [bound, how] => (Some(*bound).filter(|b| !b.is_empty()), *how),
+            _ => return None,
+        };
+        (expires > now()).then(|| Session {
+            email,
+            generation,
+            bound: bound.map(str::to_owned),
+            how: how.to_owned(),
+        })
     }
 
     /// The token a session's changes carry (`x-openduct-csrf`).
@@ -296,6 +358,64 @@ mod tests {
         let csrf = keys.csrf(&value);
         assert!(keys.csrf_ok(&value, &csrf));
         assert!(!keys.csrf_ok(&keys.session("grace@example.com", 1), &csrf));
+        assert_eq!(
+            keys.check_bound(&value),
+            Some(("ada@example.com".to_owned(), 3, None)),
+            "a password's session is bound to no proxy"
+        );
+    }
+
+    #[test]
+    fn a_session_made_for_a_proxy_s_identity_says_which() {
+        let keys = Keys::load(None).unwrap();
+        let value = keys.session_bound("ada@example.com", 3, SESSION, "b1nd-ing_A", "sso");
+        assert_eq!(
+            keys.check_bound(&value),
+            Some(("ada@example.com".to_owned(), 3, Some("b1nd-ing_A".to_owned())))
+        );
+        assert_eq!(keys.check(&value), Some(("ada@example.com".to_owned(), 3)));
+        // The binding is under the signature: changed, or taken off, the session is not ours.
+        let changed = value.replacen("b1nd-ing_A", "another-one", 1);
+        assert_eq!(keys.check_bound(&changed), None);
+        let (payload, tag) = value.rsplit_once('|').unwrap();
+        let (unbound, _) = payload.rsplit_once("|b1nd").unwrap();
+        assert_eq!(keys.check_bound(&format!("{unbound}|sso|{tag}")), None);
+        // Expired.
+        let gone = keys.session_bound("ada@example.com", 3, Duration::ZERO, "b", "sso");
+        assert_eq!(keys.check_bound(&gone), None);
+    }
+
+    #[test]
+    fn a_session_says_how_it_was_signed_in_and_that_cannot_be_changed() {
+        let keys = Keys::load(None).unwrap();
+        let value = keys.session_for("ada@example.com", 3, SESSION, "code");
+        let read = keys.read(&value).unwrap();
+        assert_eq!((read.how.as_str(), read.bound), ("code", None));
+        assert_eq!(keys.check(&value), Some(("ada@example.com".to_owned(), 3)));
+        let upgraded = keys
+            .session("ada@example.com", 3)
+            .replacen("|password|", "|code|", 1);
+        assert_eq!(
+            keys.read(&upgraded),
+            None,
+            "the way it was signed in is under the signature"
+        );
+        // A cookie of before: no way written down, so a password's.
+        let old = keys.signed_session(format!("{}|{}|3", B64.encode("ada@example.com"), now() + 60));
+        assert_eq!(keys.read(&old).unwrap().how, "password");
+        let old_bound =
+            keys.signed_session(format!("{}|{}|3|b1nd", B64.encode("ada@example.com"), now() + 60));
+        let read = keys.read(&old_bound).unwrap();
+        assert_eq!(
+            (read.how.as_str(), read.bound.as_deref()),
+            ("password", Some("b1nd"))
+        );
+        let longer = keys.signed_session(format!(
+            "{}|{}|3||code|more",
+            B64.encode("ada@example.com"),
+            now() + 60
+        ));
+        assert_eq!(keys.read(&longer), None, "more parts than a session has");
     }
 
     #[test]

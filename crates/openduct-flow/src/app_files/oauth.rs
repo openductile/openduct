@@ -70,7 +70,7 @@ pub fn authorize_url(
     {
         let mut q = url.query_pairs_mut();
         q.append_pair("response_type", "code")
-            .append_pair("client_id", client_id)
+            .append_pair(&oauth.client_id_name, client_id)
             .append_pair("redirect_uri", &redirect_of(oauth, credential, redirect_uri)?)
             .append_pair("state", state)
             .append_pair("code_challenge", challenge)
@@ -164,12 +164,12 @@ pub(super) fn filled(
     Ok(url)
 }
 
-fn token_request(
-    oauth: &OAuth2,
+fn token_request<'a>(
+    oauth: &'a OAuth2,
     url: String,
     client_id: &str,
     client_secret: &str,
-    mut form: Vec<(&str, String)>,
+    mut form: Vec<(&'a str, String)>,
 ) -> HttpRequest {
     let mut basic = None;
     if oauth.client_basic {
@@ -179,7 +179,7 @@ fn token_request(
             base64::engine::general_purpose::STANDARD.encode(pair)
         ));
     } else {
-        form.push(("client_id", client_id.to_owned()));
+        form.push((oauth.client_id_name.as_str(), client_id.to_owned()));
         form.push(("client_secret", client_secret.to_owned()));
     }
     let mut request = bare_token_request(url, form, oauth.json_body);

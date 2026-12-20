@@ -18,7 +18,7 @@ token, with the API version header Runway asks for. Generations use the organisa
 
 ## Actions
 
-- **Make a video from a prompt** (`text_to_video`): the model (`gen4.5` by default; `veo3.1`, `kling3.0_standard` and
+- **Make a video from a prompt** (`text_to_video`): the model (`gen4.5` by default; `veo3.1`, `veo3.1_fast` and
   others take their own sizes and lengths), what it shows, the size (`1280:720` by default or `720:1280`), the seconds
   (5 by default) and a seed. Gives the task's `id`.
 - **Make a video from a picture** (`image_to_video`): the first frame's https address, how it moves, the model, size,

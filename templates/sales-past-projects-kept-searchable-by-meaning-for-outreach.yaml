@@ -1,0 +1,61 @@
+format: 2
+name: Your past projects kept searchable by meaning, for outreach
+description: >-
+  A first e-mail to a lead is believed when it points to work you have done for someone like them - but finding the
+  right case study among dozens takes longer than writing the e-mail. Each night this reads your Past projects table
+  in Airtable and keeps each project, with its embedding, in PostgreSQL (pgvector), where "A first e-mail to a new
+  lead, citing your past work, approved before Gmail sends it" finds the closest ones by meaning. A project changed
+  in Airtable is kept again; one you delete there is taken out. What reaches the embedding model: each project's
+  title, the client's industry, the summary and the outcome, as you wrote them - so leave out anything a client asked
+  you to keep private. Needs: an Airtable credential called airtable (a Past projects table with Title, Client
+  industry, Summary, Outcome and Link), a PostgreSQL credential called projects-db with pgvector (the table is made
+  on the first run) and an AI credential called model with an embedding model.
+category: Sales
+trigger:
+  schedule: { every: day, at: "02:00" }
+sample: {}
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the base (app..., in its address) and the table.
+      base: '{{ "appP4stPr0j3cts01" }}'
+      table: '{{ "Past projects" }}'
+  - name: projects
+    airtable: { action: list_records, credential: airtable, base_id: "{{ steps.settings.base }}", table: "{{ steps.settings.table }}" }
+    retry: { attempts: 3, wait: 1m }
+  - name: pieces
+    set:
+      list: >-
+        {{ ForAll(Filter(Coalesce(steps.projects, []) As r, Not(IsBlank(r.fields.Title))) As r,
+        { id: r.id, source: r.id,
+          text: r.fields.Title & ". Client industry: " & Coalesce(r.fields.'Client industry', "not given") & ". " &
+            Coalesce(r.fields.Summary, "") & " Outcome: " & Coalesce(r.fields.Outcome, "not given"),
+          metadata: { title: r.fields.Title, industry: Coalesce(r.fields.'Client industry', ""), outcome: Coalesce(r.fields.Outcome, ""),
+            summary: Coalesce(r.fields.Summary, ""), link: Coalesce(r.fields.Link, "") } }) }}
+  - name: kept
+    vector_store:
+      action: add
+      credential: projects-db
+      table: past_projects
+      create: true
+      embed_with: model
+      pieces: "{{ steps.pieces.list }}"
+    retry: { attempts: 3, wait: 1m }
+  # Projects deleted in Airtable: the ids kept that the table no longer has.
+  - name: stored
+    postgres:
+      credential: projects-db
+      read_only: true
+      sql: SELECT DISTINCT source FROM past_projects
+    retry: { attempts: 3, wait: 30s }
+  - name: gone
+    set:
+      sources: >-
+        {{ ForAll(Filter(Coalesce(steps.stored.rows, []) As s, IsEmpty(Filter(steps.pieces.list As p, p.source = s.source))) As s, s.source) }}
+  - name: taken_out
+    if:
+      when: "{{ Not(IsEmpty(steps.gone.sources)) }}"
+      then:
+        - name: deleted
+          vector_store: { action: delete, credential: projects-db, table: past_projects, source: "{{ steps.gone.sources }}" }
+          retry: { attempts: 3, wait: 30s }

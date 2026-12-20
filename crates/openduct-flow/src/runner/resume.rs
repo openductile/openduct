@@ -48,18 +48,22 @@ pub(super) async fn positions(
     Ok(out)
 }
 
-/// A run's id as its history's key says it: `<partition>-<offset>` of the record it ran.
-fn record_of(key: &[u8]) -> Option<(i32, i64)> {
-    let (partition, offset) = std::str::from_utf8(key).ok()?.split_once('-')?;
+/// A run's id as its history's key says it: `<partition>-<offset>` of the record it ran, after `prefix` - the name of
+/// the trigger read apart that ran it, and a dot, in a workflow with several triggers (runner/several.rs).
+fn record_of(key: &[u8], prefix: &str) -> Option<(i32, i64)> {
+    let key = std::str::from_utf8(key).ok()?.strip_prefix(prefix)?;
+    let (partition, offset) = key.split_once('-')?;
     Some((partition.parse().ok()?, offset.parse().ok()?))
 }
 
-/// The records at or past `next` (each partition's place) whose run is already in the history `runs`. A history that
-/// cannot be read gives none: those records run again, which is what a runner did before it looked.
+/// The records at or past `next` (each partition's place) whose run - its id beginning with `prefix` - is already in
+/// the history `runs`. A history that cannot be read gives none: those records run again, which is what a runner did
+/// before it looked.
 pub(super) async fn already_run(
     client: &mut Routed,
     runs: &str,
     next: &BTreeMap<i32, i64>,
+    prefix: &str,
 ) -> HashSet<(i32, i64)> {
     let mut found = HashSet::new();
     let (Ok(end), Ok(start)) = (
@@ -93,11 +97,27 @@ pub(super) async fn already_run(
                     if record.offset >= upto {
                         continue;
                     }
-                    if let Some((p, o)) = record.key.as_deref().and_then(record_of)
+                    if let Some((p, o)) = record.key.as_deref().and_then(|k| record_of(k, prefix))
                         && next.get(&p).is_some_and(|place| o >= *place)
                     {
                         found.insert((p, o));
                         any = true;
+                    }
+                    // A gathered run: the other records it took have their run too (runner/gather.rs).
+                    if let Some(Some(places)) = record
+                        .headers
+                        .iter()
+                        .find(|(k, _)| k.as_str() == super::keep::GATHERED)
+                        .map(|(_, v)| v.as_deref())
+                    {
+                        for (p, o) in String::from_utf8_lossy(places)
+                            .split(',')
+                            .filter_map(|r| record_of(r.as_bytes(), ""))
+                        {
+                            if next.get(&p).is_some_and(|place| o >= *place) {
+                                found.insert((p, o));
+                            }
+                        }
                     }
                 }
             }
@@ -121,9 +141,21 @@ mod tests {
 
     #[test]
     fn a_runs_key_names_the_record_it_ran() {
-        assert_eq!(record_of(b"3-1042"), Some((3, 1042)));
-        assert_eq!(record_of(b"poll/seen"), None);
-        assert_eq!(record_of(b"3-"), None);
-        assert_eq!(record_of(b"-7"), None);
+        assert_eq!(record_of(b"3-1042", ""), Some((3, 1042)));
+        assert_eq!(record_of(b"poll/seen", ""), None);
+        assert_eq!(record_of(b"3-", ""), None);
+        assert_eq!(record_of(b"-7", ""), None);
+    }
+
+    #[test]
+    fn a_run_of_a_trigger_read_apart_is_told_from_one_of_the_workflow_s_own_topic() {
+        assert_eq!(record_of(b"orders.2-15", "orders."), Some((2, 15)));
+        assert_eq!(record_of(b"orders.2-15", ""), None, "not a run of the own topic");
+        assert_eq!(
+            record_of(b"2-15", "orders."),
+            None,
+            "not a run of the trigger's topic"
+        );
+        assert_eq!(record_of(b"refunds.2-15", "orders."), None);
     }
 }

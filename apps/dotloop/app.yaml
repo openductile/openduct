@@ -1,0 +1,106 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Dotloop: written by hand from Dotloop's developer guide, "Public API Version 2"
+# (https://dotloop.github.io/public-api/, read 2026-12-19; its changelog's last entry is 07/17/2025): 1.2
+# Authentication (OAuth 2.0 with a client Dotloop issues on request; https://auth.dotloop.com/oauth/authorize,
+# the token at https://auth.dotloop.com/oauth/token with the client as HTTP basic; a token lasts about 12 hours),
+# 1.3 Endpoint (https://api-gateway.dotloop.com/public/v2/), 1.5 Authorization Header (Bearer), 4.1 List all
+# Profiles, 5.1 List all Loops (batch_size up to 100, batch_number, sort, filter, include_details), 5.2 Get a
+# Loop, 6.1 Get Loop Details, 7.1 List all Folders, 9.1 List all Loop Participants - every answer {data}, a list's
+# with {meta: {total}} - and 18.2 Error responses ({errors: [{code, source, detail}]}). Labels are our own words.
+format: 2
+app: dotloop
+name: Dotloop
+category: industry
+description: "Dotloop real estate transactions: a profile's loops (deals) listed and looked up, with a loop's details, the people in it and its folders."
+docs: https://dotloop.github.io/public-api/
+hosts: [api-gateway.dotloop.com, auth.dotloop.com]
+base_url: https://api-gateway.dotloop.com/public/v2
+sign_in:
+  - id: dotloop
+    label: Sign in with Dotloop
+    oauth2:
+      authorize: https://auth.dotloop.com/oauth/authorize
+      token: https://auth.dotloop.com/oauth/token
+      client_auth: basic
+    headers: { Authorization: "Bearer {{ credential.access_token }}" }
+# Dotloop refuses with {"errors": [{"code", "source", "detail"}]}.
+error: >-
+  status >= 400 && type(value) == map && has(value.errors) && type(value.errors) == list && size(value.errors) > 0
+  ? value.errors.map(e, has(e.detail) ? string(e.detail) : (has(e.code) ? string(e.code) : '')).join('; ')
+  : null
+check: list_profiles
+actions:
+  list_profiles:
+    label: List profiles
+    description: The profiles of whoever signed in - their own, a team's, an office's - each with its id, name, kind and company. The other actions ask for a profile's id.
+    method: GET
+    path: /profile
+    items: "has(value.data) ? value.data : []"
+    output: { id: number, name: text, type: text, company: text, phone: text, fax: text, address: text, city: text, state: text, zipCode: text, default: boolean, requiresTemplate: boolean }
+  list_loops:
+    label: List loops
+    description: >-
+      A profile's loops - each a deal, with its name, status, kind of transaction and when it was made and last
+      changed - every page; sorted, narrowed by a filter, or with each loop's details, if you say.
+    method: GET
+    path: "/profile/{{ input.profile_id }}/loop"
+    inputs:
+      - { name: profile_id, label: "The profile's id (List profiles gives it)", required: true }
+      - { name: filter, label: "A filter", description: "One of updated_min=<time>, created_min=<time>, transaction_type=<type>[|<type>...] or transaction_status=<status>[|<status>...]." }
+      - { name: sort, label: "Sorted by, such as updated:desc", description: "default, address, created, updated, purchase_price, listing_date, expiration_date, closing_date or review_submission_date, then :asc (when left out) or :desc." }
+      - { name: include_details, label: "With each loop's details", kind: boolean }
+    query:
+      batch_size: "100"
+      filter: "{{ input.filter }}"
+      sort: "{{ input.sort }}"
+      include_details: "{{ input.include_details }}"
+    items: "has(value.data) ? value.data : []"
+    next: "!has(value.data) || size(value.data) < 100 ? null : {'batch_number': string((page == null ? 1 : int(page.batch_number)) + 1)}"
+    max_pages: 20
+    output: &loop { id: number, name: text, status: text, transactionType: text, totalTaskCount: number, completedTaskCount: number, created: text, updated: text, loopUrl: text }
+  get_loop:
+    label: Look up a loop
+    description: "A loop by its id: its name, status, kind of transaction, tasks done and when it was made and last changed."
+    method: GET
+    path: "/profile/{{ input.profile_id }}/loop/{{ input.loop_id }}"
+    inputs:
+      - { name: profile_id, label: "The profile's id", required: true }
+      - { name: loop_id, label: "The loop's id", required: true }
+    result: value.data
+    output: *loop
+  get_loop_detail:
+    label: Look up a loop's details
+    description: "A loop's details by section, as Dotloop names them: Property Address, Financials, Contract Dates, Offer Dates and more, each a record of named values."
+    method: GET
+    path: "/profile/{{ input.profile_id }}/loop/{{ input.loop_id }}/detail"
+    inputs:
+      - { name: profile_id, label: "The profile's id", required: true }
+      - { name: loop_id, label: "The loop's id", required: true }
+    result: value.data
+    output: { "Property Address": record, "Financials": record, "Contract Dates": record, "Offer Dates": record }
+  list_participants:
+    label: List a loop's participants
+    description: The people in a loop - buyers, sellers, agents and others - each with their name, email and role, and whatever else the loop holds about them.
+    method: GET
+    path: "/profile/{{ input.profile_id }}/loop/{{ input.loop_id }}/participant"
+    inputs:
+      - { name: profile_id, label: "The profile's id", required: true }
+      - { name: loop_id, label: "The loop's id", required: true }
+    items: "has(value.data) ? value.data : []"
+    output: { id: number, fullName: text, email: text, role: text }
+  list_folders:
+    label: List a loop's folders
+    description: The folders of a loop, each with its id and name - with the documents in them, if you say.
+    method: GET
+    path: "/profile/{{ input.profile_id }}/loop/{{ input.loop_id }}/folder"
+    inputs:
+      - { name: profile_id, label: "The profile's id", required: true }
+      - { name: loop_id, label: "The loop's id", required: true }
+      - { name: include_documents, label: "With the documents in every folder", kind: boolean }
+      - { name: include_archived, label: "With archived folders and documents", kind: boolean }
+    query:
+      include_documents: "{{ input.include_documents }}"
+      include_archived: "{{ input.include_archived }}"
+    items: "has(value.data) ? value.data : []"
+    output: { id: number, name: text, created: text, updated: text }

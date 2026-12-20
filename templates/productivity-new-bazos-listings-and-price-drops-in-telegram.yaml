@@ -1,0 +1,241 @@
+format: 2
+name: New Bazos listings and price drops for what you want, in Telegram
+description: >-
+  Every 30 minutes the newest listings of the Bazoš sections you choose (bazos.cz, .sk, .pl or .at - a coffee-machine
+  section, used bikes, jobs) are read and checked against your words, the words you never want, your price range and
+  your towns or postal codes. Only the listings not sent before come to your Telegram chat (or a Slack channel): each
+  one's title, price, place, date and link - and, when one already seen drops its price, the old price and the new.
+  Bazoš asks robots in its robots.txt not to use its search or its price and place filters, so the section's own
+  page is read, one request a section, and the words, price and place are checked here. A section that cannot be read
+  is named at the end of the message and the others are still read; when none can be read, the run fails and says
+  why. Settings left empty or a search's address stop the run at once, saying which. OLX is not read: its terms do not
+  allow its listings to be used without its written consent; its own saved searches can send alerts. Needs: a Telegram
+  bot credential called telegram - or, with a Slack channel set, a Slack credential called slack.
+category: Productivity
+trigger:
+  schedule: { every: 30m }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: "2026-12-11T13:30:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      # The sections to watch, at most 5: a section's or a sub-section's address as the browser shows it on
+      # bazos.cz, bazos.sk, bazos.pl or bazos.at (https://elektro.bazos.cz/kavovary/, https://prace.bazos.cz/). Its
+      # newest listings are read. For a busy section choose a sub-section, so nothing new slips past between runs.
+      pages: '{{ ["https://elektro.bazos.cz/kavovary/"] }}'
+      # A listing is sent when its title or text has any of these words (capitals and accents do not matter); none
+      # for every listing of the section.
+      words: '{{ ["delonghi", "jura", "siemens"] }}'
+      # A listing with any of these words is left out.
+      leave_out: '{{ ["na díly", "nefunkční"] }}'
+      # The price range, in the site's currency (Kč, €, zł); 0 for no limit.
+      min_price: "{{ 0 }}"
+      max_price: "{{ 8000 }}"
+      # true leaves out the listings with no price written as a number ("Dohodou", "V textu").
+      priced_only: "{{ false }}"
+      # Where: towns, or the start of a postal code (110, 602); none for anywhere.
+      places: '{{ ["Praha", "Brno"] }}'
+      # Also tell when a listing you were sent drops its price.
+      price_drops: "{{ true }}"
+      # Where the listings go: a Telegram chat (its id, or @channelname) - or, when a Slack channel is given, that one.
+      telegram_chat: '{{ "@your_bazos_alerts" }}'
+      slack_channel: '{{ "" }}'
+  - name: check
+    javascript: |
+      // What the settings still need, in plain words; nothing when all is there. Only a section's own page is read:
+      // Bazoš's robots.txt asks robots not to read its search or its filters (anything after a "?").
+      const s = steps.settings;
+      const list = (v) => (Array.isArray(v) ? v : [v]).map((w) => String(w ?? "").trim()).filter(Boolean);
+      const missing = [];
+      const pages = list(s.pages);
+      if (!pages.length) missing.push("pages (at least one Bazoš section's address)");
+      if (pages.length > 5) missing.push("pages (at most 5 sections)");
+      for (const p of pages) {
+        const ok = /^https:\/\/([a-z0-9-]+\.)?bazos\.(cz|sk|pl|at)\/([a-z0-9-]+\/)*$/i.test(p) && !/\/inzerat\//i.test(p);
+        if (!ok) missing.push("pages: " + p + " is not a Bazoš section's address (a search's address, with a ?, is not read: Bazoš's robots.txt does not allow it)");
+      }
+      for (const k of ["min_price", "max_price"]) {
+        if (typeof s[k] !== "number" || s[k] < 0) missing.push(k + " (a number; 0 for no limit)");
+      }
+      if (s.max_price > 0 && s.min_price > s.max_price) missing.push("min_price (above max_price)");
+      if (!list(s.telegram_chat).length && !list(s.slack_channel).length) missing.push("telegram_chat or slack_channel (where the listings go)");
+      return { missing: missing.join("; "), pages };
+  - name: settings_filled_in
+    if:
+      when: "{{ Not(IsBlank(steps.check.missing)) }}"
+      then:
+        - name: settings_missing
+          stop: { error: '{{ "Fill in the settings step first: " & steps.check.missing }}' }
+  # Each section's page, one after another: one request a section.
+  - name: sections
+    for_each:
+      items: "{{ steps.check.pages }}"
+      steps:
+        - name: page
+          web:
+            action: select
+            url: "{{ item }}"
+            fields:
+              cards:
+                selector: div.inzeraty
+                all: true
+                fields:
+                  title: h2.nadpis
+                  link: { selector: h2.nadpis a, attribute: href }
+                  when: span.velikost10
+                  text: div.popis
+                  price: div.inzeratycena
+                  place: div.inzeratylok
+          retry: { attempts: 2, wait: 30s }
+          on_error: continue
+  - name: listings
+    javascript:
+      # Given the state, to keep each listing's last price for the price drops.
+      state: true
+      code: |
+        // Every listing read, in one shape, kept when it has one of the words, none of the words left out, a price in
+        // the range and a place asked for; the drops in price of those seen before. And which section could not be read.
+        const s = steps.settings;
+        const list = (v) => (Array.isArray(v) ? v : [v]).map((w) => String(w ?? "").trim()).filter(Boolean);
+        const fold = (t) => String(t ?? "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+        const escape = (t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const has = (text, word) => new RegExp("(^|[^a-z0-9])" + escape(fold(word)) + "($|[^a-z0-9])").test(text);
+        const words = list(s.words);
+        const leaveOut = list(s.leave_out);
+        const places = list(s.places);
+        const pages = steps.check.pages;
+        // Why a section could not be read, in a few words: "answered 503", "timed out".
+        const short = (e) => {
+          const said = String(e || "").replace(/<[^>]*>?/g, " ").replace(/\s+/g, " ").trim();
+          const status = said.match(/answered \d{3}/);
+          return status ? status[0] : said.slice(0, 120);
+        };
+        const failed = [];
+        const all = [];
+        (steps.sections || []).forEach((round, i) => {
+          const page = (round || {}).page || {};
+          const cards = page.fields && Array.isArray(page.fields.cards) ? page.fields.cards : null;
+          if (!cards) {
+            failed.push(pages[i] + " (" + short(page.error || "no listings on the page") + ")");
+            return;
+          }
+          // A section page with no listing at all has most likely changed its layout (a test run's sample page has none).
+          if (!cards.length && !page.test) failed.push(pages[i] + " (no listings found: the page may have changed)");
+          for (const c of cards) {
+            const link = String(c.link || "");
+            const m = link.match(/^https:\/\/[^\/]*bazos\.([a-z]+)\/inzerat\/(\d+)\//);
+            if (!m || !c.title) continue;
+            const priceText = String(c.price || "").replace(/\s+/g, " ").trim();
+            const digits = priceText.replace(/[\s.\u00a0]/g, "").match(/^\d+/);
+            const place = String(c.place || "").split("\n").map((l) => l.trim()).filter(Boolean);
+            all.push({
+              id: m[1] + ":" + m[2],
+              title: String(c.title).trim(),
+              link: link,
+              price_text: priceText || "no price",
+              price: digits ? Number(digits[0]) : null,
+              town: place[0] || "",
+              postcode: place[1] || "",
+              date: ((String(c.when || "").match(/\[([^\]]+)\]/) || [])[1] || "").trim(),
+              text: fold(c.title + "\n" + (c.text || "")),
+            });
+          }
+        });
+        // Words and places first: the price is checked after, so a listing above the range is still known by its price.
+        const wanted = all.filter((l) => {
+          if (words.length && !words.some((w) => has(l.text, w))) return false;
+          if (leaveOut.some((w) => has(l.text, w))) return false;
+          if (!places.length) return true;
+          return places.some((p) => /^\d+$/.test(p.replace(/\s/g, ""))
+            ? l.postcode.replace(/\s/g, "").startsWith(p.replace(/\s/g, ""))
+            : fold(l.town).includes(fold(p)));
+        });
+        const inRange = (l) => l.price === null
+          ? s.priced_only !== true
+          : (!(s.min_price > 0) || l.price >= s.min_price) && (!(s.max_price > 0) || l.price <= s.max_price);
+        // The last price of each listing seen, the newest 3,000 kept: a lower one now is a drop.
+        const before = state.bazos_prices || {};
+        const prices = {};
+        const drops = [];
+        for (const l of wanted) {
+          if (l.price === null) continue;
+          const was = before["p" + l.id];
+          if (typeof was === "number" && l.price < was && inRange(l)) drops.push({ ...l, was: was });
+          prices["p" + l.id] = l.price;
+        }
+        const keep = Object.keys(before).filter((k) => !(k in prices));
+        for (const k of keep.slice(Math.max(0, keep.length - (3000 - Object.keys(prices).length)))) prices[k] = before[k];
+        state.bazos_prices = prices;
+        const strip = ({ text, ...l }) => l;
+        console.log(wanted.length + " of " + all.length + " listings match; " + drops.length + " cheaper");
+        return {
+          listings: wanted.filter(inRange).map(strip),
+          drops: drops.map(strip),
+          failed: failed.join("; "),
+          none_read: failed.length === pages.length,
+        };
+  - name: all_sections_failed
+    if:
+      when: "{{ steps.listings.none_read }}"
+      then:
+        - name: nothing_read
+          stop: { error: '{{ "No section could be read this time: " & steps.listings.failed }}' }
+  # Each listing once: one sent on an earlier run is passed over.
+  - name: fresh
+    only_new:
+      items: "{{ steps.listings.listings }}"
+      key: "{{ item.id }}"
+      remember: 5000
+      # forget_after: 30d - here once only_new has it, so a listing is forgotten a month after it was sent.
+  - name: message
+    javascript: |
+      // One short entry a listing - new ones, then the price drops - in messages of at most 3,500 characters.
+      const fresh = steps.fresh || [];
+      const isNew = new Set(fresh.map((l) => l.id));
+      const drops = steps.settings.price_drops === true ? (steps.listings.drops || []).filter((l) => !isNew.has(l.id)) : [];
+      const number = (n) => String(n).replace(/\B(?=(\d{3})+(?!\d))/g, " ");
+      const where = (l) => [l.town, l.postcode, l.date].filter(Boolean).join(" · ");
+      const entries = [];
+      for (const l of fresh) entries.push([l.title + " - " + l.price_text, where(l), l.link].filter(Boolean).join("\n"));
+      for (const l of drops) {
+        entries.push(["Cheaper: " + l.title + " - " + l.price_text + " (was " + number(l.was) + ")", where(l), l.link].filter(Boolean).join("\n"));
+      }
+      const said = [];
+      if (fresh.length) said.push(fresh.length + (fresh.length === 1 ? " new listing" : " new listings"));
+      if (drops.length) said.push(drops.length + (drops.length === 1 ? " price drop" : " price drops"));
+      const parts = [];
+      let part = said.join(" and ") + " on Bazoš";
+      for (const e of entries) {
+        if (part.length + e.length + 2 > 3500) { parts.push(part); part = ""; }
+        part = part ? part + "\n\n" + e : e;
+      }
+      if (steps.listings.failed) part = part + "\n\nNot read this time: " + steps.listings.failed;
+      parts.push(part);
+      return { send: entries.length > 0, parts };
+  - name: anything_to_send
+    where: "{{ steps.message.send }}"
+  - name: deliver
+    for_each:
+      items: "{{ steps.message.parts }}"
+      steps:
+        - name: where_to
+          if:
+            when: "{{ Not(IsBlank(steps.settings.slack_channel)) }}"
+            then:
+              - name: to_slack
+                slack:
+                  action: send
+                  credential: slack
+                  channel: "{{ steps.settings.slack_channel }}"
+                  text: "{{ item }}"
+                retry: { attempts: 3, wait: 15s }
+            else:
+              - name: to_telegram
+                telegram:
+                  action: send
+                  credential: telegram
+                  chat_id: "{{ steps.settings.telegram_chat }}"
+                  text: "{{ item }}"
+                retry: { attempts: 3, wait: 15s }

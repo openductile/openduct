@@ -10,6 +10,7 @@
 //!   what to weigh, whenever the instructions asked the model to use it (found live, 2026-12-07).
 //! - `mcp_server`: every tool an MCP server offers - or those `include` names, or all but those `exclude` names -
 //!   listed when the run starts, each called on one session with the server for the step's turns.
+//! - `device_connect`: devices on Device Connect, as `list_devices` and `call_device` ([`devices`]).
 //!
 //! ```yaml
 //! tools:
@@ -27,6 +28,8 @@ use crate::apps::Credential;
 use crate::mcp::{Reached, Server, Session};
 use crate::run::Effects;
 use crate::template::Template;
+
+pub mod devices; // device_connect: devices on Device Connect, listed and called
 
 /// The word a workflow gives the think tool by, among an agent's `tools`.
 pub const THINK: &str = "think";
@@ -103,6 +106,9 @@ pub(crate) fn read(
             .filter(|d| !d.is_empty())
             .unwrap_or(THINK_DESCRIPTION);
         return Ok(Some(think(name, description)));
+    }
+    if t.contains_key("device_connect") {
+        return devices::read(t, at).map(Some);
     }
     let Some(server) = t.get("mcp_server") else {
         return Ok(None);

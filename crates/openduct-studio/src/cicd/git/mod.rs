@@ -158,13 +158,16 @@ pub(crate) async fn settings_from(
     let credential = text("credential");
     if state
         .vault
-        .get(&access.workspace.id, PRODUCTION, &credential)
+        .usable(&access.workspace.id, PRODUCTION, &credential, None)
         .is_none()
     {
         // Made a moment ago, perhaps.
         state.vault.refresh(&state.model).await;
     }
-    match state.vault.get(&access.workspace.id, PRODUCTION, &credential) {
+    match state
+        .vault
+        .usable(&access.workspace.id, PRODUCTION, &credential, None)
+    {
         Some(c) if c.kind == "bearer" => {}
         Some(c) => {
             return Err(refused(&format!(
@@ -467,6 +470,8 @@ pub(crate) async fn deploy(
             activate: false,
             prune: false,
             scopes: scopes_of(state, access).await,
+            draft: false,
+            workspace: access.workspace.id.clone(), // policies
         };
         Ok(plan_and_apply(state, call, access, &incoming, &options, &source, dry_run).await)
     }

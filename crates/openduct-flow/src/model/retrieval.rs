@@ -7,6 +7,7 @@
 use serde_json::{Map, Value as Json};
 
 use super::{Kind, Reader, text};
+use crate::retrieval::retrievers::Helper;
 use crate::retrieval::{
     Ask, Embedder, Given, MAX_CANDIDATES, MAX_DIMENSIONS, MAX_TOP_K, Rerank, Retrieval, Search, Split,
     SplitBy, Store, StoreAction, Target,
@@ -73,13 +74,13 @@ fn name_of(s: &Map<String, Json>, name: &str) -> Option<String> {
 
 // vector stores: the store, its credential, the table or collection, the distance, a namespace or an index.
 const TABLE: &[&str] = crate::retrieval::vectors::read::SETTINGS;
-const SEARCH: &[&str] = &["top_k", "filter", "min_score", "rerank"];
+const SEARCH: &[&str] = &["top_k", "filter", "min_score", "rerank", "queries", "compress"];
 
 impl Reader {
     pub(super) fn retrieval(&self, kind: &str, body: &Json, at: &str) -> Result<Kind, String> {
         Ok(Kind::Retrieval(match kind {
             "split_text" => Retrieval::Split(self.split_text(body, at)?),
-            "vector_store" => Retrieval::Store(self.vector_store(body, at)?),
+            "vector_store" => Retrieval::Store(Box::new(self.vector_store(body, at)?)),
             _ => Retrieval::Ask(Box::new(self.ask_documents(body, at)?)),
         }))
     }
@@ -214,6 +215,12 @@ impl Reader {
             }
         };
         let top_k = usize::try_from(top_k).unwrap_or(MAX_TOP_K);
+        let most = crate::retrieval::retrievers::MAX_QUERIES as u64;
+        let queries = whole(s, "queries", at, 0, most)
+            .map_err(|_| {
+                format!("{at}.queries: how many other wordings of the question a model writes, 0 to {most}")
+            })?
+            .unwrap_or(0);
         Ok(Search {
             query: None,
             vector: None,
@@ -221,6 +228,9 @@ impl Reader {
             filter,
             min_score: decimal(s, "min_score", at, -1e9, 1e9)?,
             rerank,
+            queries: usize::try_from(queries).unwrap_or(0),
+            compress: flag(s, "compress", at, false)?,
+            helper: None,
         })
     }
 
@@ -229,7 +239,18 @@ impl Reader {
         let action = text(s.get("action")).ok_or_else(|| format!("{at}.action: add, search or delete"))?;
         let own: &[&str] = match action {
             "add" => &["pieces", "embeddings", "create", "dimensions", "replace"],
-            "search" => &["query", "vector", "top_k", "filter", "min_score", "rerank"],
+            "search" => &[
+                "query",
+                "vector",
+                "top_k",
+                "filter",
+                "min_score",
+                "rerank",
+                "queries",
+                "compress",
+                "model_with",
+                "model",
+            ],
             "delete" => &["source"],
             other => return Err(format!("{at}.action: add, search or delete, not {other:?}")),
         };
@@ -268,6 +289,11 @@ impl Reader {
                         search.query = Some(self.template(q, &format!("{at}.query"))?);
                     }
                     (None, Some(v)) => {
+                        if search.queries > 0 || search.compress {
+                            return Err(format!(
+                                "{at}: queries and compress work on a question: give query, not vector"
+                            ));
+                        }
                         if search.rerank.is_some() {
                             return Err(format!(
                                 "{at}.rerank: a rerank model orders passages by a query: give query, not vector"
@@ -281,7 +307,14 @@ impl Reader {
                         ));
                     }
                 }
-                StoreAction::Search(search)
+                search.helper = self.helper(
+                    s,
+                    at,
+                    &search,
+                    embed.as_ref().map(|e| e.credential.as_str()),
+                    "model_with",
+                )?;
+                StoreAction::Search(Box::new(search))
             }
             _ => StoreAction::Delete {
                 sources: expression(
@@ -325,7 +358,12 @@ impl Reader {
             })?,
             question: template("question")?
                 .ok_or_else(|| format!("{at}.question: the question to answer"))?,
-            search: self.search(s, at, 4)?,
+            search: {
+                let mut search = self.search(s, at, 4)?;
+                let answers = name_of(s, "answer_with").or_else(|| name_of(s, "embed_with"));
+                search.helper = self.helper(s, at, &search, answers.as_deref(), "answer_with")?;
+                search
+            },
             answer_with: name_of(s, "answer_with"),
             model: template("model")?,
             instructions: template("instructions")?,
@@ -333,6 +371,42 @@ impl Reader {
             temperature: decimal(s, "temperature", at, 0.0, 2.0)?,
             no_answer: template("no_answer")?,
         })
+    }
+}
+
+impl Reader {
+    /// The model that rewords a search's question and cuts its passages, when the search does either: on the
+    /// credential `credential` names (or `fallback`), with the step's `model`.
+    fn helper(
+        &self,
+        s: &Map<String, Json>,
+        at: &str,
+        search: &Search,
+        fallback: Option<&str>,
+        credential: &str,
+    ) -> Result<Option<Helper>, String> {
+        if search.queries == 0 && !search.compress {
+            if credential == "model_with" && (s.contains_key("model_with") || s.contains_key("model")) {
+                return Err(format!(
+                    "{at}.model_with: the model that rewords the query (queries) or cuts the passages (compress): give one of those"
+                ));
+            }
+            return Ok(None);
+        }
+        let name = name_of(s, credential)
+            .or_else(|| fallback.map(str::to_owned))
+            .ok_or_else(|| {
+                format!(
+                    "{at}.{credential}: the AI credential whose model rewords the query and cuts the passages"
+                )
+            })?;
+        Ok(Some(Helper {
+            credential: name,
+            model: s
+                .get("model")
+                .map(|m| self.template(m, &format!("{at}.model")))
+                .transpose()?,
+        }))
     }
 }
 

@@ -51,15 +51,17 @@ pub struct Late {
 /// Whether a workflow that last ran - or, never having run, was last turned on or saved - at `since` is late at
 /// `now` (both milliseconds since 1970). The earlier of the two expectations, when both are missed.
 pub fn late(trigger: &Trigger, expect: Option<Duration>, since: i64, now: i64) -> Option<Late> {
+    // A schedule's spread: its run may start that much after its time, as planned.
+    let spread = i64::try_from(crate::calendar::spread(trigger).as_millis()).unwrap_or(i64::MAX);
     let scheduled = match next_runs(trigger, since, 2).as_slice() {
         [due, after, ..] => {
             let margin = (after.saturating_sub(*due) / 2).clamp(MARGIN_MIN_MS, MARGIN_MAX_MS);
-            (now > due.saturating_add(margin)).then_some(Late {
+            (now > due.saturating_add(margin).saturating_add(spread)).then_some(Late {
                 due: *due,
                 scheduled: true,
             })
         }
-        [due] => (now > due.saturating_add(MARGIN_MAX_MS)).then_some(Late {
+        [due] => (now > due.saturating_add(MARGIN_MAX_MS).saturating_add(spread)).then_some(Late {
             due: *due,
             scheduled: true,
         }),
@@ -94,6 +96,8 @@ mod tests {
     fn trigger(settings: Json) -> Trigger {
         Workflow::from_json(&json!({ "name": "w", "trigger": settings, "steps": [] }), None)
             .unwrap()
+            .triggers
+            .remove(0)
             .trigger
     }
 
@@ -130,6 +134,22 @@ mod tests {
         assert_eq!(
             late(&daily, None, NOW, due + HOUR + 1),
             Some(Late { due, scheduled: true })
+        );
+    }
+
+    #[test]
+    fn a_run_planned_within_its_spread_is_not_late() {
+        // Every hour, give or take 20 minutes: the 11:00 run may be planned for 11:20.
+        let every = trigger(json!({ "schedule": { "every": "1h", "spread": "20m" } }));
+        assert_eq!(late(&every, None, NOW, NOW + HOUR + 20 * MINUTE), None);
+        // Past the spread and the margin (half an hour), it is late - and said for when it was due.
+        assert_eq!(late(&every, None, NOW, NOW + HOUR + 50 * MINUTE), None);
+        assert_eq!(
+            late(&every, None, NOW, NOW + HOUR + 50 * MINUTE + 1),
+            Some(Late {
+                due: NOW + HOUR,
+                scheduled: true
+            })
         );
     }
 

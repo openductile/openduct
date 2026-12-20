@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! An LDAP stand-in, with BER of its own (not the client's): StartTLS, a simple bind checked against one service
-//! account, and a directory in memory searched (equality, presence, substrings, and/or/not; base, one level and
+//! account (or a person's own `userPassword`), and a directory in memory searched (equality, presence, substrings, and/or/not; base, one level and
 //! subtree; a size limit), added to, changed and deleted from. Requests before StartTLS are refused when it is told
 //! to want TLS, as a directory that requires it does. What a real directory does is its own.
 
@@ -345,7 +345,12 @@ async fn serve(
             0x60 => {
                 let (dn, password) = (op.kids()[1].s(), op.kids()[2].s());
                 dir.lock().unwrap().log.push(format!("bind {dn}"));
-                let ok = dn == BIND_DN && password == PASSWORD;
+                // The service account, or a person whose entry holds the password (as userPassword).
+                let ok = (dn == BIND_DN && password == PASSWORD)
+                    || (!password.is_empty()
+                        && dir.lock().unwrap().entries.iter().any(|e| {
+                            e.dn.eq_ignore_ascii_case(&dn) && e.get("userPassword").contains(&password)
+                        }));
                 let code = if want_tls && !tls {
                     13
                 } else if ok {

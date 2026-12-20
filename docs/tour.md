@@ -6,6 +6,7 @@ output it gave, and each picture is the real studio on a laptop on 10 December 2
 - [Working things out: formulas](#working-things-out-formulas)
 - [Doing something for each item: loops](#doing-something-for-each-item-loops)
 - [Reusing a workflow inside another](#reusing-a-workflow-inside-another)
+- [More than one way in: several triggers](#more-than-one-way-in-several-triggers)
 - [When something goes wrong](#when-something-goes-wrong)
 - [Seeing what happened](#seeing-what-happened)
 - [Who can do what](#who-can-do-what)
@@ -115,6 +116,60 @@ Good to know:
   this step.
 - An AI agent can be given a workflow as one of its tools ([agents](studio/ai-agents.md)).
 
+## More than one way in: several triggers
+
+Orders come from the shop's webhook and from a form someone fills in after a phone call. One workflow takes both:
+it names each trigger, and each run says which one started it in `trigger.name`. A Switch gives each one's fields
+the same shape; the steps after it are shared.
+
+```yaml
+format: 2
+name: Orders, from the shop and by phone
+triggers:
+  - name: shop
+    webhook: { token: made-up-token }
+    sample: { order: "A-1042", email: "sam@example.com", total: 51 }
+  - name: phone
+    form:
+      title: An order taken by phone
+      fields:
+        - { name: who, label: Customer e-mail, type: email, required: true }
+        - { name: amount, label: Total, type: number, required: true }
+    sample: { who: "kim@example.com", amount: 18.5 }
+steps:
+  - name: shaped
+    switch:
+      cases:
+        - label: shop
+          when: '{{ trigger.name = "shop" }}'
+          steps:
+            - name: from_shop
+              set: { order: "{{ value.order }}", email: "{{ value.email }}", total: "{{ value.total }}" }
+      default:
+        - name: by_phone
+          set: { order: '{{ "P-" & Upper(Left(Substitute(uuid(), "-", ""), 6)) }}', email: "{{ value.who }}", total: "{{ value.amount }}" }
+  - name: order
+    merge: { of: ["{{ steps.from_shop }}", "{{ steps.by_phone }}"], mode: choose }
+  - name: noted
+    set: { order: "{{ steps.order.order }}", total: "{{ steps.order.total }}", came_by: "{{ trigger.name }}" }
+```
+
+`openduct workflow test` tried each trigger on its own sample, sending nothing (`--trigger phone` tries one):
+
+| Trigger | What `noted` gave |
+|---|---|
+| `shop` | `{"order": "A-1042", "total": 51, "came_by": "shop"}` |
+| `phone` | `{"order": "P-44DBCF", "total": 18.5, "came_by": "phone"}` |
+
+Good to know:
+
+- Each webhook and form has its own address - `/hooks/<hook>/shop`, `/forms/<hook>/phone` - with its own token or
+  sign-in; each schedule keeps its own times, and each app's poll what it has seen.
+- On the canvas the triggers stand side by side above the steps; *Add another trigger* in the trigger's window adds
+  one, and *Start from*, beside Preview and Run, picks the one to try.
+- Combinations that would start two runs for one thing - two triggers reading the same topic, two *By hand* (a workflow has one Run button) - are
+  refused when the workflow is saved, saying which and what to do ([several triggers](studio/triggers.md#several-triggers-on-one-workflow)).
+
 ## When something goes wrong
 
 Things fail: a service is down for a moment, a card is declined, an order arrives with a field missing. OpenDuct
@@ -125,7 +180,7 @@ triggers of their own.
 
 | You want | Set | In a workflow file |
 |---|---|---|
-| Try the step again (not when its credential is not connected, or the service refused the key or the access: a next try cannot mend those) | *Tries* and *Wait between* | `retry: { attempts: 3, wait: 1s }` |
+| Try the step again (not when its credential is not connected, or the service refused the key or the access: a next try cannot mend those; not a write that may have arrived, unless a repeat is safe: [a write is never repeated blindly](studio/runs.md#a-write-is-never-repeated-blindly)) | *Tries* and *Wait between* | `retry: { attempts: 3, wait: 1s }` |
 | Stop the run and keep the record to run again (the default) | *Then: stop - to CatchErr* | `on_error: stop` |
 | Carry on with the next step | *Then: carry on* | `on_error: continue` |
 | Catch the error and do something else | carry on, then a Branch on the step's error | `when: "{{ Not(IsBlank(steps.<name>.error)) }}"` |
@@ -305,6 +360,5 @@ Said plainly, so nobody has to find out the hard way:
 |---|---|
 | Lineage for SQL steps, files and pipelines | Lineage for topics and data tables, in the OpenLineage format |
 | Traces and lineage sent straight to a backend | Files on disk in the open formats, which a collector reads and sends on |
-| Single sign-on (SAML, OIDC) | Accounts with passwords, roles per workspace, API tokens |
 
 The whole list of what OpenDuct does and does not do is in [capabilities](capabilities.md).

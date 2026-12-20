@@ -19,7 +19,10 @@ const NOT_SIGNED_IN: &[&str] = &[
 
 /// Whether trying a step again after `error` may go otherwise.
 pub(crate) fn worth_again(error: &str) -> bool {
-    !NOT_SIGNED_IN.iter().any(|w| error.contains(w)) && !refused_key(error)
+    !NOT_SIGNED_IN.iter().any(|w| error.contains(w))
+        && !refused_key(error)
+        // A message that may have been sent waits for a person, whatever the step's tries say.
+        && !error.contains(crate::sending::MAY_HAVE_BEEN_SENT)
 }
 
 /// A service's answer 401 or 403, as the engine words it: "<service> answered 401: ...", "it answered 403".

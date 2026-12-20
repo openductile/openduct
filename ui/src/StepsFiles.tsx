@@ -1,18 +1,20 @@
 // Copyright 2026 Ductile AI, Inc
 // SPDX-License-Identifier: Apache-2.0
 
-// Files between steps: the forms of the steps that read and make files (extract, convert, file details), the file
-// settings of an HTTP request and an e-mail, and the files a run's record names - each with a download for a kept one.
+// Files between steps: the forms of the steps that read and make files (extract, convert, file details, share by
+// link, an e-invoice read), the file settings of an HTTP request and an e-mail, and the files a run's record names -
+// each with a download for a kept one - and a shared file's link, revoked from the run.
 
 import { useState } from "react";
 import { api } from "./api";
 import { Area, Expr, Text } from "./Steps";
+import { PictureBody, freshPicture } from "./StepsPicture"; // pictures
 
 type Fields = Record<string, unknown>;
 type Put = (name: string, value: unknown) => void;
 
 /** The steps with a form here; `pdf` only in the list of steps to add, where it makes a convert step writing a PDF. */
-export const FILE_KINDS = ["extract_file", "convert", "file_details", "pdf"];
+export const FILE_KINDS = ["extract_file", "convert", "file_details", "share_file", "read_einvoice", "pdf", "picture"];
 
 /** A new step of one of these kinds. */
 export function freshFile(kind: string, name: string): Record<string, unknown> {
@@ -23,6 +25,12 @@ export function freshFile(kind: string, name: string): Record<string, unknown> {
       return { name, convert: { format: "csv", rows: "{{ value.items }}", name: "items.csv" } };
     case "pdf":
       return { name, convert: { format: "pdf", name: "document.pdf", text: PDF_START } };
+    case "share_file":
+      return { name, share_file: { file: "{{ value.upload }}", expires: "1h" } };
+    case "picture":
+      return freshPicture(name);
+    case "read_einvoice":
+      return { name, read_einvoice: { file: "{{ value.upload }}" } };
     default:
       return { name, file_details: { file: "{{ value.upload }}" } };
   }
@@ -51,6 +59,7 @@ const SHEETS = ["xlsx", "xls", "ods"];
 
 export function FilesBody(props: { kind: string; fields: Fields; set: Put; setBody: (v: unknown) => void }) {
   const { fields, set } = props;
+  if (props.kind === "picture") return <PictureBody fields={fields} set={set} />;
   if (props.kind === "extract_file") {
     const format = String(fields.format ?? "auto");
     return (
@@ -183,6 +192,27 @@ export function FilesBody(props: { kind: string; fields: Fields; set: Put; setBo
       </>
     );
   }
+  if (props.kind === "share_file") return <ShareBody fields={fields} set={set} />;
+  if (props.kind === "read_einvoice") {
+    return (
+      <>
+        <Expr label="File" value={String(fields.file ?? "")} onChange={(v) => set("file", v)} />
+        <label className="check">
+          <input type="checkbox" checked={fields.strict === true} onChange={(e) => set("strict", e.target.checked || undefined)} />
+          Fail the step when a check finds a problem, or the file holds no e-invoice
+        </label>
+        <label className="check">
+          <input type="checkbox" checked={fields.attachments !== false} onChange={(e) => set("attachments", e.target.checked ? undefined : false)} />
+          The documents the invoice carries become files of the run
+        </label>
+        <p className="hint">
+          An XML file, a PDF with the invoice inside (Factur-X, ZUGFeRD), or XML text. Its fields are under .invoice (number,
+          seller, buyer, lines, totals, payment), its problems under .problems; .found is false when the file holds no
+          e-invoice, so it can be read another way.
+        </p>
+      </>
+    );
+  }
   return (
     <>
       <Expr label="File" value={String(fields.file ?? "")} onChange={(v) => set("file", v)} />
@@ -192,6 +222,84 @@ export function FilesBody(props: { kind: string; fields: Fields; set: Put; setBo
       </div>
       <p className="hint">Its name, type, size, extension and SHA-256 - and the file again, renamed when asked.</p>
     </>
+  );
+}
+
+/** A file shared by link: for how long, how many downloads, and - instead of OpenDuct - a store that serves it. */
+function ShareBody(props: { fields: Fields; set: Put }) {
+  const { fields, set } = props;
+  const via = String(fields.via ?? "");
+  return (
+    <>
+      <Expr label="File" value={String(fields.file ?? "")} onChange={(v) => set("file", v)} />
+      <div className="row">
+        <Text label="For" value={String(fields.expires ?? "")} onChange={(v) => set("expires", v || undefined)} placeholder="1h (at most 7d)" />
+        {!via && (
+          <Text
+            label="Downloads"
+            value={fields.downloads === undefined ? "" : String(fields.downloads)}
+            onChange={(v) => set("downloads", /^\d+$/.test(v.trim()) ? Number(v.trim()) : undefined)}
+            placeholder="any until it expires"
+          />
+        )}
+      </div>
+      <div className="row">
+        <Text label="Name" value={String(fields.name ?? "")} onChange={(v) => set("name", v || undefined)} placeholder="the file's" />
+        <Text label="Type" value={String(fields.type ?? "")} onChange={(v) => set("type", v || undefined)} placeholder="the file's" />
+      </div>
+      <div className="row">
+        <Text
+          label="Through a store"
+          value={via}
+          onChange={(v) => {
+            set("via", v || undefined);
+            if (!v) set("path", undefined);
+          }}
+          placeholder="none: OpenDuct serves it"
+        />
+        {via && <Text label="Path" value={String(fields.path ?? "")} onChange={(v) => set("path", v || undefined)} placeholder="openduct-links/..." />}
+      </div>
+      <p className="hint">
+        Its result is the link (.url) and when it stops working (.expires_at): give it to a service that takes a file only by its
+        address. OpenDuct serves the file itself when its admin turned file links on; through a store (an S3, Azure Blob Storage or
+        Google Cloud Storage credential) the link is that store&apos;s.
+      </p>
+    </>
+  );
+}
+
+/** A shared file's link in a run's record: until when it works, and a way to revoke it. Not a store's (`via`). */
+export function SharedLink(props: { result: unknown }) {
+  const r = (props.result ?? {}) as Record<string, unknown>;
+  const [state, setState] = useState<"" | "revoking" | "revoked">("");
+  const [trouble, setTrouble] = useState("");
+  if (typeof r.id !== "string" || typeof r.expires_at !== "string" || "via" in r) return null;
+  const ends = new Date(r.expires_at);
+  const over = ends.getTime() <= Date.now();
+  return (
+    <p className="shared-link hint">
+      {state === "revoked" ? "Link revoked: it answers nothing now." : `Link ${over ? "expired" : "works until"} ${ends.toLocaleString()}.`}{" "}
+      {!over && state !== "revoked" && (
+        <button
+          className="link"
+          disabled={state === "revoking"}
+          onClick={() => {
+            setTrouble("");
+            setState("revoking");
+            api
+              .revokeLink(String(r.id))
+              .then(() => setState("revoked"))
+              .catch((e: Error) => {
+                setState("");
+                setTrouble(e.message);
+              });
+          }}
+        >
+          revoke
+        </button>
+      )}
+      {trouble && <span className="error-text"> {trouble}</span>}
+    </p>
   );
 }
 

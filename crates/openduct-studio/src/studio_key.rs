@@ -126,6 +126,10 @@ pub(crate) async fn check(model: &Model, vault: &Vault, file: Option<&Path>) -> 
                 created: Some(now()),
                 changed: None,
                 first_seen: None,
+                production: false,
+                owner: None,
+                people: Vec::new(),
+                workspaces: Vec::new(),
             };
             model.credentials.put(&key, &record).await?;
             tracing::info!(file = %file.display(), "credentials are sealed with the key from the studio key file");

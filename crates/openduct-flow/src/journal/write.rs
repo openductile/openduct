@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! A run's journal as the run writes it: each step's record handed over as it is made, the batch written when a step
-//! that acts outside ends (or when enough wait), one attempt's batches one after another.
+//! that acts outside ends (or when enough wait), one attempt's batches one after another. And where a stop finds the
+//! run ([`super::handover`]).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,6 +12,7 @@ use bytes::Bytes;
 use openduct_broker::client::{Outgoing, Shared};
 use serde_json::{Value as Json, json};
 
+use super::handover::{Handover, Next};
 use super::{BATCH_BYTES, BATCH_STEPS, Floors, MAX_KEPT, Origin};
 use crate::waits::Seal;
 
@@ -31,6 +33,10 @@ pub(crate) struct Progress {
     attempt: String,
     seal: Option<Arc<dyn Seal>>,
     floors: Arc<Floors>,
+    /// Its runner's runs, as a stop sees them.
+    handover: Arc<Handover>,
+    /// Whether it has stopped for good, at a stop: counted once.
+    stopped_here: std::sync::atomic::AtomicBool,
     open: std::sync::Mutex<Open>,
     writing: tokio::sync::Mutex<()>,
 }
@@ -55,6 +61,8 @@ struct Open {
     bytes: usize,
     /// Nothing more is written: the journal is full, or could not be written.
     stopped: bool,
+    /// The next batch is written even with no step in it: the run has begun ([`Progress::begin`]).
+    begun: bool,
 }
 
 impl Progress {
@@ -67,6 +75,7 @@ impl Progress {
         from: usize,
         floors: Arc<Floors>,
         seal: Option<Arc<dyn Seal>>,
+        handover: Arc<Handover>,
     ) -> Self {
         let run = format!("{partition}-{offset}");
         Self {
@@ -79,6 +88,8 @@ impl Progress {
             attempt: attempt_id(),
             seal,
             floors,
+            handover,
+            stopped_here: std::sync::atomic::AtomicBool::new(false),
             open: std::sync::Mutex::new(Open {
                 from,
                 stopped: partition >= super::MAX_PARTITIONS,
@@ -122,6 +133,34 @@ impl Progress {
             .is_ok_and(|o| o.pending.len() >= BATCH_STEPS || o.pending_bytes >= BATCH_BYTES)
     }
 
+    /// Writes that the run has begun - a batch with no step in it, before its first - for a run whose record's place
+    /// is committed before it runs (a scheduled time): what the next member to read its partition finds it by, should
+    /// it be cut short ([`crate::runner`]'s schedule). Nothing for a run that has written already.
+    pub(crate) async fn begin(&self) {
+        if let Ok(mut open) = self.open.lock() {
+            open.begun = open.from == 0 && open.pending.is_empty();
+        }
+        self.save().await;
+    }
+
+    /// A step about to start (`waited`: one a stop waits for, [`super::handover`]): taken, or the run stops here.
+    pub(crate) fn next_step(&self, waited: bool) -> Next {
+        self.handover.next(waited)
+    }
+
+    /// The run stops here for good, its runner stopping (its caller has written what it did): it goes on from here
+    /// where its record is run next. For a run whose journal does not hold it, this returns at once: the run goes on,
+    /// until it ends or its runner's time to stop is up.
+    pub(crate) async fn stop_here(&self) {
+        if self.open.lock().map_or(true, |o| o.stopped) {
+            return;
+        }
+        if !self.stopped_here.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            self.handover.stopped();
+        }
+        std::future::pending::<()>().await;
+    }
+
     /// Writes what waits, and waits until the broker holds it. A journal that cannot be written is written no more:
     /// the run goes on, and a crash repeats its steps from there.
     pub(crate) async fn save(&self) {
@@ -130,7 +169,9 @@ impl Progress {
             let Ok(mut open) = self.open.lock() else {
                 return;
             };
-            if open.stopped || (open.pending.is_empty() && open.drop.is_empty() && open.drop_given.is_empty())
+            let begun = std::mem::take(&mut open.begun);
+            if open.stopped
+                || (open.pending.is_empty() && open.drop.is_empty() && open.drop_given.is_empty() && !begun)
             {
                 return;
             }
@@ -183,13 +224,13 @@ impl Progress {
         }
     }
 
-    /// A batch as it is written: sealed when the installation keeps no values - and nothing at all when there is no
-    /// key to seal it with.
+    /// A batch as it is written: sealed when the installation keeps no values, or when it holds a file link's token
+    /// (never written as it is) - and nothing at all when there is no key to seal it with.
     fn batch(&self, steps: &[Json], drop: &[usize], drop_given: &[usize], from: usize) -> Option<Json> {
         let batch = json!({
             "attempt": self.attempt, "from": from, "steps": steps, "drop": drop, "drop_given": drop_given,
         });
-        if crate::keep_values::keeps() {
+        if crate::keep_values::keeps() && !crate::files::share::holds_token(&batch) {
             return Some(batch);
         }
         let seal = self.seal.as_ref()?;

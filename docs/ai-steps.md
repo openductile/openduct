@@ -21,8 +21,8 @@ list may price them apart ([what models cost](studio/cost.md)).
 | **Embed text** (`embed`) | Vectors, for search |
 
 Ask AI takes `prompt` (or `messages`), `system`, `files`, `fallback`, `response_format` (or `json`), `temperature`,
-`top_p`, `max_tokens` and `stop`, beside `credential` and `model`. Embed text takes `input`, and a `model` - the
-credential's embedding model when left out. Agents, memory, documents and computer use are steps of their own:
+`top_p`, `max_tokens` and `stop`, beside `credential` and `model`. Embed text takes `input`, a `model` - the
+credential's embedding model when left out - and `dimensions` ([embed text](#embed-text)). Agents, memory, documents and computer use are steps of their own:
 [AI agents](studio/ai-agents.md), [documents](studio/documents.md), [computer use](studio/computer-use.md).
 
 Beside their own settings, classify, sentiment, extract and summarise take the model's: `credential`, `model` (the
@@ -152,6 +152,83 @@ are; each label's steps run when it is the one.
 - Or `schema`: a JSON schema of your own in place of `fields` (lists of records, nested ones), checked as it is
   written.
 
+### Numbers and dates as written
+
+A model that reads `1.250,00` as 1.25, or `03/04/2026` the wrong way round, gives a number or a date that looks
+right. With `as_written: true` on a `number`, `integer` or `date` field, the model only copies the text as printed,
+and the step reads it.
+
+```yaml
+- name: invoice
+  extract:
+    credential: model
+    text: '{{ steps.page.text }}'
+    fields:
+      - { name: total, type: number, as_written: true }
+      - { name: issued, type: date, as_written: true }
+    # number_style: "1.234,56"   # or a language, as de-DE; without it, found from the text
+    # date_order: day_first      # or month_first; without it, found from the text
+# steps.invoice.json.total is 1250, steps.invoice.raw.total is "1.250,00"
+```
+
+- **How it is read:** in `number_style` and `date_order` when the step gives them; otherwise in those the text's
+  own numbers and dates show (the formulas `number_style` and `date_order`). When the
+  text does not settle it, a value is read only if it reads one way: `1.250,00` and `25/04/2026` do, `1.250` and
+  `03/04/2026` do not. A date written year first (`2026-04-03`) is taken as it is.
+- **The result:** `json` holds each value read (a date as `2026-04-03`); `raw` holds each as printed; `read_as`
+  says the style and order used and whether they came from the step or the text; `unread` lists each field that
+  could not be read for sure - `{field, raw, why}` - whose value in `json` is null. Nothing is guessed: send a
+  result with anything in `unread` to a person.
+- It is for each field to ask for: fields without it are read by the model, as before. With files and no `text`,
+  there is no text to find the style in: give `number_style` and `date_order`.
+
+### Where each value came from
+
+A model asked to read an invoice can invent a row so that the numbers add up, fill in an amount the page leaves
+blank, take the buyer for the supplier, or give an amount a thousand times too small. With `sources: true` each
+value carries the exact words it was read from, and the step itself looks for those words in the text.
+
+```yaml
+- name: invoice
+  extract:
+    credential: model
+    text: '{{ steps.page.text }}'
+    sources: true
+    unsupported: review        # review (the default), fail or keep
+    fields:
+      - supplier
+      - { name: total, type: number }
+      - { name: tax, type: number, derived: true }   # worked out, not printed: no quote expected
+# steps.invoice.sources.total: { quote: "Gesamt 1.487,50 EUR", line: 10, at: 188, found: true, matches: true }
+# steps.invoice.unsupported: []      steps.invoice.needs_review: false      steps.invoice.calculated: ["tax"]
+```
+
+- **What the model is asked:** beside its values, the shortest exact quote from the text for each one - for each
+  field, and for each field of each record in a list. The step adds this to what it asks; the fields or the schema
+  are written as before, and `json` is the values alone, as before.
+- **What the step checks,** for every value that is not null:
+  - the quote is in the text: `found`, with its `line` (the first is 1) and `at` (its place in characters, the
+    first 0). It is looked for as it is, then with each run of spaces and line breaks taken as one space. Nothing
+    looser: a near match would let invented words pass. A quote longer than 300 characters is not taken.
+  - the value is in the quote: `matches`. A number is among the numbers the quote writes, read the way the
+    document writes numbers (`number_style`, or found from the text: see above); a date is the quote's date, in
+    the document's order, or - the month written as a word - has its day and its year; a text is in the quote,
+    capitals and spaces aside; every item of a list is. A yes or no has nothing to compare: its quote must be found.
+- **`unsupported`** names each value that failed either check, as `total` or `lines[2].amount`; its entry in
+  `sources` says `why`. What that does is the step's `unsupported` setting: `review` - the step succeeds with
+  `needs_review: true`, for a route to a person; `fail` - the step fails, as an answer that misses its schema does,
+  so `on_error` takes it; `keep` - reported only.
+- **`calculated`** names the fields marked `derived: true` (in a schema of your own, `x-derived: true` on the
+  property): a tax worked out from a rate, a total the model added up. No quote is asked for them, so a sheet can
+  say "calculated, not on the document".
+- **With files:** the text of a PDF that has one, of a web page, a spreadsheet or a text file is read by the step
+  and the quotes are looked for in it, beside the step's `text` when it has one. A picture or a scanned PDF has no
+  text: give the text read from it elsewhere as `text` beside `files`; without it `found` is empty, not false, the
+  result says so in `sources_note`, and only `matches` is checked.
+- On an `ai` step with a `schema`, `sources: true` does the same, looking in the prompt and the files' text.
+- The quotes come from the text the model was already given: nothing more is sent anywhere, and `sources` is kept
+  or not kept as `json` is. Asking for quotes about doubles what the model writes, and so what its answer costs.
+
 ## Summarise
 
 ```yaml
@@ -171,6 +248,40 @@ longer input is cut into pieces at paragraph or sentence ends, each piece noted 
 again while they are too long for one piece, and the summary written from them. The result: `summary`, `pieces`, and
 `metrics.calls`; `usage` counts every call, `transcript` is the summary's own. An input of more than 40 pieces is
 refused, with what to change.
+
+## Embed text
+
+The embed step asks the credential's embedding model (its `embedding_model`, or the step's `model`) for the vector of
+a text - `embedding`, a list of numbers - or of a list of texts, `embeddings`, one for each in the same order; with
+`dimensions` (how many numbers each has), `usage` and `metrics`. A vector is kept in a data table's vector column and
+searched there by meaning ([search by meaning](studio/data-tables.md#search-by-meaning)), or kept in a vector
+database ([documents](studio/documents.md)).
+
+```yaml
+- name: vector
+  embed: { credential: model, input: '{{ value.text }}', dimensions: 512 }
+```
+
+**`dimensions`** asks for shorter vectors than the model's own (a whole number from 1 to 4,096; left out, the model's
+own length): fewer numbers to keep and compare, for a little less precision. It is sent as the OpenAI embeddings API's
+`dimensions`, which not every service or model takes. What each service's own pages said, read on 2026-12-13:
+
+- **OpenAI** takes it for text-embedding-3 and later models, whose own lengths are 1,536 (small) and 3,072 (large)
+  ([the API reference](https://developers.openai.com/api/reference/resources/embeddings/methods/create),
+  [the embeddings guide](https://developers.openai.com/api/docs/guides/embeddings)).
+- **OpenRouter** takes it ([its embeddings API](https://openrouter.ai/docs/api-reference/embeddings)), for the models
+  that do; its page does not say which.
+- **Ollama** lists it among the fields its OpenAI-compatible `/v1/embeddings` takes
+  ([its compatibility page](https://docs.ollama.com/api/openai-compatibility)).
+- **Google Gemini**'s OpenAI-compatible page shows no `dimensions`; its own API's word for it is
+  `output_dimensionality`, and its models give 3,072 numbers unless asked
+  ([OpenAI compatibility](https://ai.google.dev/gemini-api/docs/openai),
+  [embeddings](https://ai.google.dev/gemini-api/docs/embeddings)). Leave `dimensions` out with it.
+- **Mistral**'s mistral-embed gives 1,024 numbers ([its embeddings page](https://docs.mistral.ai/api/endpoint/embeddings)):
+  leave `dimensions` out.
+
+A data table's vector column takes only vectors of one length, so every vector kept in it, and every question
+searched with, is made with the same model and the same `dimensions`.
 
 ## Files: pictures, audio, video and documents
 
@@ -292,10 +403,62 @@ does not answers so, and the step fails with its words.
 - A recording, a picture and an audio file are a run's files: at most 10 MiB each, 20 made in a run.
 - A picture's description is at most 32,000 characters; a text read aloud at most 10,000 (split a longer one with
   Split text and speak each piece).
-- A test run shows each request - a recording by its size - and sends nothing. `transcribe` gives stand-in words and
-  `speak` a stand-in file (a few words, not sound), so the steps after them are tried too.
-- Video is not made: OpenAI's Videos API was shut down on 2026-09-24, and Gemini's video models are not offered
-  through its OpenAI-compatible API.
+- A test run shows each request - a recording by its size - and sends nothing. `transcribe` gives stand-in words,
+  `speak` a stand-in file (a few words, not sound) and `make_image` a stand-in picture for each one asked for (one
+  transparent dot, named as a real run names it), so the steps after them are tried too.
+- A video is made by its own step, which waits for it: [make a video](#make-a-video).
+
+## Make a video
+
+`make_video` asks a model for a video - from a description, a picture to start from, or both, and a picture to end
+on - and gives it as a file of the run. It takes an `ai` credential of a service whose own API documents making
+videos, and goes to it the way that service's documentation says (read 2026-12-13):
+
+```yaml
+- name: clip
+  make_video:
+    credential: gemini
+    model: gemini-omni-1.2-flash
+    prompt: 'A slow turn of {{ value.product }} on a stand, soft studio light, no text on screen'
+    image: '{{ steps.photo.file }}'    # optional: a picture of the run, the first frame
+    last_image: '{{ steps.back.file }}' # optional: the last frame (Gemini: with image)
+    aspect_ratio: '9:16'               # optional, as the service names them
+    resolution: 1080p                  # optional
+    duration: 8                        # optional: seconds
+    name: jacket                       # the file: jacket.mp4
+    timeout: 20m                       # optional: how long to wait for it (10m unless it says; 1h at most)
+```
+
+| Service | Models (each service's page, 2026-12-13) | Settings it takes |
+|---|---|---|
+| Google Gemini | Gemini Omni Flash, `gemini-omni-1.2-flash`, through the Gemini API's Interactions API | `aspect_ratio` 16:9 or 9:16; `resolution` 360p, 720p, 1080p or 4k; `duration` 3 to 15 seconds (3 to 10 with a last frame); pictures PNG, JPEG, WebP, HEIC or HEIF; always with sound |
+| xAI | Grok Imagine: `grok-imagine-video-1.5`, `grok-imagine-video-1.5-lite`, `grok-imagine-video` | `aspect_ratio` 1:1, 16:9, 9:16, 4:3, 3:4, 3:2, 2:3, 21:9 or 5:2; `resolution` 480p, 720p or 1080p; `duration` 1 to 15 seconds; pictures PNG, JPEG or WebP; `audio: false` for a silent video |
+
+Its result: `file`, the video (its type known from its bytes), `id` (the service's job), `status` (`done`), `model`,
+and `usage` and `duration` when the service gives them. A setting the service does not take is refused as the
+workflow is read or before anything is sent, saying what it takes; neither service takes a `negative_prompt` - say
+what to leave out in the description itself. Any other service is refused before anything is sent, saying which
+services make videos: OpenAI's Videos API was shut down on 2026-09-24, Veo's previews in the Gemini API were shut
+down on 2026-10-22 for Gemini Omni Flash, and the others document no video in an API this step uses. Veo, Runway's
+models and many more are reached through the [Runway](../apps/runway/README.md),
+[Replicate](../apps/replicate/README.md) and [fal](../apps/fal/README.md) apps.
+
+**Waiting for it.** A video takes a minute or several. The step asks for it, then checks the job every 5 seconds - as
+both services' own examples do - until it is made, fails (the step fails with the service's words), or `timeout`
+passes; then the job is cancelled where the service has a way to (Gemini; xAI documents none, and the step says the
+video may still be made and charged). A workflow's own run checks in the step for its first 30 seconds, then waits on
+the log - not in memory, its worker free for other runs - and is taken up again every 30 seconds for one check; the
+job's id is kept with the run, so a restart checks the same job rather than asking for, and paying for, another. A run
+that cannot wait on the log - a step in a parallel step's branch, a workflow run as an agent's tool, one run by hand in
+the editor, a workflow started by a topic without `may_wait` - checks in the step, for at most 10 minutes. The step is not retried unless it says so: each try would ask for, and pay
+for, another video.
+
+- A video is a run's file: at most 10 MiB. Gemini gives its video in its answer as Base64, so one larger than about
+  7.5 MB is refused, saying so: ask for a lower resolution or a shorter video. xAI's video is read from the temporary
+  address xAI gives, at once.
+- A picture to start or end on is a run's file of a type the service takes, sent with the request as Base64.
+- Preview and a test run do not ask for a video (each would be paid for): they show the request, and give a stand-in
+  file, `<name>.mp4`, so the steps after are tried too.
 
 ## What is masked before a model is asked
 

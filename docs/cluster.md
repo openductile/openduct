@@ -96,7 +96,8 @@ openduct start \
 - **Schedules run once:** every node queues each scheduled time, to the same partition and naming the time; the
   one node reading that partition claims each time (commits past it) before it runs it, so each time runs once -
   also when that node is lost and another takes the partition over. A schedule goes on while any node is up. A
-  time whose run was cut short by its node's loss is not run again.
+  time whose run was cut short by its node's loss goes on from its journal on the node that takes the partition
+  over; one whose journal cannot be used is not run again.
 
 ## When a copy is lost
 

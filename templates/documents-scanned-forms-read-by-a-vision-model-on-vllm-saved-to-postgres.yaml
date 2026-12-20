@@ -1,0 +1,102 @@
+format: 2
+name: Scanned forms read by a vision model on your own vLLM server, checked and saved to PostgreSQL
+description: >-
+  Drop a scanned form - a photo or a scan as PNG or JPEG - into a folder, and a vision model served by vLLM on your
+  own GPU reads the named fields from it: name, date, amount and reference. The answer is held to a fixed shape, so
+  it always comes back as data. Each form is then checked - every needed field is there, the date is a date, the
+  amount a number - and saved as a row in PostgreSQL, marked ready or to look at, with what is missing; the scan
+  moves to a Done folder. The scan goes only to your own vLLM server: no outside service sees it. Needs: OpenDuct
+  started with --files-root forms=<the folder> (with In and Done inside), a vLLM credential called vllm, and a
+  PostgreSQL credential called forms_db with a table scanned_forms (file text, name text, form_date text, amount
+  numeric, reference text, ready boolean, missing text, read_at timestamptz).
+category: Documents
+trigger:
+  storage:
+    root: forms
+    folder: In
+    pattern: "*.png, *.jpg, *.jpeg"
+    every: 2m
+# What a test runs on: a new scan as the trigger gives it.
+sample:
+  name: claim-form-0412.png
+  path: In/claim-form-0412.png
+  kind: file
+  size: 348211
+  modified: "2026-12-18T09:40:00Z"
+  change: new
+steps:
+  - name: settings
+    set:
+      # Change this to your own: the vision model, as your vLLM server names it.
+      model: '{{ "Qwen/Qwen2.5-VL-7B-Instruct" }}'
+  - name: scan
+    storage: { action: read, root: forms, path: "{{ value.path }}" }
+  - name: picture
+    extract_file: { file: "{{ steps.scan }}", format: base64 }
+  - name: read
+    vllm:
+      action: chat
+      credential: vllm
+      model: "{{ steps.settings.model }}"
+      messages:
+        - role: system
+          content: >-
+            You read scanned forms. Give each field exactly as the form shows it; the date as YYYY-MM-DD and the
+            amount as a number without a currency sign. Leave a field empty when the form does not show it or you
+            cannot read it - never guess.
+        - role: user
+          content:
+            - { type: text, text: "Read the name, date, amount and reference from this form." }
+            - type: image_url
+              image_url: { url: 'data:{{ If(EndsWith(Lower(value.name), ".png"), "image/png", "image/jpeg") }};base64,{{ steps.picture.base64 }}' }
+      max_tokens: 300
+      temperature: 0
+      structured_outputs:
+        json:
+          type: object
+          properties:
+            name: { type: string }
+            date: { type: string }
+            amount: { type: string }
+            reference: { type: string }
+          required: [name, date, amount, reference]
+    retry: { attempts: 3, wait: 30s }
+  # The answer as data; one that is not JSON after all is an empty form, to look at.
+  - name: form
+    javascript: |
+      let fields = {};
+      try { fields = JSON.parse((((steps.read.choices || [])[0] || {}).message || {}).content || "{}"); } catch (e) { fields = {}; }
+      const text = (v) => (v === null || v === undefined ? "" : String(v).trim());
+      return { fields: { name: text(fields.name), date: text(fields.date), amount: text(fields.amount).replace(/[^0-9.,-]/g, "").replace(/,(\d{2})$/, ".$1").replace(/,/g, ""), reference: text(fields.reference) } };
+  - name: checked
+    set:
+      complete: '{{ With({ fields: steps.form.fields }, all(["name", "date", "amount"], f -> not is_empty(get(fields, f)))) }}'
+      date_ok: '{{ regex_match(steps.form.fields.date, "^\d{4}-\d{2}-\d{2}$") }}'
+      amount_ok: '{{ regex_match(steps.form.fields.amount, "^-?\d+([.]\d+)?$") }}'
+      missing: '{{ Concat(Filter(["name", "date", "amount", "reference"], IsBlank(Column(steps.form.fields, Value))), Value, ", ") }}'
+  - name: verdict
+    set:
+      ready: "{{ And(steps.checked.complete, steps.checked.date_ok, steps.checked.amount_ok) }}"
+  - name: saved
+    postgres:
+      credential: forms_db
+      sql: >-
+        INSERT INTO scanned_forms (file, name, form_date, amount, reference, ready, missing, read_at)
+        VALUES (:file, :name, :form_date, CAST(NULLIF(:amount, '') AS numeric), :reference, :ready, :missing, now())
+      params:
+        file: "{{ value.name }}"
+        name: "{{ steps.form.fields.name }}"
+        form_date: "{{ steps.form.fields.date }}"
+        amount: '{{ If(steps.checked.amount_ok, steps.form.fields.amount, "") }}'
+        reference: "{{ steps.form.fields.reference }}"
+        ready: "{{ steps.verdict.ready }}"
+        missing: "{{ steps.checked.missing }}"
+    retry: { attempts: 3, wait: 15s }
+  - name: filed
+    storage:
+      action: move
+      root: forms
+      path: "{{ value.path }}"
+      to: '{{ "Done/" & value.name }}'
+      overwrite: true
+    retry: { attempts: 3, wait: 15s }

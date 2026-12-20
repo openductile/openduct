@@ -1,10 +1,12 @@
 # syntax=docker/dockerfile:1
 # OpenDuct's container image: the broker and, beside it, the studio - built from this repository, run as an
-# unprivileged user with its data in /data.
+# unprivileged user with everything it keeps in its workspace, /opt/openduct/workspace (docs/workspace.md).
 #
 #   docker build -t openduct:local .
 #   docker run -p 127.0.0.1:5480:5480 -p 127.0.0.1:9092:9092 -e OPENDUCT_ADVERTISE=localhost:9092 \
-#     -e OPENDUCT_ALLOW_INSECURE=true -v openduct-data:/data openduct:local
+#     -e OPENDUCT_ALLOW_INSECURE=true -v openduct-workspace:/opt/openduct/workspace openduct:local
+#
+# An installation an earlier image kept in a volume at /data is used where it is: mount it there as before.
 #
 # That is for a laptop: both ports are published on this machine only, and the broker's has no TLS or sign-in. Then
 # open http://localhost:5480. The first account needs the setup token the container wrote to its output
@@ -45,17 +47,17 @@ FROM debian:bookworm-slim AS slim
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
-    && useradd --system --uid 10001 --home-dir /data openduct \
-    && mkdir /data && chown openduct /data
+    && useradd --system --uid 10001 --home-dir /opt/openduct openduct \
+    && install -d -o openduct -m 0700 /opt/openduct /opt/openduct/workspace \
+    && install -d -o openduct -m 0700 /data
 COPY --from=build /openduct /openduct-python /usr/local/bin/
 # OpenDuct's licence and notices; what Python steps' program is made of, and the licences that come with it.
 COPY LICENSE NOTICE /usr/share/doc/openduct/
 COPY licenses/openduct-python/ /usr/share/doc/openduct-python/
 USER openduct
 ENV OPENDUCT_LISTEN=0.0.0.0:9092 \
-    OPENDUCT_STUDIO_LISTEN=0.0.0.0:5480 \
-    OPENDUCT_DATA_DIR=/data
-VOLUME /data
+    OPENDUCT_STUDIO_LISTEN=0.0.0.0:5480
+VOLUME /opt/openduct/workspace
 # 9092: Kafka clients; 9093: the other brokers of a cluster; 5480: the studio, and webhooks.
 EXPOSE 9092 9093 5480
 HEALTHCHECK --interval=10s --timeout=3s CMD ["openduct", "health", "--bootstrap", "127.0.0.1:9092"]
@@ -64,7 +66,7 @@ CMD ["start"]
 
 # The image as built by default: the above, with Python 3 (and venv) and Node.js (and npm) for code steps with
 # `runtime: python` or `runtime: node` and the packages they name - each set in an environment of its own, under
-# /data/packages. About 180 MB more; `docker build --target slim` leaves them out.
+# the workspace's data/packages. About 180 MB more; `docker build --target slim` leaves them out.
 FROM slim
 USER root
 RUN apt-get update \

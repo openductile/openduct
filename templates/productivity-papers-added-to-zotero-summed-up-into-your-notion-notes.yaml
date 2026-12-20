@@ -1,0 +1,78 @@
+format: 2
+name: Papers you add to Zotero summed up into your notes in Notion
+description: >-
+  Save a paper to Zotero as you always do, and within the hour it has a page in your Notion reading database: the
+  title, the authors' last names, the year and the DOI, each in its own column, and under them three lines an AI
+  agent writes from the abstract - the question the paper asks, the method, and the finding. A paper without an
+  abstract still gets its page, marked as not summed up. So your notes fill themselves as you read, and you can
+  find a paper again by what it found. Only the title and the abstract go to the model. Needs: a Zotero credential
+  called zotero, a Notion credential called notion (a database shared with it, with the columns Name, Authors,
+  Year, DOI as a link, and Zotero key), and an AI credential called model.
+category: Productivity
+trigger:
+  schedule: { every: 1h }
+# What a test runs on: the time the schedule was due.
+sample:
+  scheduled_at: "2026-12-18T10:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change this to your own: the Notion database's id (the long code in its link).
+      database: '{{ "2c5f8a1b9d3e4f60a7b8c9d0e1f2a3b4" }}'
+  - name: latest
+    zotero:
+      action: list_items
+      credential: zotero
+      sort: dateAdded
+      direction: desc
+      limit: 25
+    retry: { attempts: 3, wait: 30s }
+  # References only: a PDF or a note attached to one is not a paper of its own.
+  - name: fresh
+    only_new:
+      items: '{{ Filter(If(IsTable(steps.latest), steps.latest, []), And(Not(IsBlank(data.title)), Not(data.itemType in ["attachment", "note", "annotation"]))) }}'
+      key: "{{ item.key }}"
+  - name: each
+    for_each:
+      items: "{{ If(IsTable(steps.fresh), steps.fresh, []) }}"
+      steps:
+        # The reference, in the shape the notes take.
+        - name: reference
+          set:
+            is: >-
+              {{ {title: item.data.title, authors: join(map(Coalesce(item.data.creators, []), c -> Coalesce(c.lastName, c.name, "")), ", "),
+              year: Coalesce(regex_extract(coalesce(item.data.date, ""), "\d{4}"), ""), doi: coalesce(item.data.DOI, "")} }}
+            abstract: '{{ Trim(Coalesce(item.data.abstractNote, "")) }}'
+        - name: summary
+          if:
+            when: "{{ Len(steps.reference.abstract) > 80 }}"
+            then:
+              - name: written
+                ai:
+                  credential: model
+                  system: >-
+                    You are given a paper's title and abstract. Write exactly three lines, each one sentence:
+                    "Question: ...", "Method: ...", "Finding: ...". Use only what the abstract says, in plain words.
+                  prompt: '{{ steps.reference.is.title & Char(10) & Char(10) & Left(steps.reference.abstract, 6000) }}'
+                  temperature: 0
+                  max_tokens: 250
+                retry: { attempts: 2, wait: 20s }
+                on_error: continue
+        - name: lines
+          set:
+            list: >-
+              {{ Filter(Split(Coalesce(steps.written.text, "Not summed up: the reference has no abstract."), Char(10)), Not(IsBlank(Trim(Value)))) }}
+        - name: page
+          notion:
+            action: add_page
+            credential: notion
+            database_id: "{{ steps.settings.database }}"
+            properties: >-
+              {{ { Name: { title: [{ text: { content: Left(steps.reference.is.title, 1900) } }] },
+              Authors: { rich_text: [{ text: { content: Left(steps.reference.is.authors, 1900) } }] },
+              Year: { rich_text: [{ text: { content: steps.reference.is.year } }] },
+              DOI: { url: If(IsBlank(steps.reference.is.doi), Blank(), "https://doi.org/" & steps.reference.is.doi) },
+              'Zotero key': { rich_text: [{ text: { content: item.key } }] } } }}
+            content: >-
+              {{ ForAll(steps.lines.list As line, { object: "block", type: "paragraph", paragraph: { rich_text: [{ type: "text", text: { content: Left(Trim(line), 1900) } }] } }) }}
+          retry: { attempts: 3, wait: 30s }

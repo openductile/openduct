@@ -1,7 +1,7 @@
 // Copyright 2026 Ductile AI, Inc
 // SPDX-License-Identifier: Apache-2.0
 
-//! Reading the data steps of [`crate::data`]: `jwt`, `markdown`, `compare`, `only_new`.
+//! Reading the data steps of [`crate::data`]: `jwt`, `markdown`, `compare`, `only_new`, `match`.
 
 use std::time::Duration;
 
@@ -12,9 +12,18 @@ use crate::data::jwt::{ALGORITHMS, Algorithm, JwtAction, MAX_LEEWAY};
 use crate::data::markdown::RawHtml;
 use crate::data::{CompareStep, DataStep, JwtStep, Keep, MarkdownStep, OnlyNewStep};
 
+mod compare; // its rules and against: last_time
+mod invoice; // the invoice_check step
+mod matching; // the match step
+mod price; // the price step
+
 /// How many keys an only_new step remembers unless it says, and the most it may.
 const REMEMBER: usize = 1_000;
 const MOST_REMEMBERED: usize = 10_000;
+/// The shortest and the longest an only_new step's `forget_after` may be: its times are kept to the minute, and ten
+/// years is past any real wish to hear of an item again (a longer one is more likely a slip of the keyboard).
+const LEAST_FORGET_AFTER: Duration = Duration::from_secs(60);
+const MOST_FORGET_AFTER: Duration = Duration::from_secs(3_650 * 86_400);
 
 /// The most fields a compare step names, to compare or to leave out.
 const MAX_NAMED: usize = 200;
@@ -53,8 +62,27 @@ impl Reader {
         let step = match kind {
             "jwt" => DataStep::Jwt(Box::new(self.jwt(s, at)?)),
             "markdown" => DataStep::Markdown(self.markdown(s, at)?),
-            "compare" => DataStep::Compare(Box::new(self.compare(s, at)?)),
+            "compare" => DataStep::Compare(Box::new(self.compare(s, name, at)?)),
             "only_new" => DataStep::OnlyNew(Box::new(self.only_new(s, name, at)?)),
+            "match" => DataStep::Match(Box::new(self.matching(s, at)?)),
+            "invoice_check" => DataStep::InvoiceCheck(Box::new(self.invoice_check(s, at)?)),
+            "price" => DataStep::Price(Box::new(self.price_step(s, at)?)),
+            "email_check" => {
+                only(s, at, &["addresses", "mail_servers"])?;
+                let addresses = s
+                    .get("addresses")
+                    .filter(|v| !v.is_null())
+                    .ok_or_else(|| format!("{at}.addresses: an address, or a list of them"))?;
+                let mail_servers = match s.get("mail_servers") {
+                    None | Some(Json::Null) => true,
+                    Some(Json::Bool(b)) => *b,
+                    Some(_) => return Err(format!("{at}.mail_servers: true or false")),
+                };
+                DataStep::EmailCheck(Box::new(crate::data::email_check::EmailCheckStep {
+                    addresses: self.tree(addresses, &format!("{at}.addresses"))?,
+                    mail_servers,
+                }))
+            }
             other => return Err(format!("{at}: {other} is not a data step")),
         };
         Ok(Kind::Data(Box::new(step)))
@@ -69,7 +97,11 @@ impl Reader {
         if clear {
             only(s, at, &["clear", "history"])?;
         } else {
-            only(s, at, &["items", "key", "keep", "remember", "history"])?;
+            only(
+                s,
+                at,
+                &["items", "key", "keep", "remember", "forget_after", "history"],
+            )?;
         }
         let history = match text(s.get("history")) {
             None => name.to_owned(),
@@ -102,10 +134,30 @@ impl Reader {
                 .filter(|n| (1..=MOST_REMEMBERED).contains(n))
                 .ok_or_else(|| format!("{at}.remember: how many keys are kept, 1 to {MOST_REMEMBERED}"))?,
         };
+        let forget_after = match s.get("forget_after").filter(|v| !v.is_null()) {
+            None => None,
+            Some(v) => Some(
+                text(Some(v))
+                    .and_then(duration)
+                    .filter(|d| (LEAST_FORGET_AFTER..=MOST_FORGET_AFTER).contains(d))
+                    .ok_or_else(|| {
+                        format!(
+                            "{at}.forget_after: how long after it was last seen a key is forgotten, as 12h or 30d \
+                             (1m to 3650d)"
+                        )
+                    })?,
+            ),
+        };
+        let kept = if keep == Keep::Higher { "higher" } else { "later" };
         if keep != Keep::New && s.contains_key("remember") {
             return Err(format!(
-                "{at}.remember: keep: {} remembers only the highest key",
-                if keep == Keep::Higher { "higher" } else { "later" }
+                "{at}.remember: keep: {kept} remembers only the highest key"
+            ));
+        }
+        // The highest key is what the next run compares with: forgotten, every item of the next list would pass.
+        if keep != Keep::New && forget_after.is_some() {
+            return Err(format!(
+                "{at}.forget_after: keep: {kept} remembers only the highest key, and never forgets it"
             ));
         }
         let template = |n: &str| {
@@ -126,13 +178,32 @@ impl Reader {
             key,
             keep,
             remember,
+            forget_after,
             history,
             clear,
         })
     }
 
-    fn compare(&self, s: &Map<String, Json>, at: &str) -> Result<CompareStep, String> {
-        only(s, at, &["a", "b", "on", "fields", "ignore", "loosely"])?;
+    fn compare(&self, s: &Map<String, Json>, name: &str, at: &str) -> Result<CompareStep, String> {
+        only(
+            s,
+            at,
+            &[
+                "a",
+                "b",
+                "on",
+                "fields",
+                "ignore",
+                "loosely",
+                "rules",
+                "against",
+                "keep",
+                "gone_after",
+                "failed",
+                "report_first",
+            ],
+        )?;
+        let last_time = self.last_time(s, name, at)?;
         let list = |name: &str| {
             s.get(name)
                 .ok_or_else(|| format!("{at}.{name}: a list of records, as {{{{ steps.crm.rows }}}}"))
@@ -164,12 +235,28 @@ impl Reader {
                 "{at}.fields: at least one field, or none named to compare them all"
             ));
         }
+        let on = super::merge::fields_on(s.get("on"), at)?;
+        // Against last time both lists are this one's: a field matches itself.
+        if last_time.is_some() && on.iter().any(|(x, y)| x != y) {
+            return Err(format!(
+                "{at}.on: the fields that tell items apart, as site or [site, page]: against last time the list is \
+                 compared with itself"
+            ));
+        }
+        let ignore = names("ignore")?.unwrap_or_default();
+        compare::ignored_problem(&ignore, at)?;
         Ok(CompareStep {
             a: list("a")?,
-            b: list("b")?,
-            on: super::merge::fields_on(s.get("on"), at)?,
+            b: if last_time.is_some() {
+                None
+            } else {
+                Some(list("b")?)
+            },
+            on,
             fields,
-            ignore: names("ignore")?.unwrap_or_default(),
+            ignore,
+            rules: compare::rules(s.get("rules"), at)?,
+            last_time: last_time.map(Box::new),
             loosely: match s.get("loosely") {
                 None => false,
                 Some(Json::Bool(b)) => *b,

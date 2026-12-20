@@ -1,0 +1,128 @@
+format: 2
+name: Last week's numbers told by an AI presenter in a one-minute video, shared in Slack
+description: >-
+  Every Monday morning last week's figures are read from the Google Sheet you already keep - sales, orders, new
+  customers and refunds, one row a week - and set beside the week before. A model writes a one-minute spoken update
+  for the team: what went up, what went down, one thing to watch this week, in plain words and with the numbers said
+  as people say them. A HeyGen avatar - a stock presenter, or your own digital twin - speaks it on video, and the clip
+  is shared in your team's Slack channel with the figures under it, so the update gets watched instead of skimmed.
+  A week missing from the sheet makes no video. Only the weekly totals go to the model and to HeyGen: no names,
+  customers or e-mails. Needs: a Google Sheets credential called sheets, an AI credential called model, a HeyGen
+  credential called heygen (an API key; videos use API credits), and a Slack credential called slack. The sheet's
+  columns, from A: Week (its Monday, such as 2026-12-07), Sales, Orders, New customers, Refunds.
+category: AI
+trigger:
+  schedule: { every: week, on: [monday], at: "07:30", timezone: Europe/London }
+sample:
+  scheduled_at: "2026-12-14T07:30:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the sheet and its range, your currency, the HeyGen avatar and voice (List avatars
+      # and List voices give their ids; the voice may stay empty for the avatar's own), and the Slack channel's id.
+      spreadsheet_id: '{{ "1AbCdEfWeeklyNumbers0000000000000000000000000" }}'
+      range: '{{ "Weekly!A1:E400" }}'
+      currency: '{{ "pounds" }}'
+      avatar_id: '{{ "Daisy-inskirt-20220818" }}'
+      voice_id: '{{ "" }}'
+      channel: '{{ "C0123TEAM" }}'
+  - name: sheet
+    google_sheets:
+      action: read_rows
+      credential: sheets
+      spreadsheet_id: "{{ steps.settings.spreadsheet_id }}"
+      range: "{{ steps.settings.range }}"
+      render: UNFORMATTED_VALUE
+    retry: { attempts: 3, wait: 30s }
+  # Last week is the one whose Monday was seven days before this one; the week before it, fourteen.
+  - name: weeks
+    set:
+      last_monday: '{{ format_time(add_time(Now(), -7 - Mod(weekday(Now(), "Europe/London") + 5, 7), "days"), "%Y-%m-%d", "Europe/London") }}'
+      before_monday: '{{ format_time(add_time(Now(), -14 - Mod(weekday(Now(), "Europe/London") + 5, 7), "days"), "%Y-%m-%d", "Europe/London") }}'
+  - name: rows
+    javascript: |
+      const sheet = Array.isArray(steps.sheet) ? steps.sheet : [];
+      const day = v => typeof v === "number"
+        ? new Date(Date.UTC(1899, 11, 30) + Math.floor(v) * 86400000).toISOString().slice(0, 10)
+        : String(v ?? "").trim().slice(0, 10);
+      const num = v => { const n = Number(String(v ?? "").replace(/[^0-9.\-]/g, "")); return Number.isFinite(n) ? n : 0; };
+      const find = monday => {
+        const r = sheet.find(r => day(r[0]) === monday);
+        return r ? { week: monday, sales: num(r[1]), orders: num(r[2]), new_customers: num(r[3]), refunds: num(r[4]) } : null;
+      };
+      return { last: find(steps.weeks.last_monday), before: find(steps.weeks.before_monday) };
+  - where: "{{ Not(IsBlank(steps.rows.last)) }}"
+  - name: figures
+    set:
+      text: >-
+        {{ With({l: steps.rows.last, b: steps.rows.before},
+             "Week of " & l.week & ": sales " & l.sales & " " & steps.settings.currency & ", " & l.orders & " orders, " &
+             l.new_customers & " new customers, refunds " & l.refunds & " " & steps.settings.currency & "." &
+             If(IsBlank(b), " No figures for the week before.",
+               " The week before: sales " & b.sales & ", " & b.orders & " orders, " & b.new_customers & " new customers, refunds " & b.refunds & ".")) }}
+  - name: script
+    ai:
+      credential: model
+      system: >-
+        You write a one-minute spoken update on a small business's week, for its team, to be read aloud by a presenter
+        on video. About 130 words. Start with the week's headline, then what went up and what went down against the
+        week before, then one thing to watch this week. Warm, plain and short sentences; say numbers as people say
+        them (twelve thousand four hundred pounds, about fifteen percent more). No lists, headings, symbols or
+        greetings to anyone by name. Use only the figures given.
+      prompt: "{{ steps.figures.text }}"
+      schema:
+        type: object
+        properties:
+          title: { type: string, maxLength: 70 }
+          script: { type: string, maxLength: 1400 }
+        required: [title, script]
+      max_tokens: 600
+    retry: { attempts: 2, wait: 30s }
+  - name: words
+    set:
+      title: '{{ If(steps.script.json.title <> Blank(), steps.script.json.title, "Our week of " & steps.rows.last.week) }}'
+      script: '{{ If(steps.script.json.script <> Blank(), steps.script.json.script, steps.script.text) }}'
+  - name: make
+    heygen:
+      action: create_video
+      credential: heygen
+      avatar_id: "{{ steps.settings.avatar_id }}"
+      voice_id: '{{ If(IsBlank(steps.settings.voice_id), Blank(), steps.settings.voice_id) }}'
+      title: "{{ steps.words.title }}"
+      script: "{{ Left(steps.words.script, 1400) }}"
+      aspect_ratio: "16:9"
+      # HeyGen calls this one-time address when the video is done; the video is then read back from HeyGen.
+      callback_url: "{{ links.ready }}"
+    retry: { attempts: 3, wait: 30s }
+  - name: ready
+    wait: { webhook: true, timeout: 2h, on_timeout: continue }
+  - name: made
+    heygen: { action: get_video, credential: heygen, video_id: "{{ steps.make.video_id }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: shared
+    if:
+      when: '{{ And(steps.made.status = "completed", Not(IsBlank(steps.made.video_url))) }}'
+      then:
+        - name: download
+          http: { url: "{{ steps.made.video_url }}", response: file, timeout: 2m, fail_on_status: true, sample: "a presenter video" }
+          retry: { attempts: 3, wait: 30s }
+        - name: post
+          slack:
+            action: upload_file
+            credential: slack
+            channel: "{{ steps.settings.channel }}"
+            file: "{{ steps.download.body }}"
+            filename: '{{ "week-" & steps.rows.last.week & ".mp4" }}'
+            title: "{{ steps.words.title }}"
+            comment: '{{ "Last week in a minute. The figures: " & steps.figures.text }}'
+          retry: { attempts: 3, wait: 30s }
+      else:
+        - name: post_text
+          slack:
+            action: send
+            credential: slack
+            channel: "{{ steps.settings.channel }}"
+            text: >-
+              {{ "This week's video could not be made (" & Coalesce(steps.made.status, "no answer from HeyGen") & "), so here is the update in words:" &
+                 Char(10) & Char(10) & steps.words.script & Char(10) & Char(10) & "The figures: " & steps.figures.text }}
+          retry: { attempts: 3, wait: 30s }

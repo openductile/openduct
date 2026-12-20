@@ -23,6 +23,8 @@ sign_in:
         - offline_access
         - ChannelMessage.Send
         - ChatMessage.Send
+        - ChannelMessage.ReadWrite
+        - Chat.ReadWrite
         - ChannelMessage.Read.All
         - Chat.Read
         - Team.ReadBasic.All
@@ -41,7 +43,7 @@ actions:
     inputs:
       - { name: text, label: The message, required: true }
       - { name: team_id, label: "The team's id", description: "Signed in only" }
-      - { name: channel_id, label: "The channel's id", description: "Signed in only" }
+      - { name: channel_id, label: "The channel's id", description: "Signed in only", recipient: chat }
     send:
       body: { content: "{{ input.text }}" }
     result: "{'sent': true, 'answer': value}"
@@ -57,7 +59,7 @@ actions:
     path: "/teams/{{ input.team_id }}/channels/{{ input.channel_id }}/messages"
     inputs:
       - { name: team_id, label: "The team's id (from List teams)", required: true }
-      - { name: channel_id, label: "The channel's id (from List channels)", required: true }
+      - { name: channel_id, label: "The channel's id (from List channels)", required: true, recipient: chat }
       - { name: text, label: The message, required: true }
       - { name: format, label: "text (the default) or html" }
       - { name: subject, label: "A subject, shown above it" }
@@ -72,7 +74,7 @@ actions:
     method: POST
     path: "/chats/{{ input.chat_id }}/messages"
     inputs:
-      - { name: chat_id, label: "The chat's id", required: true }
+      - { name: chat_id, label: "The chat's id", required: true, recipient: chat }
       - { name: text, label: The message, required: true }
       - { name: format, label: "text (the default) or html" }
     send:
@@ -86,7 +88,7 @@ actions:
     path: "/teams/{{ input.team_id }}/channels/{{ input.channel_id }}/messages/{{ input.message_id }}/replies"
     inputs:
       - { name: team_id, label: "The team's id", required: true }
-      - { name: channel_id, label: "The channel's id", required: true }
+      - { name: channel_id, label: "The channel's id", required: true, recipient: chat }
       - { name: message_id, label: "The id of the message it answers (the thread's first)", required: true }
       - { name: text, label: The reply, required: true }
       - { name: format, label: "text (the default) or html" }
@@ -104,8 +106,8 @@ actions:
     inputs:
       - { name: card, label: "The card (its JSON)", required: true, kind: record }
       - { name: team_id, label: "The team's id (for a channel)" }
-      - { name: channel_id, label: "The channel's id (for a channel)" }
-      - { name: chat_id, label: "The chat's id (for a chat)" }
+      - { name: channel_id, label: "The channel's id (for a channel)", recipient: chat }
+      - { name: chat_id, label: "The chat's id (for a chat)", recipient: chat }
       - { name: text, label: "Text shown above the card" }
     send:
       body:
@@ -114,6 +116,28 @@ actions:
       # Graph takes the card as text: its JSON, written out.
       attachments: [{ id: card, contentType: application/vnd.microsoft.card.adaptive, content: '{{ input.card & "" }}' }]
     output: { id: text, createdDateTime: text, attachments: list }
+  update_card:
+    label: Update an Adaptive Card
+    description: >-
+      A card the signed-in person posted, changed - its buttons taken away once they were answered, say - in a channel
+      or, when chat_id is given, in a chat.
+    write: true
+    method: PATCH
+    path: '{{ If(And(And(Not(IsMissing(input.chat_id)), (input.chat_id <> Blank())), (input.chat_id <> "")), If(IsBlank(input.chat_id), Blank(), (("/chats/" & input.chat_id) & "/messages/") & input.message_id), If(Or(IsBlank(input.team_id), IsBlank(input.channel_id)), Blank(), (((("/teams/" & input.team_id) & "/channels/") & input.channel_id) & "/messages/") & input.message_id)) }}'
+    inputs:
+      - { name: message_id, label: "The card's message id (what posting it gave)", required: true }
+      - { name: card, label: "The new card (its JSON)", required: true, kind: record }
+      - { name: team_id, label: "The team's id (for a channel)" }
+      - { name: channel_id, label: "The channel's id (for a channel)" }
+      - { name: chat_id, label: "The chat's id (for a chat)" }
+      - { name: text, label: "Text shown above the card" }
+    send:
+      body:
+        contentType: html
+        content: '{{ If(And(Not(IsMissing(input.text)), (input.text <> Blank())), input.text, "") }}<attachment id="card"></attachment>'
+      attachments: [{ id: card, contentType: application/vnd.microsoft.card.adaptive, content: '{{ input.card & "" }}' }]
+    result: "{'updated': true}"
+    output: { updated: boolean }
   list_teams:
     label: List teams
     description: The teams the signed-in person belongs to.

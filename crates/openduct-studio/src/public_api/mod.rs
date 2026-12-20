@@ -304,6 +304,14 @@ pub(crate) const PUBLIC: &[Route] = &[
         "A workflow's versions, newest first",
     )
     .answer(200, "VersionList"),
+    read(
+        "GET",
+        "/api/workflows/{id}/sheet",
+        Workflows,
+        "workflowSheet",
+        "A workflow's handover sheet: one page in plain words, made from its newest version",
+    )
+    .answer(200, "Sheet"),
     change(
         "PUT",
         "/api/workflows/{id}/versions/{n}/name",
@@ -423,6 +431,23 @@ pub(crate) const PUBLIC: &[Route] = &[
     .answer(200, "Metrics"),
     read(
         "GET",
+        "/api/workflows/{id}/shape",
+        Runs,
+        "workflowShape",
+        "What is kept of the shape of each step's answer: the fields the workflow reads, and their kinds",
+    )
+    .answer(200, "Shape"),
+    change(
+        "POST",
+        "/api/workflows/{id}/shape/accept",
+        Runs,
+        "acceptShape",
+        "Accept an answer's new shape: what was kept of a step's answer is learned again",
+    )
+    .body("AcceptShape")
+    .answer(200, "Shape"),
+    read(
+        "GET",
         "/api/workflows/{id}/failed",
         Runs,
         "listFailed",
@@ -467,6 +492,22 @@ pub(crate) const PUBLIC: &[Route] = &[
         ("name", "The name to save it as."),
     ])
     .answer(200, "File"),
+    read(
+        "GET",
+        "/api/links",
+        Runs,
+        "listLinks",
+        "The workspace's file links that still work: never their addresses",
+    )
+    .answer(200, "LinkList"),
+    change(
+        "DELETE",
+        "/api/links/{id}",
+        Runs,
+        "revokeLink",
+        "Revoke a file link: its address answers nothing from then on, and its file is taken away",
+    )
+    .answer(200, "Revoked"),
     read(
         "GET",
         "/api/credentials",
@@ -599,6 +640,11 @@ pub(crate) const NOT_PUBLIC: &[(&str, &str, &str)] = &[
         "done in the studio: it renames the credential in each workflow too",
     ),
     (
+        "PUT",
+        "/api/credentials/{name}/sharing",
+        "done in the studio by who may change the credential: whom and which workspaces it is shared with",
+    ),
+    (
         "GET",
         "/api/credentials/{name}/models",
         "the studio's model picker",
@@ -608,6 +654,11 @@ pub(crate) const NOT_PUBLIC: &[(&str, &str, &str)] = &[
         "/api/credentials/{name}/test",
         "the studio's credential check",
     ),
+    (
+        "POST",
+        "/api/credentials/{name}/production",
+        "done in the studio by an admin: marks a credential a production account, which pushes into test workspaces warn of",
+    ),
     ("GET", "/api/credential-kinds", "the studio's credential form"),
     ("POST", "/api/workflows/{id}/chat", "the studio's chat window"),
     ("GET", "/api/embed", "set by an admin in Settings, Embedding"),
@@ -615,7 +666,7 @@ pub(crate) const NOT_PUBLIC: &[(&str, &str, &str)] = &[
     (
         "GET",
         "/api/workflows/{id}/hook",
-        "the studio's webhook guards: the calls this node refused",
+        "the studio's webhook guards and repeats: the calls this node refused, and the repeats it took",
     ),
     (
         "POST",
@@ -631,6 +682,16 @@ pub(crate) const NOT_PUBLIC: &[(&str, &str, &str)] = &[
         "POST",
         "/api/workflows/{id}/replay",
         "the studio's replay of a kept run",
+    ),
+    (
+        "POST",
+        "/api/workflows/{id}/failed/{record}/run",
+        "a person's call on one record CatchErr holds, in the studio; failed/run is the public way to run them again",
+    ),
+    (
+        "POST",
+        "/api/workflows/{id}/failed/{record}/resolve",
+        "a person's call on a record CatchErr handed them, made in the studio",
     ),
 ];
 

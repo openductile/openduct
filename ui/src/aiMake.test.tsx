@@ -1,7 +1,7 @@
 // Copyright 2026 Ductile AI, Inc
 // SPDX-License-Identifier: Apache-2.0
 
-// Transcribe audio, make a picture and read a text aloud in the builder: each form writes the step as the engine reads
+// Transcribe audio, make a picture, read a text aloud and make a video in the builder: each form writes the step as the engine reads
 // it, and each is found and shown among the AI steps.
 // @vitest-environment jsdom
 
@@ -26,11 +26,12 @@ const last = (changed: ReturnType<typeof vi.fn>, kind: string) => (changed.mock.
 
 describe("the model steps that are not a conversation", () => {
   it("are AI steps that take an AI credential and start with a few tries", () => {
-    for (const kind of ["transcribe", "make_image", "speak"]) {
+    for (const kind of ["transcribe", "make_image", "speak", "make_video"]) {
       expect(KINDS.some((k) => k.kind === kind)).toBe(true);
       expect(TAKES[kind]).toEqual(["ai"]);
       expect(FAMILY[kind]).toBe("ai");
-      expect(fresh(kind, new Set()).retry).toBeTruthy();
+      // A video tried again would be asked for, and paid for, again.
+      expect(Boolean(fresh(kind, new Set()).retry)).toBe(kind !== "make_video");
     }
   });
 
@@ -55,5 +56,17 @@ describe("the model steps that are not a conversation", () => {
     expect(summaryOf("transcribe", { name: "w", transcribe: { timestamps: "segments" } })).toBe("words, by segment");
     expect(summaryOf("make_image", { name: "p", make_image: { count: 2 } })).toBe("2 pictures");
     expect(summaryOf("speak", { name: "s", speak: { voice: "calm" } })).toBe("read aloud by calm");
+    expect(summaryOf("make_video", { name: "v", make_video: { duration: 8 } })).toBe("a video, 8 seconds");
+  });
+
+  it("makes a silent portrait video of a set length", () => {
+    const changed = card(fresh("make_video", new Set()));
+    fireEvent.change(screen.getByLabelText("Shape"), { target: { value: "9:16" } });
+    expect(last(changed, "make_video").aspect_ratio).toBe("9:16");
+    fireEvent.change(screen.getByLabelText("Seconds"), { target: { value: "8" } });
+    expect(last(changed, "make_video").duration).toBe(8);
+    fireEvent.change(screen.getByLabelText("Sound"), { target: { value: "false" } });
+    expect(last(changed, "make_video").audio).toBe(false);
+    expect(last(changed, "make_video").prompt).toBe("A slow turn of {{ value.product }} on a stand");
   });
 });

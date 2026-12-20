@@ -93,6 +93,8 @@ fn activate_and_on_turn_workflows_on_and_prune_turns_off_those_not_pushed() {
         activate: true,
         prune: true,
         scopes: None,
+        draft: false,
+        workspace: String::new(),
     };
     let planned = plan(&here, &pushed, &inventory(), &options).unwrap();
     let by = |n: &str| planned.iter().find(|p| p.name == n).unwrap();
@@ -339,6 +341,8 @@ fn a_token_limited_to_some_workflows_pushes_and_prunes_only_those() {
         activate: false,
         prune: true,
         scopes: Some(vec!["billing-*".to_owned()]),
+        draft: false,
+        workspace: String::new(),
     };
     let Err(Refusal::Problems(p)) = plan(
         &here,
@@ -354,5 +358,60 @@ fn a_token_limited_to_some_workflows_pushes_and_prunes_only_those() {
     assert_eq!(
         (planned[0].name.as_str(), planned[0].action),
         ("billing-eu", Action::TurnOff)
+    );
+}
+
+#[test]
+fn a_draft_push_saves_new_and_switched_off_workflows_off_and_refuses_a_live_one() {
+    let here = [
+        current("a", "Alpha", true, hook("Alpha", "https://a.example")),
+        current("b", "Beta", false, hook("Beta", "https://b.example")),
+    ];
+    let draft = Options {
+        draft: true,
+        ..Options::default()
+    };
+    let planned = plan(
+        &here,
+        &[
+            incoming("beta.yaml", hook("Beta", "https://b2.example"), None),
+            incoming("new.yaml", hook("New", "https://n.example"), Some(false)),
+        ],
+        &inventory(),
+        &draft,
+    )
+    .unwrap();
+    let by = |n: &str| planned.iter().find(|p| p.name == n).unwrap();
+    assert_eq!(by("Beta").action, Action::Update);
+    assert_eq!(by("New").action, Action::Create);
+    assert!(planned.iter().all(|p| !p.on && !p.was_on), "every one stays off");
+    // A live workflow: its new version would run at once. And a file that asks to run.
+    let Err(Refusal::Problems(p)) = plan(
+        &here,
+        &[
+            incoming("alpha.yaml", hook("Alpha", "https://a2.example"), None),
+            incoming("on.yaml", hook("On", "https://o.example"), Some(true)),
+            incoming("beta.yaml", hook("Beta", "https://b2.example"), None),
+        ],
+        &inventory(),
+        &draft,
+    ) else {
+        panic!("refused");
+    };
+    assert_eq!(p.len(), 2, "{p:?}");
+    assert!(p[0]["problem"].as_str().unwrap().contains("it is live"), "{p:?}");
+    assert!(
+        p[1]["problem"].as_str().unwrap().contains("turns nothing on"),
+        "{p:?}"
+    );
+    // The same file, unchanged, of a live workflow is refused too: a draft push never touches one that runs.
+    assert!(
+        plan(
+            &here,
+            &[incoming("alpha.yaml", hook("Alpha", "https://a.example"), None)],
+            &inventory(),
+            &draft
+        )
+        .is_err()
     );
 }

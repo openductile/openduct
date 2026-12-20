@@ -49,14 +49,20 @@ pub struct Lineage {
 }
 
 impl Lineage {
-    /// What a run of `workflow` read and wrote, its steps having gone as `records` say.
-    pub(crate) fn of(workflow: &Workflow, records: &[StepRecord], own: &str) -> Self {
+    /// What a run of `workflow` read and wrote - started by `event`, from the trigger its details say, its steps
+    /// having gone as `records` say.
+    pub(crate) fn of(
+        workflow: &Workflow,
+        event: &crate::run::Event,
+        records: &[StepRecord],
+        own: &str,
+    ) -> Self {
         let mut found = Self::default();
-        match &workflow.trigger {
-            Trigger::Topic { name, .. } => {
+        match workflow.started_by(&event.details).map(|t| &t.trigger) {
+            Some(Trigger::Topic { name, .. }) => {
                 found.inputs.insert(format!("topics/{}", owned(own, name)));
             }
-            Trigger::Rows(rows) => {
+            Some(Trigger::Rows(rows)) => {
                 found
                     .inputs
                     .insert(format!("databases/{own}{}/{}", rows.credential, rows.table));
@@ -266,6 +272,7 @@ mod tests {
                 outputs: ["topics/shipments".to_owned()].into(),
             },
             goal: None,
+            shape_change: None,
         };
         let events = events_of("openduct", "wf-1", "0-42", &record);
         assert_eq!(events.len(), 2);

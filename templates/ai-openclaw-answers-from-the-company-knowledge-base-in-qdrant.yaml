@@ -1,0 +1,48 @@
+format: 2
+name: Give OpenClaw answers from the company knowledge base in Qdrant
+description: >-
+  Your OpenClaw agent asks this workflow whenever it needs something the company has written down - a policy, a
+  price, how a thing is done. The question is searched by meaning in your Qdrant collection, and the best passages
+  come back with where each is from, written as text the agent can quote: the passage, then its source in brackets.
+  When nothing is near enough the answer says so, so the agent does not make one up. It only searches: no model
+  writes the answer here, and nothing is changed. In OpenClaw, give the agent this workflow's chat address
+  (POST /chat/<its address>/messages with {"message": "the question"}) as a tool. Needs: a Qdrant credential called
+  vectors, and an AI credential called model for the embeddings - the same embedding model the collection was
+  filled with.
+category: AI
+trigger:
+  chat:
+    texts: { title: Company knowledge, welcome: "Ask what the company has written down.", placeholder: "e.g. how long is the returns window?" }
+    history: 0
+# What a test runs on: a message as the chat gives it.
+sample:
+  message: How long do customers have to send something back, and who pays the postage?
+  session: 5d1c8a2e-7b3f-4c9d-a1e6-2f4b6d8c0e1a
+  history: []
+  person: {}
+steps:
+  - where: '{{ Len(Trim(Coalesce(value.message, ""))) > 3 }}'
+  - name: found
+    vector_store:
+      action: search
+      store: qdrant
+      credential: vectors
+      collection: company_knowledge
+      embed_with: model
+      query: "{{ Left(Trim(value.message), 1000) }}"
+      top_k: 4
+      # How near a passage must be to count (0 to 1), and how many an answer holds: change them, and the collection,
+      # to your own.
+      min_score: 0.35
+    retry: { attempts: 3, wait: 10s }
+  - name: passages
+    set:
+      list: >-
+        {{ ForAll(Coalesce(steps.found.matches, []) As m, { text: Trim(m.text), source: Coalesce(m.metadata.title, m.source, "unknown"), score: Round(m.score, 2) }) }}
+  # Each passage, then its source in brackets, a blank line between them.
+  - name: reply
+    set:
+      text: >-
+        {{ If(CountRows(steps.passages.list) = 0, "Nothing in the knowledge base is near that question. Say you do not know, or ask a person.",
+        join(map(steps.passages.list, p -> p.text & " [" & p.source & "]"), Char(10) & Char(10))) }}
+      sources: "{{ Distinct(ForAll(steps.passages.list As p, p.source)) }}"

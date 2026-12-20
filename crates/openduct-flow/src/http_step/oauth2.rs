@@ -101,6 +101,7 @@ fn config(credential: &Credential) -> Result<OAuth2, String> {
                 ));
             }
         },
+        client_id_name: "client_id".to_owned(),
         callback_fields: Vec::new(),
         after_connect: None,
         keep: Vec::new(),

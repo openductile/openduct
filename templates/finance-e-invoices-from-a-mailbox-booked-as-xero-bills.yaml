@@ -1,0 +1,182 @@
+format: 2
+name: E-invoices from a mailbox booked as draft bills in Xero
+description: >-
+  Suppliers send XRechnung, ZUGFeRD, Factur-X and Peppol (UBL) e-invoices - an XML file, or a PDF with the XML inside
+  - and typing them into Xero throws away the data they already carry. Every five minutes this looks at new mail in
+  a mailbox (any, over IMAP), reads each e-invoice attached and checks it (its mandatory fields, that its totals add
+  up, its VAT), then makes a draft bill in Xero with every line, the supplier's invoice number, its dates and
+  currency - the supplier found by name, or added - and attaches the original file to the bill. An e-invoice the
+  checks find problems in, a credit note, mail with no e-invoice, or a bill whose total in Xero differs from the
+  invoice's goes to a person by e-mail instead, with the reasons and the file; the same invoice is never booked twice.
+  Nothing of the invoice goes to a model. Needs: an IMAP credential called invoices-mail, a Xero credential called
+  xero connected with "Sign in with Xero, to attach files too", an SMTP credential called mail, the folders
+  E-invoices and E-invoices to check in the mailbox, and a data table called einvoice_bills with the text columns
+  key, bill, supplier, number, total and at.
+category: Finance
+trigger:
+  mailbox: { credential: invoices-mail, folder: INBOX, every: 5m }
+# What a test runs on: a new message as this trigger gives it.
+sample:
+  uid: 1001
+  uidvalidity: 1
+  folder: INBOX
+  subject: Invoice EX-2026-0143
+  from: { name: Example Office Supplies, address: invoices@supplies.example.com }
+  to: [{ name: Accounts, address: accounts@example.com }]
+  date: "2026-11-20T09:00:00Z"
+  seen: false
+  text: Please find invoice EX-2026-0143 attached.
+  attachments: [{ name: EX-2026-0143.xml, type: application/xml, size: 9120 }]
+steps:
+  - name: settings
+    set:
+      # Change these to your own: who hears about an invoice that needs a look, and the expense account bills go to.
+      person: '{{ "accounts@example.com" }}'
+      account_code: '{{ "429" }}'
+      # Each VAT rate's tax rate in Xero (Settings, Tax rates), such as [{ rate: 19, tax_type: "INPUT2" }]; a rate not
+      # listed takes the account's own.
+      tax_types: "{{ [] }}"
+      booked_folder: '{{ "E-invoices" }}'
+      check_folder: '{{ "E-invoices to check" }}'
+  - name: email
+    mailbox: { action: read, credential: invoices-mail, uid: "{{ value.uid }}" }
+  # Each file attached, read: an e-invoice, or why it is not one.
+  - name: files
+    for_each:
+      items: "{{ Coalesce(steps.email.attachments, []) }}"
+      steps:
+        - name: read
+          read_einvoice: { file: "{{ item }}", attachments: false }
+        - name: got
+          set: { file: "{{ item }}", found: "{{ steps.read.found }}" }
+  - name: pick
+    set:
+      found: '{{ First(Filter(ForAll(Coalesce(steps.files, []) As f, { file: f.got.file, read: f.read }), read.found = true)) }}'
+      reasons: '{{ Concat(ForAll(Coalesce(steps.files, []) As f, "- " & Coalesce(f.got.file.name, "an attachment") & ": " & Coalesce(f.read.reason, "read")), Value, Char(10)) }}'
+  # No e-invoice in the mail: a person reads it, and the mail waits in its folder.
+  - name: none
+    if:
+      when: "{{ IsBlank(steps.pick.found) }}"
+      then:
+        - name: told_none
+          email:
+            credential: mail
+            to: "{{ steps.settings.person }}"
+            subject: "Not booked: no e-invoice in \"{{ steps.email.subject }}\""
+            text: >-
+              {{ "The mail from " & steps.email.from.address & " holds no e-invoice that could be read, so nothing was booked in Xero." &
+              Char(10) & Char(10) & If(IsBlank(steps.pick.reasons), "It has no file attached.", steps.pick.reasons) &
+              Char(10) & Char(10) & "The mail is in the folder " & steps.settings.check_folder & "." }}
+            attachments: "{{ Coalesce(steps.email.attachments, []) }}"
+        - name: filed_none
+          mailbox: { action: move, credential: invoices-mail, uid: "{{ value.uid }}", to_folder: "{{ steps.settings.check_folder }}" }
+        - stop: {}
+  - name: invoice
+    set:
+      it: "{{ steps.pick.found.read.invoice }}"
+      file: "{{ steps.pick.found.file }}"
+      key: '{{ Lower(Coalesce(steps.pick.found.read.invoice.seller.vat_id, steps.pick.found.read.invoice.seller.name, "")) & "|" & Coalesce(steps.pick.found.read.invoice.number, "") }}'
+      problems: '{{ Concat(ForAll(steps.pick.found.read.problems As p, "- " & p.message & " (" & p.rule & ")"), Value, Char(10)) }}'
+  - name: done_before
+    table: { name: einvoice_bills, action: get, where: { key: "{{ steps.invoice.key }}" }, limit: 1 }
+  # Booked before (the supplier sent it twice): the mail is filed, nothing booked again.
+  - name: again
+    if:
+      when: "{{ CountRows(Coalesce(steps.done_before, [])) > 0 }}"
+      then:
+        - name: filed_again
+          mailbox: { action: move, credential: invoices-mail, uid: "{{ value.uid }}", to_folder: "{{ steps.settings.booked_folder }}" }
+        - stop: {}
+  # Problems, or a credit note: a person decides.
+  - name: not_booked
+    if:
+      when: '{{ Or(Not(steps.pick.found.read.valid), steps.invoice.it.type = "credit note") }}'
+      then:
+        - name: told_why
+          email:
+            credential: mail
+            to: "{{ steps.settings.person }}"
+            subject: "Not booked: {{ steps.invoice.it.type }} {{ steps.invoice.it.number }} from {{ steps.invoice.it.seller.name }}"
+            text: >-
+              {{ "The " & steps.invoice.it.type & " " & steps.invoice.it.number & " of " & steps.invoice.it.issue_date & " from " &
+              steps.invoice.it.seller.name & " (" & steps.pick.found.read.specification & ", total " &
+              Text(steps.invoice.it.totals.with_vat, "0.00") & " " & steps.invoice.it.currency & ") was not booked in Xero." &
+              Char(10) & Char(10) & If(steps.invoice.it.type = "credit note", "It is a credit note" &
+              If(CountRows(steps.invoice.it.preceding_invoices) > 0, " for invoice " & First(steps.invoice.it.preceding_invoices).number, "") &
+              ": book it by hand.", "Its checks found these problems:" & Char(10) & steps.invoice.problems) &
+              Char(10) & Char(10) & "The file is attached; the mail is in the folder " & steps.settings.check_folder & "." }}
+            attachments: ["{{ steps.invoice.file }}"]
+        - name: filed_to_check
+          mailbox: { action: move, credential: invoices-mail, uid: "{{ value.uid }}", to_folder: "{{ steps.settings.check_folder }}" }
+        - stop: {}
+  - name: found
+    xero: { action: find_contacts, credential: xero, search: "{{ steps.invoice.it.seller.name }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: same_name
+    set:
+      contact: "{{ First(Filter(Coalesce(steps.found, []), Lower(Name) = Lower(steps.invoice.it.seller.name))) }}"
+  - name: new_supplier
+    if:
+      when: "{{ IsBlank(steps.same_name.contact) }}"
+      then:
+        - name: added
+          xero: { action: add_contact, credential: xero, name: "{{ steps.invoice.it.seller.name }}", email: "{{ steps.invoice.it.seller.contact.email }}" }
+          retry: { attempts: 3, wait: 30s }
+  # One bill line for each invoice line - its amount exactly, its quantity and price in its words - and one for each
+  # allowance (less) or charge (more) on the whole invoice.
+  - name: lines
+    set:
+      all: >-
+        {{ Flatten([
+        ForAll(steps.invoice.it.lines As l, {
+          Description: l.name & If(IsBlank(l.description), "", " - " & l.description) & " (" & Text(l.quantity) & " " & Coalesce(l.unit, l.unit_code) & " at " & Text(l.net_price, "0.00##") & ")",
+          Quantity: 1, UnitAmount: l.net_amount, AccountCode: steps.settings.account_code,
+          TaxType: First(Filter(steps.settings.tax_types, rate = l.vat_rate)).tax_type }),
+        ForAll(steps.invoice.it.allowances As a, {
+          Description: "Allowance: " & Coalesce(a.reason, a.reason_code, "on the invoice"), Quantity: 1, UnitAmount: 0 - a.amount,
+          AccountCode: steps.settings.account_code, TaxType: First(Filter(steps.settings.tax_types, rate = a.vat_rate)).tax_type }),
+        ForAll(steps.invoice.it.charges As c, {
+          Description: "Charge: " & Coalesce(c.reason, c.reason_code, "on the invoice"), Quantity: 1, UnitAmount: c.amount,
+          AccountCode: steps.settings.account_code, TaxType: First(Filter(steps.settings.tax_types, rate = c.vat_rate)).tax_type })]) }}
+  - name: bill
+    xero:
+      action: create_bill
+      credential: xero
+      contact_id: "{{ Coalesce(steps.same_name.contact.ContactID, steps.added.ContactID) }}"
+      invoice_number: "{{ steps.invoice.it.number }}"
+      date: "{{ steps.invoice.it.issue_date }}"
+      due_date: "{{ steps.invoice.it.due_date }}"
+      currency: "{{ steps.invoice.it.currency }}"
+      amounts_are: Exclusive
+      lines: "{{ steps.lines.all }}"
+    retry: { attempts: 3, wait: 30s }
+  - name: attached
+    xero: { action: attach_file, credential: xero, invoice_id: "{{ steps.bill.InvoiceID }}", file: "{{ steps.invoice.file }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: remembered
+    table:
+      name: einvoice_bills
+      action: insert
+      row:
+        key: "{{ steps.invoice.key }}"
+        bill: "{{ steps.bill.InvoiceID }}"
+        supplier: "{{ steps.invoice.it.seller.name }}"
+        number: "{{ steps.invoice.it.number }}"
+        total: '{{ Text(steps.invoice.it.totals.with_vat, "0.00") }}'
+        at: "{{ Now() }}"
+  # Xero works out the VAT from its own tax rates: a total that differs from the invoice's is a person's to look at.
+  - name: total_differs
+    if:
+      when: '{{ Text(Coalesce(steps.bill.Total, 0), "0.00") <> Text(steps.invoice.it.totals.with_vat, "0.00") }}'
+      then:
+        - name: told_total
+          email:
+            credential: mail
+            to: "{{ steps.settings.person }}"
+            subject: "Check the draft bill {{ steps.invoice.it.number }} from {{ steps.invoice.it.seller.name }}"
+            text: >-
+              {{ "The draft bill made in Xero for invoice " & steps.invoice.it.number & " totals " & Text(Coalesce(steps.bill.Total, 0), "0.00") &
+              " " & steps.invoice.it.currency & ", but the e-invoice says " & Text(steps.invoice.it.totals.with_vat, "0.00") & " (VAT " &
+              Text(steps.invoice.it.totals.vat, "0.00") & "). The tax rates Xero chose may differ from the invoice's: check the bill before it is approved." }}
+  - name: filed
+    mailbox: { action: move, credential: invoices-mail, uid: "{{ value.uid }}", to_folder: "{{ steps.settings.booked_folder }}" }

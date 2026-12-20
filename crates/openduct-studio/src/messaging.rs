@@ -13,7 +13,7 @@ use tokio::sync::watch;
 
 use crate::State;
 
-/// The tasks a workflow's messaging trigger needs beside its runner; none for another trigger.
+/// The tasks each of a workflow's messaging triggers needs beside its runner; none for another trigger.
 pub(crate) fn tasks(
     id: &str,
     workflow: &Workflow,
@@ -21,31 +21,36 @@ pub(crate) fn tasks(
     effects: &Arc<dyn openduct_flow::Effects>,
     stopping: &watch::Receiver<bool>,
 ) -> Vec<tokio::task::JoinHandle<()>> {
-    let schedule = |every| {
+    let schedule = |name: Option<String>, every| {
         tokio::spawn(crate::manager::keep_scheduling(
             id.to_owned(),
+            name,
             every,
             Arc::clone(&state.shared),
             stopping.clone(),
         ))
     };
-    match &workflow.trigger {
-        Trigger::Mailbox(w) => {
-            let mut tasks = vec![schedule(w.every)];
-            if w.idle {
-                tasks.push(tokio::spawn(openduct_flow::mailbox::idle(
-                    id.to_owned(),
-                    w.as_ref().clone(),
-                    Arc::clone(&state.shared),
-                    Arc::clone(effects),
-                    stopping.clone(),
-                )));
+    let mut tasks = Vec::new();
+    for named in &workflow.triggers {
+        let name = named.name.clone();
+        match &named.trigger {
+            Trigger::Mailbox(w) => {
+                tasks.push(schedule(name.clone(), w.every));
+                if w.idle {
+                    tasks.push(tokio::spawn(openduct_flow::mailbox::idle(
+                        id.to_owned(),
+                        name,
+                        w.as_ref().clone(),
+                        Arc::clone(&state.shared),
+                        Arc::clone(effects),
+                        stopping.clone(),
+                    )));
+                }
             }
-            tasks
+            trigger => tasks.extend(
+                openduct_flow::app_files::hook::every_renewal(trigger).map(|every| schedule(name, every)),
+            ),
         }
-        trigger => openduct_flow::app_files::hook::every_renewal(trigger)
-            .map(schedule)
-            .into_iter()
-            .collect(),
     }
+    tasks
 }

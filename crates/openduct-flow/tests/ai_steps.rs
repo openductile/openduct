@@ -408,6 +408,115 @@ fn extract_pulls_fields_out_holds_them_to_their_types_and_asks_once_more_on_a_mi
     assert_eq!(result(&record, "lead")["json"]["seats"], Json::Null);
 }
 
+/// An invoice's amounts and dates, copied as printed and read by the step.
+fn invoice(more: &str) -> String {
+    format!(
+        r#"
+name: Invoice
+steps:
+  - name: read
+    extract:
+      credential: model
+      text: "{{{{ value.text }}}}"
+{more}      fields:
+        - {{ name: number }}
+        - {{ name: net, type: number, as_written: true }}
+        - {{ name: total, type: number, as_written: true, description: the amount to pay }}
+        - {{ name: lines, type: integer, as_written: true }}
+        - {{ name: issued, type: date, as_written: true }}
+        - {{ name: due, type: date, as_written: true }}
+"#
+    )
+}
+
+#[test]
+fn extract_reads_numbers_and_dates_as_the_document_writes_them() {
+    let page = "Rechnung R-417 vom 03.04.2026, zahlbar bis 25.04.2026. 2 Positionen. Netto 1.250,00, MwSt 237,50, \
+                Gesamt 1.487,50 EUR";
+    let model = Model::saying(&[
+        r#"{"number": "R-417", "net": "1.250,00", "total": "1.487,50 EUR", "lines": "2", "issued": "03.04.2026", "due": "25.04.2026"}"#,
+    ]);
+    let record = go(&invoice(""), json!({ "text": page }), &model);
+    assert_eq!(record.outcome, Outcome::Done, "{:?}", record.outcome);
+    let read = result(&record, "read");
+    // 1.250,00 is 1250, not 1.25; the 25th settles that 03.04 is 3 April.
+    assert_eq!(
+        read["json"],
+        json!({ "number": "R-417", "net": 1250, "total": 1487.5, "lines": 2, "issued": "2026-04-03", "due": "2026-04-25" })
+    );
+    assert_eq!(
+        read["raw"],
+        json!({ "net": "1.250,00", "total": "1.487,50 EUR", "lines": "2", "issued": "03.04.2026", "due": "25.04.2026" })
+    );
+    assert_eq!(read["unread"], json!([]));
+    assert_eq!(
+        read["read_as"],
+        json!({ "number_style": "1.234,56", "number_style_from": "the text", "date_order": "day_first", "date_order_from": "the text" })
+    );
+    // The model is asked for the text as printed, not for a number.
+    let system = system_of(&model.sent()[0]);
+    assert!(
+        system.contains("the amount to pay. Copy it exactly as the text prints it"),
+        "{system}"
+    );
+
+    // A page whose own numbers and dates do not say: what reads one way only is read, the rest is not guessed.
+    let model = Model::saying(&[
+        r#"{"number": "7", "net": "1.250", "total": "1.250,00", "lines": "2.5", "issued": "03/04/2026", "due": "25/04/2026"}"#,
+    ]);
+    let record = go(&invoice(""), json!({ "text": "Invoice 7: 1.250 units" }), &model);
+    let read = result(&record, "read");
+    assert_eq!(
+        read["json"],
+        json!({ "number": "7", "net": null, "total": 1250, "lines": null, "issued": null, "due": "2026-04-25" })
+    );
+    let unread = read["unread"].as_array().unwrap();
+    let why = |n: usize| unread[n]["why"].as_str().unwrap();
+    assert_eq!(unread.len(), 3, "{unread:?}");
+    assert!(
+        unread[0]["field"] == "net" && why(0).contains("give number_style"),
+        "{unread:?}"
+    );
+    assert!(unread[1]["field"] == "lines", "{unread:?}");
+    assert!(
+        unread[2]["field"] == "issued" && why(2).contains("give date_order"),
+        "{unread:?}"
+    );
+    assert_eq!(read["raw"]["net"], "1.250");
+    assert_eq!(read["read_as"]["number_style_from"], "not known");
+
+    // The step says how its documents write them: nothing is found from the text.
+    let model = Model::saying(&[
+        r#"{"number": "7", "net": "1.250", "total": null, "lines": "3", "issued": "03/04/2026", "due": "2026-04-25"}"#,
+    ]);
+    let record = go(
+        &invoice("      number_style: en-US\n      date_order: month_first\n"),
+        json!({ "text": "Invoice 7: 1.250 units" }),
+        &model,
+    );
+    let read = result(&record, "read");
+    assert_eq!(
+        read["json"],
+        json!({ "number": "7", "net": 1.25, "total": null, "lines": 3, "issued": "2026-03-04", "due": "2026-04-25" })
+    );
+    assert_eq!(read["unread"], json!([]));
+    assert_eq!(read["read_as"]["number_style_from"], "the step");
+    // A text that does not fit the style given is left unread, with the reason.
+    let model = Model::saying(&[r#"{"number": "7", "net": "1.250,00", "issued": "25/04/2026"}"#]);
+    let record = go(
+        &invoice("      number_style: en-US\n      date_order: month_first\n"),
+        json!({ "text": "x" }),
+        &model,
+    );
+    let read = result(&record, "read");
+    assert_eq!(read["json"]["net"], Json::Null);
+    assert_eq!(read["unread"][0]["raw"], "1.250,00");
+    assert!(
+        read["unread"][1]["why"].as_str().unwrap().contains("month first"),
+        "{read}"
+    );
+}
+
 #[test]
 fn extract_takes_a_json_schema_of_its_own() {
     let w = r#"
@@ -726,6 +835,22 @@ fn a_mistake_in_an_ai_step_is_found_when_the_workflow_is_read() {
         (
             "extract: { credential: m, text: hi, fields: [{ name: a, type: money }] }",
             "fields[0].type: string, number, integer, boolean, date, list, not \"money\"",
+        ),
+        (
+            "extract: { credential: m, text: hi, fields: [{ name: a, as_written: true }] }",
+            "extract.fields[0].as_written: for a number, an integer or a date",
+        ),
+        (
+            "extract: { credential: m, text: hi, fields: [a], number_style: de-DE }",
+            "extract.number_style: for fields with as_written: true",
+        ),
+        (
+            "extract: { credential: m, text: hi, fields: [{ name: a, type: number, as_written: true }], number_style: sideways }",
+            "extract.number_style: how the documents write numbers",
+        ),
+        (
+            "extract: { credential: m, text: hi, fields: [{ name: a, type: date, as_written: true }], date_order: iso }",
+            "extract.date_order: day_first or month_first",
         ),
         (
             "extract: { credential: m, text: hi, fields: [a, a] }",

@@ -1,0 +1,177 @@
+format: 2
+name: A browser agent that fills in a supplier's portal for you, approved in Slack before it is sent
+description: >-
+  Tell the chat what to order - "40 blue enamel mugs MUG-BL-12 and 10 teapots TP-WH-1 from Northbay, deliver by 15
+  January, our reference PO-2291" - and a Skyvern browser agent opens the supplier's portal and fills in the order
+  form from it. It is told to stop before sending: it saves the order as a draft and reports what it entered and
+  the total the portal shows. That goes to your Slack channel with Approve and Reject buttons, and only after an
+  approval does the agent go back and send the order; a rejection, or no answer in four hours, sends nothing. The
+  chat says at once that the form is being filled and where the approval will be asked. The order's fields are
+  read from your message by an AI model with email addresses and phone numbers masked; the portal's password stays
+  in Skyvern and is never in this workflow. Needs: a Skyvern credential called skyvern (with the portal's sign-in
+  kept there), a Slack credential called slack, and an AI credential called model.
+category: Operations
+trigger:
+  chat:
+    texts: { title: Order from a supplier, welcome: "What should I order, from whom, and by when?", placeholder: "e.g. 40 mugs MUG-BL-12 from Northbay by 15 January, ref PO-2291" }
+    history: 0
+# What a test runs on: a message as the chat gives it.
+sample:
+  message: "Order 40 blue enamel mugs MUG-BL-12 and 10 teapots TP-WH-1 from Northbay, deliver by 15 January 2027, our reference PO-2291."
+  session: 3f7a9c1e-5b2d-4e8f-a0c6-2d4f6b8a0c3e
+  history: []
+  person: { name: Mira }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: each supplier's portal (the page its order form is on), the Slack channel, and
+      # who may approve (their studio sign-in addresses).
+      portals: '{{ { northbay: "https://portal.northbay.example/orders/new", harbourpack: "https://b2b.harbourpack.example/order" } }}'
+      channel: '{{ "#purchasing" }}'
+      approvers: '{{ ["purchasing@example.com"] }}'
+  - where: '{{ Len(Trim(Coalesce(value.message, ""))) > 10 }}'
+  - name: read
+    extract:
+      credential: model
+      text: "{{ Left(value.message, 3000) }}"
+      instructions: The text asks to place a purchase order with a supplier. The supplier is one word in small letters.
+      schema:
+        type: object
+        properties:
+          supplier: { type: string }
+          reference: { type: string }
+          deliver_by: { type: string, description: "As YYYY-MM-DD, or empty" }
+          lines:
+            type: array
+            items:
+              type: object
+              properties: { code: { type: string }, description: { type: string }, quantity: { type: number } }
+              required: [quantity]
+        required: [supplier, lines]
+    retry: { attempts: 2, wait: 15s }
+  - name: order
+    set:
+      supplier: '{{ Lower(Trim(Coalesce(steps.read.json.supplier, ""))) }}'
+      reference: '{{ Coalesce(steps.read.json.reference, "") }}'
+      deliver_by: '{{ Coalesce(steps.read.json.deliver_by, "") }}'
+      lines: "{{ Coalesce(steps.read.json.lines, []) }}"
+  # What goes into the form, a field at a time, and the plan: which site, how many fields, and that it needs a yes.
+  - name: form
+    set:
+      portal_url: '{{ Coalesce(If(IsBlank(steps.order.supplier), Blank(), Column(steps.settings.portals, steps.order.supplier)), "") }}'
+      fields: >-
+        {{ Flatten([[{ field: "Our reference", value: Coalesce(steps.order.reference, "") }, { field: "Deliver by", value: Coalesce(steps.order.deliver_by, "") }],
+        ForAll(Coalesce(steps.order.lines, []) As l, { field: "Line: " & Coalesce(l.code, l.description, "item"), value: l.quantity })]) }}
+  - name: plan
+    set:
+      is: >-
+        {{ With({ portal_url: steps.form.portal_url, form_fields: steps.form.fields },
+        {site: portal_url, steps: CountRows(form_fields), needs_approval: true}) }}
+  - name: unknown
+    if:
+      when: "{{ Or(IsBlank(steps.plan.is.site), CountRows(Coalesce(steps.order.lines, [])) = 0) }}"
+      then:
+        - respond:
+            status: 200
+            body: { text: "I could not tell which supplier's portal to use, or what to order. Name the supplier and each item with its quantity." }
+        - stop: {}
+  - name: started
+    respond:
+      status: 200
+      body:
+        text: >-
+          {{ "Filling in " & CountRows(Coalesce(steps.order.lines, [])) & " line(s) on " & steps.order.supplier & "'s portal now (" & steps.plan.is.steps &
+          " fields). Nothing is sent yet: the approval will be asked in " & steps.settings.channel & "." }}
+  - name: fill
+    skyvern:
+      action: create_task
+      credential: skyvern
+      url: "{{ steps.plan.is.site }}"
+      # One request in plain words: what to do, what to bring back, and the order itself.
+      prompt: >-
+        {{ "Sign in with the saved credentials if asked. Open a new order and fill in the form from the order below: the reference, the delivery date, and one line for each item with its code and quantity. Do NOT submit, send or confirm the order. Save it as a draft if the portal can, and stop on the page that shows the filled order. If an item's code is not found, leave that line out and say so."
+        & Char(10) & "Bring back the order as the portal now shows it: each line's code, description, quantity and price, the order's total, the draft's number if it has one, and any item that could not be found."
+        & Char(10) & "The order: " & JSON({ reference: steps.order.reference, deliver_by: steps.order.deliver_by, lines: steps.order.lines }) }}
+      max_steps: 40
+    # Not started again on a failure: a second task would fill a second order.
+    retry: { attempts: 1 }
+  - name: filled
+    if:
+      when: "{{ Not(IsBlank(steps.fill.run_id)) }}"
+      then:
+        # Asked every twenty seconds, for up to ten minutes.
+        - name: filling
+          repeat:
+            steps:
+              - name: task
+                skyvern: { action: get_run, credential: skyvern, run_id: "{{ steps.fill.run_id }}" }
+                retry: { attempts: 3, wait: 10s }
+            until: '{{ Lower(Coalesce(steps.task.status, "")) in ["completed", "failed", "terminated", "timed_out", "canceled"] }}'
+            max: 20
+            wait: 20s
+            within: 10m
+  - name: draft
+    set:
+      ok: '{{ Lower(Coalesce(steps.filling.last.task.status, "")) = "completed" }}'
+      shown: '{{ Left(JSON(Coalesce(steps.filling.last.task.output, {})), 2500) }}'
+      why: '{{ Coalesce(steps.filling.last.task.failure_reason, "the browser agent did not finish in time") }}'
+  - name: failed
+    if:
+      when: "{{ Not(steps.draft.ok) }}"
+      then:
+        - name: tell_failed
+          slack:
+            action: send
+            credential: slack
+            channel: "{{ steps.settings.channel }}"
+            text: '{{ "The order " & Coalesce(steps.order.reference, "") & " for " & steps.order.supplier & " could not be filled in: " & steps.draft.why & ". Nothing was sent." }}'
+          retry: { attempts: 3, wait: 15s }
+        - stop: {}
+  - name: decide
+    approval:
+      title: "Send order {{ steps.order.reference }} to {{ steps.order.supplier }}?"
+      description: >-
+        {{ "Asked for by " & Coalesce(value.person.name, "the chat") & ": " & Left(value.message, 600) & Char(10) & Char(10) &
+        "What the portal shows after filling:" & Char(10) & steps.draft.shown }}
+      approve: Send the order
+      reject: Do not send
+      comment: true
+      approvers: "{{ steps.settings.approvers }}"
+      via: { app: slack, credential: slack, to: "{{ steps.settings.channel }}" }
+      timeout: 4h
+      on_timeout: continue
+  - name: outcome
+    if:
+      when: "{{ steps.decide.approved }}"
+      then:
+        - name: send
+          skyvern:
+            action: create_task
+            credential: skyvern
+            url: "{{ steps.plan.is.site }}"
+            prompt: >-
+              {{ "Sign in with the saved credentials if asked. Open the draft order with the reference given - or, if the portal kept no draft, fill in the order form again from the order below, exactly. Check that every line and quantity matches it, then submit the order once and stop on the confirmation page."
+              & Char(10) & "Bring back the order's confirmation number and total as the confirmation page shows them."
+              & Char(10) & "The order: " & JSON({ reference: steps.order.reference, deliver_by: steps.order.deliver_by, lines: steps.order.lines }) }}
+            max_steps: 40
+          # Not started again on a failure: a second task could place the order twice.
+          retry: { attempts: 1 }
+        - name: tell_sent
+          slack:
+            action: send
+            credential: slack
+            channel: "{{ steps.settings.channel }}"
+            text: >-
+              {{ "Approved" & If(IsBlank(steps.decide.answered_by), "", " by " & steps.decide.answered_by) & " - the browser agent is sending order " &
+              Coalesce(steps.order.reference, "") & " to " & steps.order.supplier & " now (Skyvern task " & Coalesce(steps.send.run_id, "not started") & "). Check the portal for the confirmation." }}
+          retry: { attempts: 3, wait: 15s }
+      else:
+        - name: tell_not
+          slack:
+            action: send
+            credential: slack
+            channel: "{{ steps.settings.channel }}"
+            text: >-
+              {{ If(steps.decide.timed_out, "Not answered in four hours", "Rejected") & " - order " & Coalesce(steps.order.reference, "") & " for " & steps.order.supplier &
+              " was not sent. A draft may be left in the portal." & If(IsBlank(steps.decide.comment), "", " " & steps.decide.comment) }}
+          retry: { attempts: 3, wait: 15s }

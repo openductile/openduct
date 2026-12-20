@@ -178,10 +178,18 @@ fn outcome(op: &Ber) -> Result<Outcome, String> {
 impl Conn {
     /// A connection to the credential's server, signed in with its `bind_dn` and `password` (or none: anonymous).
     pub(crate) async fn open(credential: &Credential, places: &Places) -> Result<Self, String> {
+        let mut conn = Self::connect(credential, places).await?;
+        conn.bind(credential).await?;
+        Ok(conn)
+    }
+
+    /// A connection to the credential's server, private as it says (TLS, StartTLS or, when it says so, none), not
+    /// yet signed in.
+    pub(crate) async fn connect(credential: &Credential, places: &Places) -> Result<Self, String> {
         let address = address(credential)?;
         let (tcp, _) = net::connect(&address.host, address.port, places.allow_private).await?;
         let ca = credential.fields.get("ca").map(String::as_str);
-        let mut conn = match address.security {
+        let conn = match address.security {
             Security::Tls => {
                 let config = net::tls_config(ca)?;
                 Self::over(
@@ -207,8 +215,29 @@ impl Conn {
                 }
             }
         };
-        conn.bind(credential).await?;
         Ok(conn)
+    }
+
+    /// A simple bind as `dn` with `password`, and what the server said (49: the name or the password was not
+    /// accepted). An empty password is never sent: a directory takes it as signing in as nobody (RFC 4513, 5.1.2),
+    /// and answers that it worked.
+    pub(crate) async fn bind_as(&mut self, dn: &str, password: &str) -> Result<Outcome, String> {
+        if dn.trim().is_empty() || password.is_empty() {
+            return Ok(Outcome {
+                code: 49,
+                message: String::new(),
+            });
+        }
+        let bind = Ber::Constructed(
+            0x60,
+            vec![
+                Ber::integer(3),
+                Ber::octets(dn),
+                Ber::Primitive(0x80, password.as_bytes().to_vec()),
+            ],
+        );
+        let answer = self.request(bind, 0x61).await?;
+        outcome(&answer)
     }
 
     fn over(stream: Box<dyn Io>, host: &str) -> Self {

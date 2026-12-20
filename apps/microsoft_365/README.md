@@ -68,7 +68,14 @@ Mail, calendar and Excel (`microsoft_365`):
 
 - **Send an email** (`send_email`): Sends a plain-text email from the signed-in mailbox, and keeps a copy in Sent Items.
 - **List calendar events** (`list_events`): between two times, repeating events each time they happen; every page.
-- **Add a calendar event** (`add_event`): title, start, end and their time zone.
+- **Add a calendar event** (`add_event`): title, start, end and their time zone; what it is about, where, and who
+  is asked. From Graph's "Create event" and the event resource, read 2026-12-19:
+  - Microsoft e-mails an invitation to everyone in `attendees` as the event is made, and that cannot be turned off:
+    list people only when they should be told.
+  - `key`, a key of your own for the booking, is sent as the event's `transactionId`, which Microsoft keeps "to
+    avoid redundant POST operations in case of client retries". Its reference does not say what a second request
+    with the same id is answered with, and this was not tried on a live account.
+  - `online_meeting: true` makes it a Teams meeting; the link is `onlineMeeting.joinUrl`.
 - **Add a row to an Excel table** (`add_excel_row`): a workbook in OneDrive, a table in it, the row's values.
 - **List To Do lists** (`list_task_lists`): the signed-in user's lists, with the id each task action needs; every page.
 - **Add a To Do list** (`add_task_list`).

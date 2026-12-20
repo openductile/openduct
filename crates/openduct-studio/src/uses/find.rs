@@ -40,15 +40,16 @@ pub(crate) fn uses(definition: &Value, is_app: &dyn Fn(&str) -> bool) -> Uses {
         files: needs.files,
         ..Uses::default()
     };
-    if let Some(name) = definition
+    // Its one trigger, or each of its several (`triggers:`).
+    let several = definition.get("triggers").and_then(Value::as_array);
+    for trigger in definition
         .get("trigger")
-        .and_then(|t| t.get("topic"))
-        .and_then(|t| t.get("name"))
-        .and_then(literal)
+        .into_iter()
+        .chain(several.into_iter().flatten())
     {
-        out.topics_read.insert(name.to_owned());
-    }
-    if let Some(trigger) = definition.get("trigger") {
+        if let Some(name) = trigger.get("topic").and_then(|t| t.get("name")).and_then(literal) {
+            out.topics_read.insert(name.to_owned());
+        }
         kinds_of(trigger, is_app, &mut out.apps);
     }
     walk(definition.get("steps"), None, is_app, &mut out, 0);
@@ -206,6 +207,21 @@ mod tests {
             &apps,
         );
         assert_eq!(u.topics_read.into_iter().collect::<Vec<_>>(), ["orders.done"]);
+    }
+
+    #[test]
+    fn each_of_several_triggers_counts_its_topic_its_app_and_its_credential() {
+        let u = uses(
+            &json!({ "name": "x", "triggers": [
+                { "name": "feed", "topic": { "name": "orders.done" } },
+                { "name": "chat", "slack": { "when": "message", "credential": "slack-bot" } },
+                { "name": "hook", "webhook": {} }
+            ], "steps": [] }),
+            &apps,
+        );
+        assert_eq!(u.topics_read.into_iter().collect::<Vec<_>>(), ["orders.done"]);
+        assert_eq!(u.apps.into_iter().collect::<Vec<_>>(), ["slack"]);
+        assert_eq!(u.credentials.into_iter().collect::<Vec<_>>(), ["slack-bot"]);
     }
 
     #[test]

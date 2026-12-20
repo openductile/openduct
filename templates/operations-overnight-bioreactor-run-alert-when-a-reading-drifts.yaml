@@ -1,0 +1,49 @@
+format: 2
+name: Overnight bioreactor run, with an alert when a reading drifts
+description: >-
+  Through the night, every 15 minutes from 8 in the evening to 6 in the morning, the bioreactor is asked over Device
+  Connect for its temperature and pH and the set points it holds them to - a function that only reads, so nothing on
+  it changes. When either drifts from its set point by more than the margin you choose, the person on call gets an
+  email with the readings: at most once in 6 hours, so a drift that lasts does not wake them every 15 minutes.
+  Nothing is sent to a model. Needs: a NATS credential called lab (the lab's Device Connect server) and a mail server
+  credential called mail.
+category: Operations
+trigger:
+  schedule: { cron: ["*/15 20-23 * * *", "*/15 0-5 * * *"], timezone: Europe/London }
+# What a test runs on: an event as this trigger gives it. A test run calls no device: the device step's sample is
+# the answer it gives in place of the device's - here, a temperature drifting.
+sample:
+  scheduled_at: "2026-12-17T02:15:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: how far each reading may move from its set point, and who is on call.
+      celsius_margin: '{{ 0.5 }}'
+      ph_margin: '{{ 0.1 }}'
+      on_call: '{{ "on-call@example.com" }}'
+  - name: reading
+    retry: { attempts: 3, wait: 30s }
+    device_connect:
+      credential: lab
+      device: bioreactor-1
+      function: read_state
+      sample: { celsius: 37.8, celsius_setpoint: 37.0, ph: 7.04, ph_setpoint: 7.0 }
+  - name: drift
+    set:
+      celsius: '{{ Abs(steps.reading.result.celsius - steps.reading.result.celsius_setpoint) }}'
+      ph: '{{ Abs(steps.reading.result.ph - steps.reading.result.ph_setpoint) }}'
+  # Quietly done when both readings are within their margins.
+  - where: '{{ Or(steps.drift.celsius > steps.settings.celsius_margin, steps.drift.ph > steps.settings.ph_margin) }}'
+  - name: alert
+    retry: { attempts: 3, wait: 30s }
+    email:
+      credential: mail
+      to: '{{ steps.settings.on_call }}'
+      subject: Bioreactor-1 is drifting
+      text: >-
+        {{ "Temperature: " & Text(steps.reading.result.celsius, "0.0") & " °C, set to " &
+        Text(steps.reading.result.celsius_setpoint, "0.0") & " °C" & Char(10) & "pH: " &
+        Text(steps.reading.result.ph, "0.00") & ", set to " & Text(steps.reading.result.ph_setpoint, "0.00") &
+        Char(10) & Char(10) & "Read at " & Text(Now(), "yyyy-MM-dd HH:mm") & " UTC. Nothing on the bioreactor was changed." }}
+      once: bioreactor-1-drift
+      once_for: 6h

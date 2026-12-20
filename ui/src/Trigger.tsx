@@ -1,7 +1,8 @@
 // Copyright 2026 Ductile AI, Inc
 // SPDX-License-Identifier: Apache-2.0
 
-// What starts a workflow, in its own window: the five kinds as tiles with their symbols, then each one's few
+// What starts a workflow, in its own window: one trigger or several (./TriggerList.tsx, each with its name and its own
+// address), the kinds as tiles with their symbols, then each one's few
 // settings - a webhook's address and token (or the credential its callers sign in with), each copied with one click, and a ready `curl` to try it; a schedule's
 // interval or set times (./Schedule.tsx); a topic and where to read it from; another workflow whose failures start
 // this one.
@@ -11,6 +12,7 @@ import type { Definition, WorkflowRecord } from "./api";
 import { CredentialPicker, CredentialsContext } from "./Steps"; // webhook sign-ins
 import { WebhookAddresses, WebhookRefusals, addressesOf } from "./WebhookGuards"; // webhook guards
 import { WebhookStream } from "./WebhookStream"; // a webhook's answer as it is written
+import { RepeatsSeen, WebhookRepeats } from "./WebhookRepeats"; // a webhook's repeats taken as one
 import { Icon } from "./flow/Icon";
 import { Schedule } from "./Schedule"; // cron-schedules
 import { WorkflowPicker } from "./StepsMore";
@@ -22,12 +24,16 @@ import { RunSettings } from "./RunSettings"; // where failed runs go, what runs 
 import { FormTriggerSettings } from "./FormBuilder";
 
 import { AppTrigger, newAppTrigger } from "./TriggerApps"; // app triggers
+import { TriggerLanes } from "./TriggerLanes"; // messages that come in bursts
 import { DATABASE_TRIGGERS, DatabaseTrigger, newDatabaseTrigger } from "./StepsDatabases"; // sql databases
 import { StorageTrigger } from "./StepsStorage"; // storage
 import { FeedTrigger } from "./StepsWeb"; // web
 import { MailboxTrigger } from "./StepsMailbox"; // messaging
+import { DeviceTrigger } from "./StepsDevices"; // devices
+import { TriggerList } from "./TriggerList"; // several triggers
+import { isSeveral, recordFor, triggersOf, withTrigger } from "./triggers";
 
-export type TriggerKind = "webhook" | "schedule" | "topic" | "manual" | "failed" | "chat" | "form" | "app" | "database" | "storage" | "redis" | "feed" | "mailbox"; // chat trigger, forms-and-resume, app triggers, sql databases, storage, web
+export type TriggerKind = "webhook" | "schedule" | "topic" | "manual" | "failed" | "chat" | "form" | "app" | "database" | "storage" | "redis" | "feed" | "mailbox" | "device_connect"; // chat trigger, forms-and-resume, app triggers, sql databases, storage, web
 
 
 const KINDS: { kind: TriggerKind; label: string; hint: string }[] = [
@@ -45,6 +51,7 @@ const KINDS: { kind: TriggerKind; label: string; hint: string }[] = [
   { kind: "redis", label: "Redis", hint: "A message published on a Redis channel" }, // storage
   { kind: "feed", label: "A feed", hint: "A new item in an RSS, Atom or JSON feed: a blog's post, a site's news" }, // web
   { kind: "mailbox", label: "New email", hint: "A new message in a folder of any mailbox (IMAP)" }, // messaging
+  { kind: "device_connect", label: "A device's event", hint: "An event a device on Device Connect sends: an alarm, a reading out of range" }, // devices
 ];
 
 export function triggerOf(trigger: unknown): { kind: TriggerKind; settings: Record<string, unknown> } {
@@ -105,21 +112,35 @@ export function Copy(props: { text: string; label: string }) {
   );
 }
 
-export function TriggerSettings(props: { definition: Definition; record: WorkflowRecord; onChange: (d: Definition) => void }) {
-  const { kind: written, settings } = triggerOf(props.definition.trigger);
+export function TriggerSettings(props: {
+  definition: Definition;
+  record: WorkflowRecord;
+  onChange: (d: Definition) => void;
+  /** Of several triggers, the one changed here (the first unless it says), and another picked. */
+  index?: number;
+  onPick?: (index: number) => void;
+}) {
+  const all = triggersOf(props.definition);
+  const at = Math.min(Math.max(props.index ?? 0, 0), all.length - 1);
+  const current = all[at] ?? { trigger: undefined };
+  // Its own address, of several: /hooks/<hook>/<its name>.
+  const record = recordFor(props.record, current.name);
+  const put = (trigger: unknown) => props.onChange(withTrigger(props.definition, at, trigger));
+  const { kind: written, settings } = triggerOf(current.trigger);
   // app triggers: a trigger named after an app is that app's own.
   const kind: TriggerKind = DATABASE_TRIGGERS.includes(written) ? "database" : KINDS.some((k) => k.kind === written && k.kind !== "app") ? written : "app"; // sql databases
-  const set = (k: TriggerKind, s: Record<string, unknown>) => props.onChange({ ...props.definition, trigger: { [k]: s } });
+  const set = (k: TriggerKind, s: Record<string, unknown>) => put({ [k]: s });
   const choose = (k: TriggerKind) =>
     k !== kind &&
     // forms-and-resume: a form starts with one field. app triggers: an app's trigger starts from its first.
     (k === "app"
-      ? props.onChange({ ...props.definition, trigger: newAppTrigger() })
+      ? put(newAppTrigger())
       : k === "database" // sql databases
-      ? props.onChange({ ...props.definition, trigger: newDatabaseTrigger() })
-      : set(k, k === "schedule" ? { every: "1h" } : k === "form" ? { title: "Contact us", fields: [{ name: "email", label: "E-mail", type: "email", required: true }] } : k === "storage" ? { credential: "", folder: "in", every: "5m" } : {}));
+      ? put(newDatabaseTrigger())
+      : set(k, k === "schedule" ? { every: "1h" } : k === "form" ? { title: "Contact us", fields: [{ name: "email", label: "E-mail", type: "email", required: true }] } : k === "storage" ? { credential: "", folder: "in", every: "5m" } : k === "device_connect" ? { credential: "" } : {}));
   return (
     <div className="trigger-settings">
+      <TriggerList definition={props.definition} at={at} onPick={(i) => props.onPick?.(i)} onChange={props.onChange} /> {/* several triggers */}
       <div className="tg-kinds" role="radiogroup" aria-label="What starts it">
         {KINDS.map((k) => (
           <button key={k.kind} type="button" role="radio" aria-checked={k.kind === kind} className={k.kind === kind ? "here" : ""} title={k.hint} onClick={() => choose(k.kind)}>
@@ -133,10 +154,10 @@ export function TriggerSettings(props: { definition: Definition; record: Workflo
       <p className="tg-lead">{KINDS.find((k) => k.kind === kind)?.hint}.</p>
       {kind === "webhook" && (
         <Webhook
-          record={props.record}
+          record={record}
           token={typeof settings.token === "string" ? settings.token : ""}
           credential={typeof settings.credential === "string" ? settings.credential : undefined}
-          sample={props.definition.sample}
+          sample={current.sample ?? props.definition.sample}
           allowFrom={Array.isArray(settings.allow_from) ? settings.allow_from.map(String) : typeof settings.allow_from === "string" ? addressesOf(settings.allow_from) : []}
           onToken={(t) => set("webhook", webhookSettings(settings, { token: t || undefined, credential: undefined }))}
           onCredential={(c) => set("webhook", webhookSettings(settings, { credential: c, token: undefined }))}
@@ -144,10 +165,12 @@ export function TriggerSettings(props: { definition: Definition; record: Workflo
           steps={props.definition.steps}
           stream={settings.stream}
           onStream={(stream) => set("webhook", webhookSettings(settings, { stream }))} // a webhook's answer as it is written
+          idempotency={settings.idempotency}
+          onIdempotency={(idempotency) => set("webhook", webhookSettings(settings, { idempotency }))} // a webhook's repeats taken as one
         />
       )}
       {/* cron-schedules: every so often, or at set times in a time zone */}
-      {kind === "schedule" && <Schedule settings={settings} onChange={(s) => set("schedule", s)} />}
+      {kind === "schedule" && <Schedule settings={settings} workflow={props.record.id} onChange={(s) => set("schedule", s)} />}
       {kind === "topic" && (
         <div className="tg-section">
           <label className="tg-field">
@@ -178,14 +201,16 @@ export function TriggerSettings(props: { definition: Definition; record: Workflo
         </div>
       )}
       {/* forms-and-resume */}
-      {kind === "form" && <FormTriggerSettings settings={settings} address={props.record.form} onChange={(s) => set("form", s)} />}
+      {kind === "form" && <FormTriggerSettings settings={settings} address={record.form} onChange={(s) => set("form", s)} />}
       {kind === "manual" && (
         <p className="tg-note">
           <Symbol d={SYMBOLS.info} /> Make it live, then press Run - or call <code>POST /api/workflows/{props.record.id}/run</code>.
+          {isSeveral(props.definition) && " A workflow has one Run button, whatever its triggers: it starts from this one."}
         </p>
       )}
-      {kind === "app" && <AppTrigger app={written} settings={settings} record={props.record} onChange={(t) => props.onChange({ ...props.definition, trigger: t })} />}
-      {kind === "database" && <DatabaseTrigger kind={written} settings={settings} onChange={(t) => props.onChange({ ...props.definition, trigger: t })} />} {/* sql databases */}
+      {kind === "app" && <AppTrigger app={written} settings={settings} record={record} onChange={put} />}
+      {(kind === "webhook" || kind === "app") && <TriggerLanes settings={settings} app={kind === "app"} onChange={(s) => put({ [written]: s })} />}
+      {kind === "database" && <DatabaseTrigger kind={written} settings={settings} onChange={put} />} {/* sql databases */}
       {kind === "failed" && (
         <div className="tg-section">
           <div className="tg-segments" role="radiogroup" aria-label="Whose failed runs">
@@ -210,7 +235,17 @@ export function TriggerSettings(props: { definition: Definition; record: Workflo
             {settings.workflow === undefined
               ? "It runs for each failed run of every workflow that sends its failed runs here (When a run fails, in that workflow's settings). "
               : "It runs for each record that workflow sends to CatchErr, from when this one is live. "}
-            <code>value</code> is the record, <code>trigger.error</code> why its run failed, <code>trigger.step</code> where, <code>trigger.name</code> in which workflow,{" "}
+            <code>value</code> is the record, <code>trigger.error</code> why its run failed, <code>trigger.step</code> where,{" "}
+            {/* several triggers: trigger.name is this trigger's own */}
+            {isSeveral(props.definition) ? (
+              <>
+                <code>{settings.workflow === undefined ? "trigger.workflow_name" : "trigger.workflow"}</code> in which workflow (<code>trigger.name</code> is this trigger&apos;s),{" "}
+              </>
+            ) : (
+              <>
+                <code>trigger.name</code> in which workflow,{" "}
+              </>
+            )}
             <code>trigger.run</code> which run.
           </p>
         </div>
@@ -220,7 +255,8 @@ export function TriggerSettings(props: { definition: Definition; record: Workflo
       {kind === "feed" && <FeedTrigger settings={settings} onChange={(s) => set("feed", s)} />} {/* web */}
       {/* messaging */}
       {kind === "mailbox" && <MailboxTrigger settings={settings} onChange={(s) => set("mailbox", s)} />}
-      {kind === "chat" && <ChatTrigger definition={props.definition} record={props.record} settings={settings} onChange={(s) => set("chat", s)} />}
+      {kind === "device_connect" && <DeviceTrigger settings={settings} onChange={(s) => set("device_connect", s)} />} {/* devices */}
+      {kind === "chat" && <ChatTrigger definition={props.definition} record={record} settings={settings} onChange={(s) => set("chat", s)} />}
       <RunsAtOnce definition={props.definition} onChange={props.onChange} />
       <ExpectedRuns definition={props.definition} scheduled={kind === "schedule"} onChange={props.onChange} />
       <Timeout definition={props.definition} onChange={props.onChange} />
@@ -394,6 +430,9 @@ function Webhook(props: {
   steps: unknown;
   stream: unknown;
   onStream: (stream: unknown) => void;
+  /** The trigger's `idempotency`: a repeat of a call, by its key, answered as the first was. */
+  idempotency: unknown;
+  onIdempotency: (idempotency: unknown) => void;
 }) {
   const [shown, setShown] = useState(false);
   const signIn = props.credential !== undefined;
@@ -469,7 +508,9 @@ function Webhook(props: {
       )}
       <WebhookAddresses value={props.allowFrom} onChange={props.onAllowFrom} /> {/* webhook guards */}
       <WebhookStream steps={props.steps} value={props.stream} onChange={props.onStream} />
+      <WebhookRepeats value={props.idempotency} streams={Boolean(props.stream)} onChange={props.onIdempotency} />
       {props.record.hook && <WebhookRefusals workflow={props.record.id} />}
+      {props.record.hook && Boolean(props.idempotency) && <RepeatsSeen workflow={props.record.id} />}
       {curl && (
         <div className="tg-field">
           <span className="tg-name">Try it from a terminal</span>

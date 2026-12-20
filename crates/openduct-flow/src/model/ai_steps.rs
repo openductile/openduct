@@ -63,7 +63,15 @@ impl Reader {
         let own: &[&str] = match kind {
             "classify" => &["text", "categories", "several", "other", "default"],
             "sentiment" => &["text", "labels"],
-            "extract" => &["text", "fields", "schema"],
+            "extract" => &[
+                "text",
+                "fields",
+                "schema",
+                "number_style",
+                "date_order",
+                "sources",
+                "unsupported",
+            ],
             _ => &["text", "length", "style", "piece_size"],
         };
         if let Some(k) = s
@@ -123,11 +131,14 @@ impl Reader {
     fn ai_with_schema(&mut self, s: &Map<String, Json>, at: &str) -> Result<Kind, String> {
         let mut rest = s.clone();
         let schema = rest.remove("schema").unwrap_or(Json::Null);
+        let sources = sources(s, at)?;
+        rest.remove("sources");
+        rest.remove("unsupported");
         crate::schema::check(&schema).map_err(|e| format!("{at}.schema: {e}"))?;
         let spec = crate::apps::app("ai").ok_or_else(|| format!("{at}: no ai step"))?;
         let app = self.app(spec, &rest, at)?;
         Ok(Kind::Ai(Box::new(AiStep {
-            task: Task::Ask { schema },
+            task: Task::Ask { schema, sources },
             credential: app.credential,
             fields: app.fields,
             text: None,
@@ -220,6 +231,20 @@ impl Reader {
     }
 }
 
+/// `sources: true` and what a value the text does not support does (`unsupported: review`, `fail` or `keep`).
+fn sources(s: &Map<String, Json>, at: &str) -> Result<Option<crate::ai_steps::Unsupported>, String> {
+    let on = flag(s, "sources", at, false)?;
+    let mode = match s.get("unsupported") {
+        None | Some(Json::Null) => Some(crate::ai_steps::Unsupported::Review),
+        Some(given) => crate::ai_steps::Unsupported::of(given.as_str().filter(|m| !m.is_empty())),
+    }
+    .ok_or_else(|| format!("{at}.unsupported: review, fail or keep"))?;
+    if !on && s.contains_key("unsupported") {
+        return Err(format!("{at}.unsupported: with sources: true"));
+    }
+    Ok(on.then_some(mode))
+}
+
 fn extract(s: &Map<String, Json>, at: &str) -> Result<Task, String> {
     match (s.get("fields"), s.get("schema")) {
         (Some(_), Some(_)) => Err(format!("{at}: fields or a schema, not both")),
@@ -228,9 +253,19 @@ fn extract(s: &Map<String, Json>, at: &str) -> Result<Task, String> {
         )),
         (None, Some(schema)) => {
             crate::schema::check(schema).map_err(|e| format!("{at}.schema: {e}"))?;
+            if let Some(k) = ["number_style", "date_order"]
+                .iter()
+                .find(|k| s.contains_key(**k))
+            {
+                return Err(format!(
+                    "{at}.{k}: for fields with as_written: true, not for a schema of your own"
+                ));
+            }
             Ok(Task::Extract {
                 schema: schema.clone(),
                 simple: false,
+                written: crate::ai_steps::Written::default(),
+                sources: sources(s, at)?,
             })
         }
         (Some(list), None) => {
@@ -251,24 +286,59 @@ fn extract(s: &Map<String, Json>, at: &str) -> Result<Task, String> {
                 }
                 fields.push(field);
             }
+            let written = crate::ai_steps::Written {
+                fields: fields
+                    .iter()
+                    .filter(|f| f.as_written)
+                    .map(|f| (f.name.clone(), f.kind.clone()))
+                    .collect(),
+                // Checked here, so a style that is none fails when the workflow is read, not on a document.
+                number_style: match text(s.get("number_style")) {
+                    None => None,
+                    Some(style) => {
+                        openduct_value::written::read_number("0", style)
+                            .map_err(|_| format!("{at}.number_style: how the documents write numbers, as \"1.234,56\", \"1,234.56\" or a language (\"de-DE\")"))?;
+                        Some(style.to_owned())
+                    }
+                },
+                date_order: match text(s.get("date_order")) {
+                    None => None,
+                    Some(order) if openduct_value::written::is_order(order) => Some(order.trim().to_owned()),
+                    Some(_) => return Err(format!("{at}.date_order: day_first or month_first")),
+                },
+            };
+            if written.fields.is_empty()
+                && let Some(k) = ["number_style", "date_order"]
+                    .iter()
+                    .find(|k| s.contains_key(**k))
+            {
+                return Err(format!(
+                    "{at}.{k}: for fields with as_written: true, and none has it"
+                ));
+            }
             Ok(Task::Extract {
                 schema: crate::ai_steps::schema_of(&fields),
                 simple: true,
+                written,
+                sources: sources(s, at)?,
             })
         }
     }
 }
 
 fn field(item: &Json, place: &str) -> Result<crate::ai_steps::Field, String> {
-    let (name, kind, about, required) = match item {
-        Json::String(name) => (name.clone(), "string".to_owned(), None, false),
+    let (name, kind, about, required, as_written, derived) = match item {
+        Json::String(name) => (name.clone(), "string".to_owned(), None, false, false, false),
         Json::Object(o) => {
-            if let Some(k) = o
-                .keys()
-                .find(|k| !matches!(k.as_str(), "name" | "type" | "description" | "required"))
-            {
+            if let Some(k) = o.keys().find(|k| {
+                !matches!(
+                    k.as_str(),
+                    "name" | "type" | "description" | "required" | "as_written" | "derived"
+                )
+            }) {
                 return Err(format!(
-                    "{place}.{k}: not one of its settings (name, type, description, required)"
+                    "{place}.{k}: not one of its settings (name, type, description, required, as_written, \
+                     derived)"
                 ));
             }
             (
@@ -276,6 +346,8 @@ fn field(item: &Json, place: &str) -> Result<crate::ai_steps::Field, String> {
                 text(o.get("type")).unwrap_or("string").to_owned(),
                 description(o.get("description"), place)?,
                 flag(o, "required", place, false)?,
+                flag(o, "as_written", place, false)?,
+                flag(o, "derived", place, false)?,
             )
         }
         _ => return Err(format!("{place}: a field's name, or {{name, type, description}}")),
@@ -294,11 +366,18 @@ fn field(item: &Json, place: &str) -> Result<crate::ai_steps::Field, String> {
             crate::ai_steps::FIELD_TYPES.join(", ")
         ));
     }
+    if as_written && !matches!(kind.as_str(), "number" | "integer" | "date") {
+        return Err(format!(
+            "{place}.as_written: for a number, an integer or a date, not {kind:?}"
+        ));
+    }
     Ok(crate::ai_steps::Field {
         name,
         kind,
         description: about,
         required,
+        as_written,
+        derived,
     })
 }
 

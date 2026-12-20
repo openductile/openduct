@@ -1,0 +1,126 @@
+format: 2
+name: Website chat on Channel Talk answered first by an AI agent, refunds and complaints left to staff
+description: >-
+  When a customer writes in your Channel Talk website chat, an AI agent answers routine questions at once, in the
+  customer's language - Korean, Japanese or English - from your help pages and, for "where is my order", from the
+  order in Shopify under the customer's email. Refunds and complaints are not the agent's: a message that mentions
+  one (in any of the three languages) gets a short note that a colleague will take over, and is left open for your
+  staff in Channel Talk; so is anything the agent says it cannot answer. It remembers each conversation for a day.
+  The customer's email is used to find the order and is not given to the model, and email addresses and phone
+  numbers in a message are masked. In Channel Talk, add a webhook for user chat messages to this workflow's address
+  with its token. Needs: a Channel Talk credential called channel_talk, a Shopify credential called shopify, and an
+  AI credential called model.
+category: Support
+trigger:
+  # Left empty here: each workflow made from the template is given a token of its own.
+  webhook: { token: "" }
+# What a test runs on: a customer's message as Channel Talk sends it.
+sample:
+  event: push
+  type: message
+  entity:
+    id: 65a1f0c2e9b7d4e6f8a3b2c1
+    chatType: userChat
+    chatId: 65a1efb8c7d6e5f4a3b2c1d0
+    personType: user
+    personId: 65a1ef90a1b2c3d4e5f60718
+    plainText: "안녕하세요, 주문한 머그컵 배송은 언제 오나요?"
+  refers:
+    user: { id: 65a1ef90a1b2c3d4e5f60718, name: 김민지, profile: { email: minji@example.com } }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the shop's name, and your help site (the agent reads pages under it by their path).
+      shop: '{{ "Haus & Holz" }}'
+      help_site: '{{ "https://help.example.com" }}'
+      help_paths: '{{ "shipping, returns, payment, sizes, care" }}'
+      # The name the customer sees the answer come from (30 characters at most).
+      bot: '{{ "Shop assistant" }}'
+  # Only what a customer writes: the team's and the bot's own messages are left alone.
+  - where: '{{ And(value.type = "message", value.entity.personType = "user", Not(IsBlank(Trim(Coalesce(value.entity.plainText, ""))))) }}'
+  # Refunds and complaints go to staff, whatever the language.
+  - name: route
+    set:
+      to: >-
+        {{ With({ message: value.entity },
+        if(regex_match(lower(message.plainText), "refund|환불|complaint|불만|返金|クレーム|苦情"), "staff", "agent answers")) }}
+      # The words a customer is told when a colleague takes over, in the language they wrote in.
+      handover_text: >-
+        {{ If(regex_match(value.entity.plainText, "[가-힣]"), "담당 직원이 곧 이어서 도와드리겠습니다. 잠시만 기다려 주세요.",
+        If(regex_match(value.entity.plainText, "[ぁ-んァ-ン]"), "担当スタッフが引き継ぎます。少々お待ちください。",
+        "A colleague will take over here shortly - thank you for waiting.")) }}
+  - name: orders
+    if:
+      when: '{{ And(steps.route.to = "agent answers", Not(IsBlank(value.refers.user.profile.email))) }}'
+      then:
+        - name: found
+          shopify:
+            action: find_orders
+            credential: shopify
+            search: '{{ "email:" & Lower(Trim(value.refers.user.profile.email)) }}'
+            limit: 3
+          retry: { attempts: 2, wait: 10s }
+          on_error: continue
+  - name: facts
+    set:
+      orders: >-
+        {{ ForAll(If(IsTable(steps.found), steps.found, []) As o, { number: o.name, placed: Left(o.createdAt, 10), paid: o.displayFinancialStatus, status: o.displayFulfillmentStatus,
+        tracking: Coalesce(First(First(o.fulfillments).trackingInfo).url, "not shipped yet") }) }}
+  - name: answered
+    if:
+      when: '{{ steps.route.to = "agent answers" }}'
+      then:
+        - name: agent
+          agent:
+            credential: model
+            instructions: >-
+              {{ "You answer customers of " & steps.settings.shop & " in its website chat, in the language the customer writes in
+              (Korean, Japanese or English), in at most four short sentences. For questions about how things work,
+              read the help page that fits (its paths: " & steps.settings.help_paths & ") before you answer, and answer only from
+              it. For questions about an order, use the customer's orders given with the message, and give the
+              status and the tracking link when there is one. You cannot refund, cancel or change anything. Set
+              handover to true when the customer wants one of those, is unhappy, or when neither the help pages nor
+              the orders answer the question - never guess." }}
+            input: >-
+              {{ "Customer: " & Left(value.entity.plainText, 2000) & Char(10) & Char(10) & "The customer's orders: " &
+              If(CountRows(steps.facts.orders) = 0, "none found", JSON(steps.facts.orders)) }}
+            tools:
+              - name: help_page
+                description: The text of one of the shop's help pages, by its path (as shipping or returns).
+                parameters:
+                  type: object
+                  properties: { path: { type: string, description: "The page's path, as shipping" } }
+                  required: [path]
+                web: { url: '{{ steps.settings.help_site & "/" & regex_replace(args.path, "[^A-Za-z0-9/_-]", "") }}', format: text, max_chars: 8000 }
+            allow: [help_page]
+            memory: { key: "{{ value.entity.chatId }}", window: 10, forget_after: 1d }
+            output:
+              schema:
+                type: object
+                properties:
+                  reply: { type: string, maxLength: 1200 }
+                  handover: { type: boolean }
+                required: [reply, handover]
+            max_turns: 5
+            max_tool_calls: 3
+            # What a test run plays in place of asking a model.
+            sample:
+              - says: '{"reply": "안녕하세요! 주문 #1042는 발송되었습니다. 배송 조회: https://www.dhl.com/track?id=JD014600006281230704", "handover": false}'
+          retry: { attempts: 2, wait: 10s }
+          on_error: continue
+  - name: reply
+    set:
+      text: >-
+        {{ If(And(steps.route.to = "agent answers", Not(Coalesce(steps.agent.json.handover, true)), Not(IsBlank(steps.agent.json.reply))),
+        steps.agent.json.reply, steps.route.handover_text) }}
+      by: '{{ If(And(steps.route.to = "agent answers", Not(Coalesce(steps.agent.json.handover, true)), Not(IsBlank(steps.agent.json.reply))), "agent", "staff") }}'
+  - name: send
+    channel_talk:
+      action: send_message
+      credential: channel_talk
+      chat_id: "{{ value.entity.chatId }}"
+      text: "{{ steps.reply.text }}"
+      bot_name: "{{ steps.settings.bot }}"
+    # Not sent again on a failure: a second try could answer the customer twice.
+    retry: { attempts: 1 }
+  - respond: { status: 200, body: { answered_by: "{{ steps.reply.by }}" } }

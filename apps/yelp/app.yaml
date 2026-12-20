@@ -1,0 +1,129 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Yelp: written by hand from Yelp's Places API reference (read 2026-12-19), each page with its OpenAPI definition:
+# Search (https://docs.developer.yelp.com/reference/v3_business_search: GET /v3/businesses/search, up to 240
+# businesses, limit and offset), Phone Search (https://docs.developer.yelp.com/reference/v3_business_phone_search),
+# Business details (https://docs.developer.yelp.com/reference/v3_business_info), Reviews
+# (https://docs.developer.yelp.com/reference/v3_business_reviews: up to three excerpts; its sort_by takes yelp_sort
+# alone) and Autocomplete (https://docs.developer.yelp.com/reference/v3_autocomplete). The key is a bearer token;
+# a refusal is {error: {code, description}}. Labels and descriptions are our own words.
+format: 2
+app: yelp
+name: Yelp
+category: data
+description: "Local businesses on Yelp: businesses found by what they do and where, or by phone number, one business's details, excerpts of its reviews, and suggestions for words being typed."
+docs: https://docs.developer.yelp.com/reference/v3_business_search
+hosts: [api.yelp.com]
+base_url: "https://api.yelp.com/v3"
+sign_in:
+  - id: yelp
+    label: An API key
+    fields:
+      - { name: api_key, label: "The API key (yelp.com/developers/v3/manage_app)", secret: true }
+    headers: { Authorization: "Bearer {{ credential.api_key }}" }
+# Yelp's refusals: {error: {code, description}}.
+error: "status >= 400 && type(value) == map && has(value.error) && type(value.error) == map ? (has(value.error.description) ? string(value.error.description) : string(value.error.code)) : null"
+default_action: search_businesses
+actions:
+  search_businesses:
+    label: Search businesses
+    description: >-
+      Businesses that match a search - by words, category, price or opening time - near a place or a point, each
+      with its id, name, rating, number of reviews, price, phone, address, categories and distance in metres. Give
+      a location, or a latitude and longitude. Yelp leaves out businesses with no reviews. It reads up to 200 (50 a
+      page) unless you say how many.
+    method: GET
+    path: /businesses/search
+    inputs:
+      - { name: term, label: "What to search for (pizza, plumber, a business's name)" }
+      - { name: location, label: "Near this place (a city, a postcode, an address); or give latitude and longitude" }
+      - { name: latitude, label: "Or near this latitude", kind: number }
+      - { name: longitude, label: "And this longitude", kind: number }
+      - { name: categories, label: "Only these categories, by alias, separated by commas (bars,french)" }
+      - { name: radius, label: "Within about this distance, in metres (at most 40000)", kind: number }
+      - { name: sort_by, label: "Order: best_match (when empty), rating, review_count or distance" }
+      - { name: price, label: "Only these price levels, separated by commas: 1, 2, 3, 4" }
+      - { name: open_now, label: "Only businesses open now (not with open_at)", kind: boolean }
+      - { name: open_at, label: "Only businesses open at this time, in seconds since 1970 (not with open_now)", kind: number }
+      - { name: attributes, label: "Other filters, separated by commas (hot_and_new, reservation, wheelchair_accessible, ...)" }
+      - { name: locale, label: "Language and country, such as en_US" }
+      - { name: limit, label: "At most this many (up to 50)", kind: number }
+      - { name: offset, label: "Leave out this many from the start (up to 1000)", kind: number }
+    query:
+      term: "{{ input.term }}"
+      location: "{{ input.location }}"
+      latitude: "{{ input.latitude }}"
+      longitude: "{{ input.longitude }}"
+      categories: "{{ input.categories }}"
+      radius: "{{ input.radius }}"
+      sort_by: "{{ input.sort_by }}"
+      price: "{{ input.price }}"
+      open_now: "{{ input.open_now }}"
+      open_at: "{{ input.open_at }}"
+      attributes: "{{ input.attributes }}"
+      locale: "{{ input.locale }}"
+      limit: "{{ Coalesce(input.limit, 50) }}"
+      offset: "{{ input.offset }}"
+    items: value.businesses
+    next: >-
+      (has(input.limit) && input.limit != null) || (has(input.offset) && input.offset != null)
+      || size(value.businesses) < 50
+      || (page == null ? 0 : int(page.offset)) + 50 >= value.total
+      ? null : {'offset': (page == null ? 0 : int(page.offset)) + 50}
+    max_pages: 4
+    output: { id: text, alias: text, name: text, url: text, image_url: text, rating: number, review_count: number, price: text, phone: text, display_phone: text, categories: list, coordinates: record, location: record, transactions: list, distance: number, is_closed: boolean }
+  get_business:
+    label: Look up a business
+    description: "One business in full by its id or alias: name, rating, number of reviews, price, phone, address, categories, opening hours, photos and whether its owner has claimed it."
+    method: GET
+    path: "/businesses/{{ input.business_id }}"
+    inputs:
+      - { name: business_id, label: "The business's id (22 characters) or alias", required: true }
+      - { name: locale, label: "Language and country, such as en_US" }
+    query: { locale: "{{ input.locale }}" }
+    output: { id: text, alias: text, name: text, url: text, image_url: text, rating: number, review_count: number, price: text, phone: text, display_phone: text, categories: list, coordinates: record, location: record, photos: list, hours: list, special_hours: list, transactions: list, is_claimed: boolean, is_closed: boolean }
+  get_reviews:
+    label: Get a business's reviews
+    description: "Excerpts of a business's reviews, in Yelp's own order - up to three, Yelp's reference says - each with its rating, text, time, address and who wrote it. Yelp gives this to the Enhanced and Premium plans."
+    method: GET
+    path: "/businesses/{{ input.business_id }}/reviews"
+    inputs:
+      - { name: business_id, label: "The business's id (22 characters) or alias", required: true }
+      - { name: locale, label: "Language and country, such as en_US" }
+      - { name: limit, label: "At most this many (20 when empty; up to 50)", kind: number }
+      - { name: offset, label: "Leave out this many from the start (up to 1000)", kind: number }
+    query:
+      locale: "{{ input.locale }}"
+      limit: "{{ input.limit }}"
+      offset: "{{ input.offset }}"
+    items: value.reviews
+    max_pages: 1
+    output: { id: text, url: text, text: text, rating: number, time_created: text, user: record }
+  search_by_phone:
+    label: Search by phone number
+    description: "The businesses with a phone number, given with + and the country code (such as +14155550123), each as Search businesses gives it."
+    method: GET
+    path: /businesses/search/phone
+    inputs:
+      - { name: phone, label: "The phone number, with + and the country code (such as +14155550123)", required: true }
+      - { name: locale, label: "Language and country, such as en_US" }
+    query: { phone: "{{ input.phone }}", locale: "{{ input.locale }}" }
+    items: value.businesses
+    max_pages: 1
+    output: { id: text, alias: text, name: text, url: text, image_url: text, rating: number, review_count: number, price: text, phone: text, display_phone: text, categories: list, coordinates: record, location: record, transactions: list, is_closed: boolean }
+  autocomplete:
+    label: Suggest as someone types
+    description: "What Yelp suggests for the words typed so far: terms (each with text), businesses (id and name) and categories (alias and title), near a point when you give one."
+    method: GET
+    path: /autocomplete
+    inputs:
+      - { name: text, label: "What has been typed", required: true }
+      - { name: latitude, label: "Near this latitude (with a longitude)", kind: number }
+      - { name: longitude, label: "Near this longitude (with a latitude)", kind: number }
+      - { name: locale, label: "Language and country, such as en_US" }
+    query:
+      text: "{{ input.text }}"
+      latitude: "{{ input.latitude }}"
+      longitude: "{{ input.longitude }}"
+      locale: "{{ input.locale }}"
+    output: { terms: list, businesses: list, categories: list }

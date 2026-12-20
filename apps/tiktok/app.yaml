@@ -1,0 +1,328 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# TikTok: written by hand from TikTok for Developers' documentation (https://developers.tiktok.com/doc), read
+# 2026-12-13 from the Internet Archive's copies (web.archive.org) of late November and early December 2026, as the
+# site itself was not reachable from where this was written. Each page by its "Last updated" date: Content Posting
+# API "Get Started - Direct Post" (August 4, 2026), "Direct Post" (November 25, 2026: POST
+# /v2/post/publish/video/init/, post_info and source_info, PULL_FROM_URL or FILE_UPLOAD, upload_url valid an hour,
+# the PUT with Content-Range, error codes), "Upload" (November 26, 2026: POST /v2/post/publish/inbox/video/init/),
+# "Photo" (November 25, 2026: POST /v2/post/publish/content/init/, DIRECT_POST or MEDIA_UPLOAD, up to 35
+# photo_images, photo_cover_index from 0), "Query Creator Info" (November 26, 2026: POST
+# /v2/post/publish/creator_info/query/, 20 a minute), "Get Post Status" (November 26, 2026: POST
+# /v2/post/publish/status/fetch/, 30 a minute), "Media Transfer Guide" (August 4, 2026: chunks of 5 to 64 MB, a file
+# under 5 MB sent whole), "Content Sharing Guidelines" (August 4, 2026); Display API "Get User Info" (November 25,
+# 2026: GET /v2/user/info/, fields by scope), "List Videos" (August 4, 2026: POST /v2/video/list/, cursor and
+# has_more, up to 20 a page), "Video Object" (November 26, 2026); "Scopes Reference", "Rate Limits" and "Error
+# Handling" (November 30, 2026: {data, error: {code, message, log_id}}, code "ok" when it worked); Login Kit "Web"
+# (November 26, 2026: https://www.tiktok.com/v2/auth/authorize/ with client_key, scopes joined by commas, a static
+# https redirect URI) and "Get User Access Token" and "Refresh User Access Token" (November 30, 2026: POST
+# https://open.tiktokapis.com/v2/oauth/token/ with client_key and client_secret; access tokens last 2 hours, refresh
+# tokens 180 days and are rotated on each refresh). Labels and descriptions are written for OpenDuct.
+format: 2
+app: tiktok
+name: TikTok
+category: social
+description: "Videos and photos on TikTok: posted to your profile (from an address or a run's file) after TikTok's creator check, or sent to your TikTok inbox as drafts to finish in the app; a post's status; your profile and public videos read; and a run for each new video."
+docs: https://developers.tiktok.com/doc/content-posting-api-get-started
+hosts: ["*.tiktokapis.com", www.tiktok.com]
+base_url: https://open.tiktokapis.com
+sign_in:
+  - id: tiktok
+    label: Connect TikTok
+    oauth2:
+      authorize: https://www.tiktok.com/v2/auth/authorize/
+      token: https://open.tiktokapis.com/v2/oauth/token/
+      # TikTok takes its scopes joined by commas: one entry.
+      scopes: ["user.info.basic,user.info.profile,user.info.stats,video.list,video.publish,video.upload"]
+      client_id_name: client_key
+    headers: { Authorization: "Bearer {{ credential.access_token }}" }
+# Every answer is {data, error: {code, message, log_id}}: a code other than "ok" means it did not work. An upload's
+# answer has no such body.
+error: >-
+  type(value) == map && has(value.error) && type(value.error) == map && has(value.error.code) && value.error.code != 'ok'
+  ? value.error.code + (has(value.error.message) && value.error.message != '' ? ': ' + value.error.message : '')
+  : null
+check: get_user_info
+default_action: upload_draft_from_url
+actions:
+  get_creator_info:
+    label: Get what you may post
+    description: >-
+      What TikTok says the account may post now: its name and nickname (show it, so it is clear where a post goes),
+      who it may post for (privacy_level_options), whether comments, duets and stitches are off in its settings, and
+      the longest video it may post. TikTok refuses it when the account cannot post more for now.
+    method: POST
+    path: /v2/post/publish/creator_info/query/
+    headers: { Content-Type: "application/json; charset=UTF-8" }
+    body: none
+    result: &creator >-
+      {'nickname': value.data.creator_nickname, 'username': value.data.creator_username,
+       'avatar_url': has(value.data.creator_avatar_url) ? value.data.creator_avatar_url : null,
+       'privacy_level_options': value.data.privacy_level_options,
+       'comment_disabled': has(value.data.comment_disabled) ? value.data.comment_disabled : false,
+       'duet_disabled': has(value.data.duet_disabled) ? value.data.duet_disabled : false,
+       'stitch_disabled': has(value.data.stitch_disabled) ? value.data.stitch_disabled : false,
+       'max_video_post_duration_sec': has(value.data.max_video_post_duration_sec) ? value.data.max_video_post_duration_sec : null}
+    output: { nickname: text, username: text, avatar_url: text, privacy_level_options: list, comment_disabled: boolean, duet_disabled: boolean, stitch_disabled: boolean, max_video_post_duration_sec: number }
+  post_video_from_url:
+    label: Post a video from an address
+    description: >-
+      A video posted to your profile: what the account may post asked first (as TikTok requires), then TikTok
+      fetches the video from its address - one on a domain or address prefix verified for your app at TikTok. Who
+      sees it is yours to choose (one of Get what you may post's options); comments, duets and stitches stay off
+      unless allowed. Gives the publish id (Get a post's status follows it) and the account's nickname. An app
+      TikTok has not audited may post only to a private account, seen by its owner only.
+    write: true
+    method: POST
+    path: /v2/post/publish/creator_info/query/
+    headers: &json { Content-Type: "application/json; charset=UTF-8" }
+    body: none
+    result: &creator_data value.data
+    inputs: &video_inputs
+      - { name: video_url, label: "The video's address (on a domain or prefix verified for your app)", required: true }
+      - &privacy { name: privacy_level, label: "Who sees it: PUBLIC_TO_EVERYONE, MUTUAL_FOLLOW_FRIENDS, FOLLOWER_OF_CREATOR or SELF_ONLY - one the account may use", required: true }
+      - { name: title, label: "Its caption, with #hashtags and @mentions (up to 2,200 characters)" }
+      - &allow_comment { name: allow_comment, label: "Allow comments", kind: boolean }
+      - { name: allow_duet, label: "Allow duets", kind: boolean }
+      - { name: allow_stitch, label: "Allow stitches", kind: boolean }
+      - { name: cover_at_ms, label: "The frame used as its cover, in milliseconds (the first when empty)", kind: number }
+      - &brand_organic { name: your_brand, label: "It promotes yourself or your own business (labelled Promotional content)", kind: boolean }
+      - &brand_content { name: branded_content, label: "It promotes another brand, paid (labelled Paid partnership; not with SELF_ONLY)", kind: boolean }
+      - &aigc { name: ai_generated, label: "It is AI-generated (labelled so)", kind: boolean }
+    then:
+      - method: POST
+        path: /v2/post/publish/video/init/
+        send:
+          post_info: &video_post_info
+            title: "{{ input.title }}"
+            privacy_level: "{{ input.privacy_level }}"
+            disable_comment: "{{ Not(input.allow_comment = true) }}"
+            disable_duet: "{{ Not(input.allow_duet = true) }}"
+            disable_stitch: "{{ Not(input.allow_stitch = true) }}"
+            video_cover_timestamp_ms: "{{ input.cover_at_ms }}"
+            brand_organic_toggle: "{{ input.your_brand = true }}"
+            brand_content_toggle: "{{ input.branded_content = true }}"
+            is_aigc: "{{ input.ai_generated = true }}"
+          source_info: { source: PULL_FROM_URL, video_url: "{{ input.video_url }}" }
+        result: &posted "{'publish_id': value.data.publish_id, 'nickname': input.answers[0].creator_nickname, 'username': input.answers[0].creator_username}"
+    output: &posted_out { publish_id: text, nickname: text, username: text }
+  post_video_file:
+    label: Post a video file
+    description: >-
+      A run's video (MP4, MOV or WebM) posted to your profile: what the account may post asked first (as TikTok
+      requires), then the video sent whole to TikTok's upload address. Who sees it is yours to choose; comments,
+      duets and stitches stay off unless allowed. Gives the publish id (Get a post's status follows it) and the
+      account's nickname. An app TikTok has not audited may post only to a private account, seen by its owner only.
+    write: true
+    method: POST
+    path: /v2/post/publish/creator_info/query/
+    headers: *json
+    body: none
+    result: *creator_data
+    inputs:
+      - &video_file { name: file, label: "The video (a run's file, from an earlier step)", required: true, kind: record }
+      - &video_type { name: type, label: "Its type - video/mp4, video/quicktime or video/webm - when the file's own is not one of them" }
+      - *privacy
+      - { name: title, label: "Its caption, with #hashtags and @mentions (up to 2,200 characters)" }
+      - *allow_comment
+      - { name: allow_duet, label: "Allow duets", kind: boolean }
+      - { name: allow_stitch, label: "Allow stitches", kind: boolean }
+      - { name: cover_at_ms, label: "The frame used as its cover, in milliseconds (the first when empty)", kind: number }
+      - *brand_organic
+      - *brand_content
+      - *aigc
+    then:
+      - method: POST
+        path: /v2/post/publish/video/init/
+        send:
+          post_info: *video_post_info
+          source_info: &whole_file
+            source: FILE_UPLOAD
+            video_size: "{{ input.file.size }}"
+            chunk_size: "{{ input.file.size }}"
+            total_chunk_count: 1
+      - method: PUT
+        url: &upload_url "{{ input.previous.data.upload_url }}"
+        body: raw
+        send: &video_bytes '{{ If(IsBlank(input.type), input.file, { file: input.file.file, name: input.file.name, type: input.type, size: input.file.size }) }}'
+        headers: &range
+          Content-Type: "{{ If(IsBlank(input.type), input.file.type, input.type) }}"
+          Content-Range: '{{ "bytes 0-" & Text(input.file.size - 1) & "/" & Text(input.file.size) }}'
+        result: "{'publish_id': input.previous.data.publish_id, 'nickname': input.answers[0].creator_nickname, 'username': input.answers[0].creator_username}"
+    output: *posted_out
+  post_photos:
+    label: Post photos
+    description: >-
+      Up to 35 photos, by their addresses (on a domain or prefix verified for your app), posted to your profile as
+      one photo post: what the account may post asked first (as TikTok requires). A title and a description; who
+      sees it is yours to choose; comments stay off unless allowed; music added if asked. Gives the publish id. An
+      app TikTok has not audited may post only to a private account, seen by its owner only.
+    write: true
+    method: POST
+    path: /v2/post/publish/creator_info/query/
+    headers: *json
+    body: none
+    result: *creator_data
+    inputs:
+      - &photo_urls { name: photo_urls, label: "The photos' addresses, separated by commas (up to 35; on a domain or prefix verified for your app)", required: true }
+      - *privacy
+      - &photo_title { name: title, label: "Its title (up to 90 characters)" }
+      - &photo_description { name: description, label: "Its description, with #hashtags and @mentions (up to 4,000 characters)" }
+      - &cover { name: cover, label: "Which photo is the cover, counted from 0 (the first when empty)", kind: number }
+      - *allow_comment
+      - { name: add_music, label: "Add TikTok's recommended music", kind: boolean }
+      - *brand_organic
+      - *brand_content
+      - *aigc
+    then:
+      - method: POST
+        path: /v2/post/publish/content/init/
+        send:
+          post_info:
+            title: "{{ input.title }}"
+            description: "{{ input.description }}"
+            privacy_level: "{{ input.privacy_level }}"
+            disable_comment: "{{ Not(input.allow_comment = true) }}"
+            auto_add_music: "{{ input.add_music = true }}"
+            brand_organic_toggle: "{{ input.your_brand = true }}"
+            brand_content_toggle: "{{ input.branded_content = true }}"
+            is_aigc: "{{ input.ai_generated = true }}"
+          source_info: &photos
+            source: PULL_FROM_URL
+            photo_images: '{{ ForAll(Split(input.photo_urls, ",") As u, TrimEnds(u)) }}'
+            photo_cover_index: "{{ If(IsBlank(input.cover), 0, input.cover) }}"
+          post_mode: DIRECT_POST
+          media_type: PHOTO
+        result: *posted
+    output: *posted_out
+  upload_draft_from_url:
+    label: Send a video to your TikTok inbox
+    description: >-
+      A video, by its address (on a domain or prefix verified for your app), sent to your TikTok inbox as a draft:
+      you finish it - caption, sound, who sees it - and post it in the TikTok app, from its notification. At most 5
+      drafts waiting in 24 hours. Gives the publish id.
+    write: true
+    method: POST
+    path: /v2/post/publish/inbox/video/init/
+    headers: *json
+    inputs:
+      - { name: video_url, label: "The video's address (on a domain or prefix verified for your app)", required: true }
+    send:
+      source_info: { source: PULL_FROM_URL, video_url: "{{ input.video_url }}" }
+    result: "{'publish_id': value.data.publish_id}"
+    output: &draft_out { publish_id: text }
+  upload_draft_file:
+    label: Send a video file to your TikTok inbox
+    description: >-
+      A run's video (MP4, MOV or WebM) sent whole to TikTok as a draft in your TikTok inbox: you finish it - caption,
+      sound, who sees it - and post it in the TikTok app, from its notification. At most 5 drafts waiting in 24
+      hours. Gives the publish id.
+    write: true
+    method: POST
+    path: /v2/post/publish/inbox/video/init/
+    headers: *json
+    inputs:
+      - *video_file
+      - *video_type
+    send:
+      source_info: *whole_file
+    then:
+      - method: PUT
+        url: *upload_url
+        body: raw
+        send: *video_bytes
+        headers: *range
+        result: "{'publish_id': input.previous.data.publish_id}"
+    output: *draft_out
+  upload_photos_draft:
+    label: Send photos to your TikTok inbox
+    description: >-
+      Up to 35 photos, by their addresses (on a domain or prefix verified for your app), sent to your TikTok inbox
+      as one draft photo post, with a title and a description: you finish and post it in the TikTok app. Gives the
+      publish id.
+    write: true
+    method: POST
+    path: /v2/post/publish/content/init/
+    headers: *json
+    inputs:
+      - *photo_urls
+      - *photo_title
+      - *photo_description
+      - *cover
+    send:
+      post_info: { title: "{{ input.title }}", description: "{{ input.description }}" }
+      source_info: *photos
+      post_mode: MEDIA_UPLOAD
+      media_type: PHOTO
+    result: "{'publish_id': value.data.publish_id}"
+    output: *draft_out
+  get_post_status:
+    label: Get a post's status
+    description: >-
+      Where a post or draft is, by its publish id: PROCESSING_UPLOAD or PROCESSING_DOWNLOAD (TikTok is taking it),
+      SEND_TO_USER_INBOX (a draft waits in the inbox), PUBLISH_COMPLETE (posted) or FAILED (with TikTok's reason);
+      and the post's id once it is public and has passed TikTok's moderation (usually within a minute, at times
+      hours).
+    method: POST
+    path: /v2/post/publish/status/fetch/
+    headers: *json
+    inputs:
+      - { name: publish_id, label: "The publish id a post or a draft gave", required: true }
+    send: { publish_id: "{{ input.publish_id }}" }
+    result: >-
+      {'status': value.data.status,
+       'fail_reason': has(value.data.fail_reason) ? value.data.fail_reason : null,
+       'post_ids': has(value.data.publicaly_available_post_id) ? value.data.publicaly_available_post_id.map(i, string(i)) : [],
+       'uploaded_bytes': has(value.data.uploaded_bytes) ? value.data.uploaded_bytes : null,
+       'downloaded_bytes': has(value.data.downloaded_bytes) ? value.data.downloaded_bytes : null}
+    output: { status: text, fail_reason: text, post_ids: list, uploaded_bytes: number, downloaded_bytes: number }
+  get_user_info:
+    label: Get your profile
+    description: >-
+      The account signed in as: its open id, name and picture; with its bio, link, username and whether it is
+      verified, and its numbers of followers, follows, likes and videos, when asked (those need the
+      user.info.profile and user.info.stats scopes).
+    method: GET
+    path: /v2/user/info/
+    query:
+      fields: '{{ If(input.more = true, "open_id,union_id,avatar_url,display_name,bio_description,profile_deep_link,is_verified,username,follower_count,following_count,likes_count,video_count", "open_id,union_id,avatar_url,display_name") }}'
+    inputs:
+      - { name: more, label: "With the bio, link, username and numbers", kind: boolean }
+    result: value.data.user
+    output: { open_id: text, union_id: text, avatar_url: text, display_name: text, bio_description: text, profile_deep_link: text, is_verified: boolean, username: text, follower_count: number, following_count: number, likes_count: number, video_count: number }
+  list_videos:
+    label: List your videos
+    description: >-
+      Your public videos, newest first (up to 20 a page, as many pages as asked): each with its id, title,
+      description, when it was posted, length, link, cover picture (its address lasts 6 hours) and its views, likes,
+      comments and shares.
+    method: POST
+    path: /v2/video/list/
+    query:
+      fields: id,create_time,title,video_description,duration,share_url,embed_link,cover_image_url,view_count,like_count,comment_count,share_count
+    headers: *json
+    inputs:
+      - { name: limit, label: "How many a page (20 when empty; up to 20)", kind: number }
+    send:
+      max_count: "{{ If(IsBlank(input.limit), 20, Min(20, input.limit)) }}"
+    items: >-
+      value.data.videos.map(v, {'id': v.id, 'title': has(v.title) ? v.title : '',
+        'description': has(v.video_description) ? v.video_description : '',
+        'posted_at': has(v.create_time) ? v.create_time : null, 'seconds': has(v.duration) ? v.duration : null,
+        'link': has(v.share_url) ? v.share_url : null, 'embed_link': has(v.embed_link) ? v.embed_link : null,
+        'cover_image_url': has(v.cover_image_url) ? v.cover_image_url : null,
+        'views': has(v.view_count) ? v.view_count : 0, 'likes': has(v.like_count) ? v.like_count : 0,
+        'comments': has(v.comment_count) ? v.comment_count : 0, 'shares': has(v.share_count) ? v.share_count : 0})
+    next: "value.data.has_more == true ? {'cursor': value.data.cursor} : null"
+    page_in: body
+    max_pages: 5
+    output: { id: text, title: text, description: text, posted_at: number, seconds: number, link: text, embed_link: text, cover_image_url: text, views: number, likes: number, comments: number, shares: number }
+triggers:
+  new_video:
+    label: A new video of yours
+    description: "Each new public video on your profile - posted here, in the app or elsewhere - asked every 15 minutes, with its title, link and numbers."
+    poll:
+      action: list_videos
+      id: item.id
+      newest_first: true
+      every: 15m

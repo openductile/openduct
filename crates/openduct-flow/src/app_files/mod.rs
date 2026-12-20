@@ -21,11 +21,15 @@ mod engine;
 mod examples; // test runs
 pub(crate) mod follow_ups; // messaging
 pub mod generate; // app generator: apps made from an API description or an MCP server
+pub mod header_row; // rows by column names
+#[cfg(test)]
+mod header_row_tests;
 pub mod hook; // app triggers
 mod http_sign; // an HTTP step with an app's credential
 mod jwt; // a signed token a sign-in makes itself
 #[cfg(test)]
 mod jwt_tests;
+mod keys; // the header a service honours a request's key in
 mod login; // a token asked for with a name and a password
 pub(crate) mod mcp_action; // app generator
 mod none_found; // a refusal that means a list is empty
@@ -36,6 +40,7 @@ pub(crate) mod query; // lists and records in an action's query
 mod reads; // the names an expression may read where it is
 pub mod recorded;
 mod recorded_triggers; // app triggers
+mod refuse; // what an action refuses before anything is sent
 mod request_sign; // a signature of each request's query
 #[cfg(test)]
 mod request_tests;
@@ -57,11 +62,13 @@ mod xml_answer; // an answer in XML, read into records
 
 use std::sync::RwLock;
 
+pub(crate) use definition::host_matches; // the send guard: a messaging service's hosts
 pub use definition::{Action, AppDef, BodyKind, Field, Grant, Input, OAuth2, SignIn, TOKEN_FIELDS, Wait};
 pub use engine::{Answer, answer, request};
 pub use examples::example; // test runs
 pub(crate) use http_sign::sign_http;
 pub use jwt::Jwt;
+pub use keys::KeyHeader;
 
 mod built_in {
     include!(concat!(env!("OUT_DIR"), "/apps.rs"));
@@ -109,6 +116,9 @@ const STEPS: &[&str] = &[
     "extract_file",
     "convert",
     "file_details",
+    "picture",
+    "read_einvoice",
+    "intake",
     "mysql",     // sql databases
     "sqlserver", // sql databases
 ];
@@ -123,6 +133,7 @@ const CREDENTIALS: &[&str] = &[
     "test",
     "mysql",     // sql databases
     "sqlserver", // sql databases
+    "nats",      // devices
     // storage places
     "azure_blob",
     "gcs",
@@ -420,6 +431,14 @@ error: value.error.message
     #[test]
     fn every_built_in_app_reads() {
         let ids: Vec<&str> = all().iter().map(|a| a.id.as_str()).collect();
+        // Each one is read and joins the others: one left out would have its recorded exchanges go unchecked.
+        for (source, text) in built_in::BUILT_IN {
+            let app = AppDef::parse(text, source).unwrap_or_else(|e| panic!("{e}"));
+            assert!(
+                shipped(&app.id).is_some(),
+                "{source}: left out - its name or a sign-in's is taken"
+            );
+        }
         for id in ["telegram", "slack", "discord", "teams", "google_chat", "whatsapp"] {
             assert!(ids.contains(&id), "{id} missing from {ids:?}");
         }

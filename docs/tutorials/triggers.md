@@ -47,6 +47,8 @@ For reports, checks and anything to do at regular times.
 - **`value`** is `{ "scheduled_at": "2026-11-17T09:00:00Z" }` - the time it was due, so a run can ask for "the day
   before" with `{{ DateAdd(DateTimeValue(value.scheduled_at), -1, "days") }}`.
 - **In a cluster** each time runs once, on one node, and goes on while any node is up.
+- **Give or take**, on any schedule, starts each run up to that long after its time instead of on the dot - never
+  before it; `value.planned_at` says when. See [give or take](../studio/triggers.md#give-or-take).
 
 ## Schedule: at set times
 

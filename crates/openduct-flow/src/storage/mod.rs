@@ -38,6 +38,7 @@ mod ftp;
 mod listen;
 pub mod local;
 pub(crate) mod net; // vector stores and messaging: MongoDB's and the mailbox's connections are opened as storage's are
+pub mod off_site; // whole files kept off the machine: backups
 pub mod paths;
 pub mod redis;
 mod remote;
@@ -433,6 +434,87 @@ async fn run_files(
             target.label(),
             STEP_TIME.as_secs()
         )),
+    }
+}
+
+/// A run's file shared `via` a store (`share_file`): written to it - at `path`, or in a folder of its own under
+/// [`crate::files::share::VIA_FOLDER`] - and an address presigned that gets it for `expires`. The object stays in the
+/// store when the address stops working: the store's own rules (a lifecycle rule on the folder) take it away.
+pub(crate) async fn share_via(
+    effects: &dyn Effects,
+    via: &str,
+    file: &crate::files::FileData,
+    path: Option<String>,
+    expires: Duration,
+) -> Result<Value, String> {
+    let target = target(effects, &Place::Credential(via.to_owned()))?;
+    let presigns = match &target {
+        Target::S3(_) | Target::Test => true,
+        Target::Cloud(_, c) => cloud::presigns(&c.kind),
+        _ => false,
+    };
+    if !presigns {
+        return Err(format!(
+            "via: {via} is a {} credential: a link is given by a store - S3 (and the stores that speak its API), \
+             Azure Blob Storage or Google Cloud Storage",
+            target.label()
+        ));
+    }
+    let path = match path {
+        Some(p) => p,
+        None => format!(
+            "{}/{}/{}",
+            crate::files::share::VIA_FOLDER,
+            cloud::web::random_hex(16)?,
+            file.name
+        ),
+    };
+    let shown = |test: &str| {
+        Value::from_json(&json!({
+            "url": null, "test": test, "via": via, "path": path, "name": file.name, "type": file.media_type,
+            "size": file.bytes.len(),
+        }))
+    };
+    if let Err(test) = effects.storage().allows(true) {
+        return Ok(shown(test));
+    }
+    let work = async {
+        let mut session = match &target {
+            Target::S3(c) => remote::Session::S3(Box::new(s3::Session::new(effects, c, None)?)),
+            Target::Cloud(name, c) => remote::Session::Cloud(Box::new(
+                cloud::Session::open(effects, name, c, &cloud::Within::default()).await?,
+            )),
+            _ => return Ok(shown("not sent")),
+        };
+        let rel = session.path(&path)?;
+        if rel.name().is_none() {
+            return Err("path: where in the store, with a name at its end".to_owned());
+        }
+        session.write(&rel, file, false).await?;
+        let made = match &session {
+            remote::Session::S3(s) => s.presign(&rel, "GET", expires),
+            remote::Session::Cloud(s) => s.presign(&rel, "GET", expires),
+            _ => Err("via: not a store that gives addresses".to_owned()),
+        };
+        session.close().await;
+        let mut out = match made? {
+            Value::Record(r) => (*r).clone(),
+            _ => Record::new(),
+        };
+        out.shift_remove("method");
+        for (k, v) in [
+            ("via", json!(via)),
+            ("name", json!(file.name)),
+            ("type", json!(file.media_type)),
+            ("size", json!(file.bytes.len())),
+        ] {
+            out.insert(k.to_owned(), Value::from_json(&v));
+        }
+        Ok(Value::record(out))
+    };
+    match tokio::time::timeout(STEP_TIME, work).await {
+        Ok(done) => done,
+        Err(_) => Err(format!("{via} took more than {}s", STEP_TIME.as_secs())),
     }
 }
 

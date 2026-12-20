@@ -1,0 +1,131 @@
+format: 2
+name: Limit each team's model calls through OpenRouter and log every one
+description: >-
+  One address your internal tools and agents call instead of OpenRouter itself. Each call names its team; the
+  workflow counts the team's calls for the day, lets the call through to OpenRouter with your one key while the team
+  is under its daily limit, and writes a line for it - team, day, model, tokens and what it cost in US dollars - to a
+  table you can sort and export. A team over its limit gets a clear 429 saying when it may call again, and nothing
+  is spent; a model that is not on your list is refused with 400. The answer goes back to the caller with what is
+  left of the day's calls. The messages go to the model as the caller sent them, and only their sizes are logged,
+  never their words. Needs: an OpenRouter credential called openrouter, two data tables - model_calls_per_day
+  (columns key, team, day, calls) and model_calls (columns key, team, model, answer_id, prompt_tokens,
+  completion_tokens, cost_usd, at) - and callers that post team, messages and (if they wish) model to this
+  workflow's address with the header "x-openduct-token: <this workflow's token>".
+category: AI
+trigger:
+  webhook: { token: "" }
+# What a test runs on: a call from an internal tool.
+sample:
+  team: support
+  model: openai/gpt-4o
+  messages:
+    - { role: system, content: Answer in one short sentence. }
+    - { role: user, content: "What does HTTP status 429 mean?" }
+  max_tokens: 200
+  temperature: 0.2
+steps:
+  - name: settings
+    set:
+      # Change these to your own: each team's calls a day (and the limit for a team not named), the models callers
+      # may ask for, the one used when a call names none, and the time zone a day is counted in.
+      per_day: '{{ { support: 500, sales: 200, engineering: 2000 } }}'
+      per_day_other: "{{ 50 }}"
+      models: '{{ ["openai/gpt-4o", "openai/gpt-4o-mini", "mistralai/mistral-small-3.2-24b-instruct"] }}'
+      model: '{{ "openai/gpt-4o-mini" }}'
+      timezone: '{{ "Europe/London" }}'
+  - name: call
+    set:
+      team: '{{ Lower(Trim(Coalesce(team, "unknown"))) }}'
+      model: "{{ Coalesce(model, steps.settings.model) }}"
+      # The counter's key: the team and the day, as support:2026-12-19.
+      key: '{{ Lower(Trim(Coalesce(team, "unknown"))) & ":" & format_time(now(), "%Y-%m-%d", steps.settings.timezone) }}'
+      limit: '{{ Coalesce(Column(steps.settings.per_day, Lower(Trim(Coalesce(team, "unknown")))), steps.settings.per_day_other) }}'
+  - name: not_allowed
+    if:
+      when: "{{ Or(Not(steps.call.model in steps.settings.models), IsEmpty(Coalesce(messages, []))) }}"
+      then:
+        - name: refused
+          respond:
+            status: 400
+            body:
+              error: >-
+                {{ If(IsEmpty(Coalesce(messages, [])), "Send messages: a list of records with role and content.",
+                "This model is not on the list: " & steps.call.model) }}
+        - stop: {}
+  - name: used
+    table: { name: model_calls_per_day, action: get, where: { key: "{{ steps.call.key }}" }, limit: 1 }
+  - name: count
+    set:
+      calls: "{{ Coalesce(First(Coalesce(steps.used, [])).calls, 0) }}"
+  - name: over
+    if:
+      when: "{{ steps.count.calls >= steps.call.limit }}"
+      then:
+        - name: limited
+          respond:
+            status: 429
+            headers: { retry-after: "3600" }
+            body:
+              error: >-
+                {{ "The " & steps.call.team & " team has used its " & steps.call.limit & " model calls for today; it may call again tomorrow (" &
+                steps.settings.timezone & ")." }}
+        - stop: {}
+  # Counted before the call, so calls that come at the same moment cannot all slip under the limit.
+  - name: counted
+    if:
+      when: "{{ IsEmpty(Coalesce(steps.used, [])) }}"
+      then:
+        - name: first_today
+          table:
+            name: model_calls_per_day
+            action: upsert
+            key: key
+            row: { key: "{{ steps.call.key }}", team: "{{ steps.call.team }}", day: '{{ Right(steps.call.key, 10) }}', calls: "{{ 1 }}" }
+      else:
+        - name: one_more
+          table:
+            name: model_calls_per_day
+            action: update
+            where: { key: "{{ steps.call.key }}" }
+            set: { calls: "{{ row.calls + 1 }}" }
+  - name: answer
+    openrouter:
+      action: chat
+      credential: openrouter
+      model: "{{ steps.call.model }}"
+      messages: "{{ messages }}"
+      max_tokens: "{{ value.max_tokens }}"
+      temperature: "{{ value.temperature }}"
+      user: "{{ steps.call.team }}"
+    retry: { attempts: 2, wait: 5s }
+    on_error: continue
+  - name: logged
+    table:
+      name: model_calls
+      action: insert
+      row:
+        key: "{{ steps.call.key }}"
+        team: "{{ steps.call.team }}"
+        model: "{{ Coalesce(steps.answer.model, steps.call.model) }}"
+        answer_id: '{{ Coalesce(steps.answer.id, "failed: " & steps.answer.error) }}'
+        prompt_tokens: "{{ Coalesce(steps.answer.usage.prompt_tokens, 0) }}"
+        completion_tokens: "{{ Coalesce(steps.answer.usage.completion_tokens, 0) }}"
+        cost_usd: "{{ Coalesce(steps.answer.usage.cost, 0) }}"
+        at: "{{ now() }}"
+  - name: failed
+    if:
+      when: "{{ Not(IsBlank(steps.answer.error)) }}"
+      then:
+        - name: model_down
+          respond:
+            status: 502
+            body: { error: '{{ "The model could not answer just now: " & steps.answer.error }}' }
+        - stop: {}
+  - name: reply
+    respond:
+      status: 200
+      body:
+        answer: "{{ First(steps.answer.choices).message.content }}"
+        model: "{{ steps.answer.model }}"
+        usage: "{{ steps.answer.usage }}"
+        calls_left_today: "{{ steps.call.limit - steps.count.calls - 1 }}"

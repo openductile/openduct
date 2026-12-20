@@ -16,7 +16,7 @@ function address(url: unknown): string {
   return short(String(url ?? "").replace(/^https?:\/\//, ""), 30) || "?";
 }
 
-/** A web step's line: `fetch example.com/page`, `crawl example.com (depth 2)`. */
+/** A web step's line: `fetch example.com/page`, `the tables of example.com/rates`, `crawl example.com (depth 2)`. */
 export function webSummary(f: Fields): string {
   const action = String(f.action ?? "fetch");
   const from = f.from !== undefined && f.url === undefined ? `the page in ${short(f.from, 24)}` : address(f.url);
@@ -24,6 +24,10 @@ export function webSummary(f: Fields): string {
     case "select": {
       const names = Object.keys((f.fields ?? {}) as Fields);
       return `pick ${names.length ? short(names.join(", "), 22) : "fields"} from ${from}`;
+    }
+    case "tables": {
+      if (f.table === "all") return `the tables of ${from}`;
+      return Number(f.table ?? 1) > 1 ? `table ${String(f.table)} of ${from}` : `a table of ${from}`;
     }
     case "crawl":
       return `crawl ${from} (depth ${String(f.depth ?? 1)}, ${String(f.max_pages ?? 10)} pages)`;

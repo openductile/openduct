@@ -3,7 +3,10 @@
 # Postmark: written by hand from Postmark's API reference, read 2026-12-04: https://postmarkapp.com/developer/api/overview
 # (the X-Postmark-Server-Token header, the {ErrorCode, Message} refusals), /email-api (POST /email),
 # /templates-api (POST /email/withTemplate, GET /templates), /messages-api (GET /messages/outbound/{messageid}/details)
-# and /bounce-api (GET /bounces: count up to 500, count + offset up to 10,000).
+# and /bounce-api (GET /bounces: count up to 500, count + offset up to 10,000); read again 2026-12-14: /email-api
+# (POST /email/batch: up to 500 messages, 50 MB a call; each message's Attachments as Name, Content in Base64 and
+# ContentType) and /webhooks (Bounce, SpamComplaint, Delivery, SubscriptionChange, Open and Click, each posted with
+# a RecordType; a webhook may carry custom HTTP headers or basic auth).
 format: 2
 app: postmark
 name: Postmark
@@ -17,6 +20,7 @@ sign_in:
     label: A server's API token
     fields:
       - { name: server_token, label: "The server's API token (Servers → your server → API Tokens)", secret: true }
+      - { name: webhook_secret, label: "A token for its webhook's X-OpenDuct-Token header, for delivery events", secret: true, optional: true }
     headers:
       X-Postmark-Server-Token: "{{ credential.server_token }}"
       Accept: application/json
@@ -29,21 +33,23 @@ actions:
       One email, as text, HTML or both, from an address or domain confirmed in Postmark, to up to 50 people across To,
       Cc and Bcc; with a tag and details of your own kept with it. Gives back its MessageID.
     write: true
+    sends: email
     method: POST
     path: /email
     inputs:
       - { name: from, label: "From (an address or domain confirmed in Postmark)", required: true }
-      - { name: to, label: "To (addresses, separated by commas)", required: true }
+      - { name: to, label: "To (addresses, separated by commas)", required: true, recipient: email }
       - { name: subject, label: Subject, required: true }
       - { name: text, label: The message as plain text }
       - { name: html, label: The message as HTML }
-      - { name: cc, label: Cc }
-      - { name: bcc, label: Bcc }
+      - { name: cc, label: Cc, recipient: email }
+      - { name: bcc, label: Bcc, recipient: email }
       - { name: reply_to, label: Reply to }
       - { name: tag, label: "A tag, to count these emails together (such as receipt)" }
       - { name: metadata, label: "Details of your own kept with it, as an order number (a record)", kind: record }
       - { name: message_stream, label: "The message stream (outbound, the transactional one, by default)" }
       - { name: track_opens, label: Track opens, kind: boolean }
+      - { name: attachments, label: "Files, each a record of Name, Content (in Base64) and ContentType", kind: list }
     send:
       From: "{{ input.from }}"
       To: "{{ input.to }}"
@@ -57,6 +63,7 @@ actions:
       Metadata: "{{ input.metadata }}"
       MessageStream: "{{ input.message_stream }}"
       TrackOpens: "{{ input.track_opens }}"
+      Attachments: "{{ input.attachments }}"
     output: &sent { To: text, SubmittedAt: text, MessageID: text, ErrorCode: number, Message: text }
   send_with_template:
     label: Send an email from a template
@@ -64,20 +71,22 @@ actions:
       An email made from one of the server's Postmark templates (by its id or alias), filled in with the values given -
       a receipt, a password reset, a welcome. Gives back its MessageID.
     write: true
+    sends: email
     method: POST
     path: /email/withTemplate
     inputs:
       - { name: from, label: "From (an address or domain confirmed in Postmark)", required: true }
-      - { name: to, label: "To (addresses, separated by commas)", required: true }
+      - { name: to, label: "To (addresses, separated by commas)", required: true, recipient: email }
       - { name: template_alias, label: "The template's alias, such as password-reset" }
       - { name: template_id, label: "Or its id (from List templates)", kind: number }
       - { name: model, label: "The values the template fills in (a record, such as name and action_url)", kind: record }
-      - { name: cc, label: Cc }
-      - { name: bcc, label: Bcc }
+      - { name: cc, label: Cc, recipient: email }
+      - { name: bcc, label: Bcc, recipient: email }
       - { name: reply_to, label: Reply to }
       - { name: tag, label: "A tag, to count these emails together" }
       - { name: metadata, label: "Details of your own kept with it (a record)", kind: record }
       - { name: message_stream, label: "The message stream (outbound by default)" }
+      - { name: attachments, label: "Files, each a record of Name, Content (in Base64) and ContentType", kind: list }
     send:
       From: "{{ input.from }}"
       To: "{{ input.to }}"
@@ -90,7 +99,23 @@ actions:
       Tag: "{{ input.tag }}"
       Metadata: "{{ input.metadata }}"
       MessageStream: "{{ input.message_stream }}"
+      Attachments: "{{ input.attachments }}"
     output: *sent
+  batch_email:
+    label: Send emails in one batch
+    description: >-
+      Up to 500 emails in one call - a report to many, a notice to every customer - each a record as Send an email
+      sends it (From, To, Subject, TextBody, HtmlBody, Tag, Metadata, MessageStream); gives back each one's MessageID,
+      or why it was refused, in the same order.
+    write: true
+    method: POST
+    path: /email/batch
+    inputs:
+      - { name: messages, label: "The emails, each a record of From, To, Subject, TextBody or HtmlBody and the rest", required: true, kind: list }
+    send: "{{ input.messages }}"
+    refuse: "size(input.messages) > 500 ? 'at most 500 emails a batch' : null"
+    result: "{'sent': value.filter(m, m.ErrorCode == 0).size(), 'refused': value.filter(m, m.ErrorCode != 0).size(), 'messages': value}"
+    output: { sent: number, refused: number, messages: list }
   get_message:
     label: Read a sent email
     description: >-
@@ -140,3 +165,42 @@ actions:
     next: "(page == null ? 0 : int(page.Offset)) + size(value.Templates) < value.TotalCount ? {'Offset': string((page == null ? 0 : int(page.Offset)) + 100)} : null"
     max_pages: 10
     output: { TemplateId: number, Name: text, Alias: text, TemplateType: text, Active: boolean, LayoutTemplate: text }
+triggers:
+  delivery_event:
+    label: An email delivered, bounced, complained about, opened or clicked
+    description: >-
+      Each delivery event of a message stream's emails as Postmark posts it - Bounce, SpamComplaint, Delivery,
+      SubscriptionChange, Open, Click - in one shape: event (delivered, bounced, soft_bounced, complained,
+      unsubscribed, opened, clicked or other), to, message_id, provider, reason, at; and Postmark's own as record.
+    inputs:
+      - { name: events, label: "Only these, separated by commas: Bounce, SpamComplaint, Delivery, SubscriptionChange, Open, Click", description: "all of them when empty" }
+    webhook:
+      signature: { header: x-openduct-token, algorithm: token }
+      secret: webhook_secret
+      id: "value.RecordType + ':' + ('MessageID' in value ? value.MessageID : '') + ':' + ('ID' in value ? string(value.ID) : '') + ':' + ('Recipient' in value ? value.Recipient : ('Email' in value ? value.Email : ''))"
+      only: "input.events == null || input.events == '' || input.events.contains(value.RecordType)"
+      event: >-
+        {'event': value.RecordType == 'Delivery' ? 'delivered'
+          : value.RecordType == 'Open' ? 'opened'
+          : value.RecordType == 'Click' ? 'clicked'
+          : value.RecordType == 'SpamComplaint' ? 'complained'
+          : value.RecordType == 'SubscriptionChange' ? (!('SuppressSending' in value) || value.SuppressSending != true ? 'other'
+            : ('SuppressionReason' in value && value.SuppressionReason == 'HardBounce' ? 'bounced'
+            : ('SuppressionReason' in value && value.SuppressionReason == 'SpamComplaint' ? 'complained' : 'unsubscribed')))
+          : value.RecordType == 'Bounce' ? (value.Type in ['HardBounce', 'BadEmailAddress'] ? 'bounced'
+            : value.Type in ['SoftBounce', 'Transient', 'DnsError'] ? 'soft_bounced'
+            : value.Type == 'SpamComplaint' ? 'complained'
+            : value.Type == 'Unsubscribe' ? 'unsubscribed' : 'other')
+          : 'other',
+         'to': 'Email' in value ? value.Email : ('Recipient' in value ? value.Recipient : ''),
+         'message_id': 'MessageID' in value ? value.MessageID : '',
+         'provider': 'postmark',
+         'stream': 'MessageStream' in value ? value.MessageStream : '',
+         'reason': 'Type' in value ? value.Type : ('SuppressionReason' in value ? value.SuppressionReason : ''),
+         'at': 'BouncedAt' in value ? value.BouncedAt : ('DeliveredAt' in value ? value.DeliveredAt
+           : ('ReceivedAt' in value ? value.ReceivedAt : ('ChangedAt' in value ? value.ChangedAt : ''))),
+         'record': value}
+      setup: >-
+        In Postmark, the server → the message stream → Webhooks → Add webhook: the workflow's address as the URL, the
+        events to send (Bounce, Spam Complaint, Delivery, Subscription Change, Open, Click), and under custom headers
+        X-OpenDuct-Token with the credential's webhook token as its value.

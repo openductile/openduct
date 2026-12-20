@@ -1,0 +1,121 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# WATI: written by hand from WATI's API reference (https://docs.wati.io, read 2026-12-19): Authentication (a scoped
+# API token as a bearer token; the workspace's own API host - live-mt-server.wati.io, eu-api.wati.io,
+# ksa-api.wati.io or a dedicated one - with no tenant id in a V3 path), and the V3 operations with the OpenAPI
+# definition each page carries: Send a text message to an active conversation (POST
+# /api/ext/v3/conversations/messages/text {target, text}, answered {message}), Send a file message via a url
+# (.../messages/fileViaUrl {target, file_url, caption}), Send template messages (POST
+# /api/ext/v3/messageTemplates/send {template_name, broadcast_name, recipients: [{phone_number, custom_params:
+# [{name, value}]}]}, answered 200 {success, error, broadcast_id, recipients: [{errors}]} even when it failed), List
+# conversations ({conversation_list}; page_number from 1, page_size up to 100) and Get messages
+# ({message_list}); refusals as {code, message, timestamp}. Labels and descriptions are our own words.
+format: 2
+app: wati
+name: WATI
+category: messaging
+description: "WhatsApp through WATI: a text or a file sent into an open conversation, an approved template sent to a number, and conversations and their messages read."
+docs: https://docs.wati.io/reference/introduction
+hosts: ["*.wati.io"]
+base_url: "https://{{ credential.api_host }}"
+sign_in:
+  - id: wati
+    label: An API token
+    fields:
+      - { name: api_host, label: "Your workspace's API host, the host alone: live-mt-server.wati.io, eu-api.wati.io, ksa-api.wati.io or your own" }
+      - { name: access_token, label: "An API token (WATI, Developers, API keys & agents)", secret: true }
+    headers:
+      Authorization: "Bearer {{ credential.access_token }}"
+error: "status >= 400 && type(value) == map && has(value.message) && value.message != null ? string(value.message) : null"
+default_action: send_template
+check: list_conversations
+actions:
+  send_text:
+    label: Send a text message
+    description: >-
+      A text sent into an active conversation - one whose messaging window is still open; to write first, send a
+      template. WATI answers once it has taken the message, not once it is delivered.
+    write: true
+    method: POST
+    path: /api/ext/v3/conversations/messages/text
+    inputs:
+      - { name: to, label: "The phone number with its country code, digits only (such as 14155552671), or the conversation's id", required: true, recipient: phone }
+      - { name: message, label: "The message", required: true }
+    send:
+      target: "{{ input.to }}"
+      text: "{{ input.message }}"
+    result: value.message
+    output: &message { id: text, text: text, type: text, status: text, owner: boolean, timestamp: text, created: text, conversation_id: text, ticket_id: text, event_type: text, operator_name: text, local_message_id: text, failed_detail: text }
+  send_file:
+    label: Send a file by its address
+    description: A picture, document, video or sound at a public address sent into an open conversation, with a caption if you like.
+    write: true
+    method: POST
+    path: /api/ext/v3/conversations/messages/fileViaUrl
+    inputs:
+      - { name: to, label: "The phone number with its country code, digits only, or the conversation's id", required: true, recipient: phone }
+      - { name: url, label: "The file's public address", required: true }
+      - { name: caption, label: "A caption" }
+    send:
+      target: "{{ input.to }}"
+      file_url: "{{ input.url }}"
+      caption: "{{ input.caption }}"
+    result: value.message
+    output: *message
+  send_template:
+    label: Send a template message
+    description: >-
+      An approved WhatsApp template sent to a number, its fields filled in - the way to write first. The step
+      fails when WATI or the recipient's entry reports an error; delivery itself is told by WATI's webhooks.
+    write: true
+    method: POST
+    path: /api/ext/v3/messageTemplates/send
+    inputs:
+      - { name: to, label: "The phone number with its country code, digits only", required: true, recipient: phone }
+      - { name: template_name, label: "The template's name, as approved", required: true }
+      - { name: broadcast_name, label: "A name for this send (WATI lists it among its campaigns)", required: true }
+      - { name: parameters, label: "The template's fields", description: "A list of records, each with name and value, such as [{name: first_name, value: Jo}].", kind: list }
+      - { name: channel, label: "The channel's name or number to send from (the default one when empty)" }
+    send:
+      channel: "{{ input.channel }}"
+      template_name: "{{ input.template_name }}"
+      broadcast_name: "{{ input.broadcast_name }}"
+      recipients:
+        - phone_number: "{{ input.to }}"
+          custom_params: "{{ input.parameters }}"
+    # WATI answers 200 even for a send it did not take: success false with error, or errors on the recipient.
+    error: >-
+      status >= 400 ? (type(value) == map && has(value.message) && value.message != null ? string(value.message) : null)
+      : (type(value) != map ? null
+      : (has(value.success) && value.success == false ? (has(value.error) && value.error != null ? string(value.error) : 'WATI did not take the template message')
+      : (has(value.recipients) && size(value.recipients) > 0 && has(value.recipients[0].errors) && size(value.recipients[0].errors) > 0 ? value.recipients[0].errors.join('; ') : null)))
+    output: { success: boolean, broadcast_id: text, error: text, recipients: list }
+  list_conversations:
+    label: List conversations
+    description: The workspace's conversations, newest first, every page, each with its id, the contact's name and when it last changed - of one kind of channel if you say.
+    method: GET
+    path: /api/ext/v3/conversations
+    inputs:
+      - { name: channel_type, label: "Only whatsapp, whatsapp_group, instagram, messenger, tiktok, webchat or rcs conversations" }
+    query:
+      page_number: "1"
+      page_size: "100"
+      channel_type: "{{ input.channel_type }}"
+    items: "has(value.conversation_list) ? value.conversation_list : []"
+    next: "!has(value.conversation_list) || size(value.conversation_list) < 100 ? null : {'page_number': string((page == null ? 1 : int(page.page_number)) + 1)}"
+    max_pages: 10
+    output: { id: text, contact_id: text, contact_name: text, channel_type: text, channel_id: text, started_date: text, last_updated: text }
+  get_messages:
+    label: Read a conversation's messages
+    description: The messages of one conversation, newest first, up to 500, each with its text, kind, status and whether the business sent it (owner).
+    method: GET
+    path: "/api/ext/v3/conversations/{{ EncodeUrl(input.target) }}/messages"
+    inputs:
+      - { name: target, label: "The conversation's id, or the phone number with its country code, digits only", required: true }
+    query:
+      page_number: "1"
+      page_size: "100"
+    items: "has(value.message_list) ? value.message_list : []"
+    next: "!has(value.message_list) || size(value.message_list) < 100 ? null : {'page_number': string((page == null ? 1 : int(page.page_number)) + 1)}"
+    max_pages: 5
+    output: *message

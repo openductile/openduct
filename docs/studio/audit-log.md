@@ -10,13 +10,18 @@ back with **Older** (and **Newer**), 100 entries a page, and save the page shown
   app changed; a member added, their role changed, removed; an API token or an MCP token made or revoked; alerts and
   settings changed. A request this list does not name is written all the same, by its method and path: a new kind of
   change cannot go unrecorded.
+- **A late press** on a form or an approval whose run has gone on - an old button in a messenger or an e-mail - is
+  written too (`run.late-press`), with the run, the step, who pressed when they were signed in, and from where:
+  nothing was taken, and the log says someone tried ([forms](forms.md)).
 - **Who:** the person, by their address - or the API token, by its name, with whose it is. Never the token itself.
 - **A change that was refused** is written too, with the answer it got (`403`): an attempt is worth knowing of.
 - **What is not written:** a secret. An entry holds names and the few words that say what was done; a request's
   body is not kept. Reading, a test, a preview and a check change nothing and are not entries; a webhook's delivery
   or a chat's message is a run, in the workflow's history.
 - **Signing in** - and a sign-in that was refused - is the installation's own log, for its admin: the same page,
-  *Sign-ins*.
+  *Sign-ins*. So is each step of [two-factor sign-in](two-factor-sign-in.md#what-guards-it): a password checked with
+  a code still to come, two-factor sign-in turned on or off, new recovery codes, a reset; a workspace asking everyone
+  for a code is the workspace's.
 - **Nobody can change it.** The studio has no request that edits or removes an entry. Each workspace's entries are
   a topic of its own on the broker (`__openduct.audit.<workspace>`), so they are on disk before the entry counts,
   the same on every node of a cluster, and a workspace's admins read their own and no other's. They are kept 400
@@ -46,5 +51,7 @@ back with **Older** (and **Newer**), 100 entries a page, and save the page shown
 - **Searching**: `q` takes words, and an entry is shown when it holds all of them, anywhere - `q=turned` for
   every workflow made live or a draft (`workflow.turned-on`, `workflow.turned-off`), `q=grace@example.com added` for what was added by or about that address,
   `q=refused` among the sign-ins.
+- **Sent elsewhere as it is written:** the installation's admin can stream every entry to a SIEM's webhook, a
+  syslog server or Sentry - see [log streaming](log-streaming.md).
 - An entry is written once its request has been answered. If the broker cannot be reached at that moment, the
   entry goes to the node's own log as an error, in full.

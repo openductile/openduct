@@ -1,0 +1,132 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Speaches (formerly faster-whisper-server): the documented server that puts faster-whisper behind an HTTP API -
+# faster-whisper itself is a library with none. Written by hand from Speaches' own documentation (https://speaches.ai,
+# its source speaches-ai/speaches docs/, read 2026-12-19): Speech-to-Text (POST /v1/audio/transcriptions as a form
+# with file and model; http://localhost:8000), Text-to-Speech (POST /v1/audio/speech), and the API description it
+# publishes (docs/openapi.json, version 0.8.3: the form's fields, Transcription and TranscriptionVerbose,
+# POST /v1/audio/translations, GET /v1/models and GET /v1/registry with task, GET /api/ps, GET /health). Its
+# configuration page is made from src/speaches/config.py (api_key: when set, asked of every request but /health), and
+# the bearer check and its refusals are in src/speaches/dependencies.py. Labels are our own words.
+format: 2
+app: speaches
+name: Speaches (faster-whisper)
+category: ai
+description: "Speech turned into text by faster-whisper on your own Speaches server - a recording transcribed, or translated into English - and text read aloud by its voices."
+docs: "https://speaches.ai/usage/speech-to-text/"
+base_url_field: url
+sign_in:
+  - id: speaches
+    label: "Your Speaches server's address"
+    fields:
+      - { name: url, label: "Its address, such as http://localhost:8000" }
+      - { name: api_key, label: "Its API key (API_KEY), when one is set", secret: true, optional: true }
+    headers: { Authorization: '{{ If(IsBlank(credential.api_key), Blank(), "Bearer " & credential.api_key) }}' }
+# FastAPI's refusals: {detail: "..."}, or {detail: [{msg}]} for a request it cannot read; {message} from /api/ps.
+error: >-
+  status >= 400 && type(value) == map
+  ? ('detail' in value
+      ? (type(value.detail) == string ? value.detail
+        : (type(value.detail) == list && size(value.detail) > 0 && type(value.detail[0]) == map && 'msg' in value.detail[0] ? string(value.detail[0].msg) : 'Speaches refused it'))
+      : ('message' in value ? string(value.message) : null))
+  : null
+check: list_models
+default_action: transcribe
+actions:
+  transcribe:
+    label: Transcribe a recording
+    description: >-
+      A recording's speech written out as text by a faster-whisper model on the server. Ask for verbose_json and the
+      answer also has the language it heard, the recording's length and each segment with its times.
+    write: true
+    method: POST
+    path: /v1/audio/transcriptions
+    body: multipart
+    timeout: 300
+    inputs:
+      - &file { name: file, label: "The recording (a run's file, from an earlier step)", required: true, kind: record }
+      - &model { name: model, label: "The model, such as Systran/faster-whisper-small (one the server has downloaded)", required: true }
+      - { name: language, label: "The language spoken, as a code such as en or de (heard from the recording when empty)" }
+      - &prompt { name: prompt, label: "Words to guide it: names and terms the recording holds" }
+      - &format { name: response_format, label: "json (the text, when empty) or verbose_json (with language, length and segments)" }
+      - &temperature { name: temperature, label: "Randomness (0 when empty)", kind: number }
+      - { name: hotwords, label: "Words it should listen for" }
+    send:
+      file: "{{ input.file }}"
+      model: "{{ input.model }}"
+      language: "{{ input.language }}"
+      prompt: "{{ input.prompt }}"
+      response_format: '{{ Coalesce(input.response_format, "json") }}'
+      temperature: "{{ input.temperature }}"
+      hotwords: "{{ input.hotwords }}"
+    output: { text: text, language: text, duration: number, segments: list }
+  translate:
+    label: Translate a recording into English
+    description: "A recording's speech, in whatever language, written out in English by a faster-whisper model on the server."
+    write: true
+    method: POST
+    path: /v1/audio/translations
+    body: multipart
+    timeout: 300
+    inputs: [*file, *model, *prompt, *format, *temperature]
+    send:
+      file: "{{ input.file }}"
+      model: "{{ input.model }}"
+      prompt: "{{ input.prompt }}"
+      response_format: '{{ Coalesce(input.response_format, "json") }}'
+      temperature: "{{ input.temperature }}"
+    output: { text: text, language: text, duration: number, segments: list }
+  speak:
+    label: Read text aloud
+    description: "The text spoken in a voice by one of the server's speech models, as an audio file of the run for the steps after it."
+    write: true
+    method: POST
+    path: /v1/audio/speech
+    timeout: 300
+    inputs:
+      - { name: input, label: "The text to read aloud", required: true }
+      - { name: model, label: "The speech model, such as speaches-ai/Kokoro-82M-v1.0-ONNX", required: true }
+      - { name: voice, label: "The voice, such as af_heart", required: true }
+      - { name: response_format, label: "mp3 (when empty), wav, flac, opus, aac or pcm" }
+      - { name: speed, label: "How fast (1 when empty)", kind: number }
+    send:
+      model: "{{ input.model }}"
+      input: "{{ input.input }}"
+      voice: "{{ input.voice }}"
+      response_format: '{{ Coalesce(input.response_format, "mp3") }}'
+      speed: "{{ input.speed }}"
+    response: file
+    output: { name: text, type: text, size: number }
+  list_models:
+    label: List the server's models
+    description: "The models the server has downloaded, each with its id, what it is for and its languages; one kind only, when you say which."
+    method: GET
+    path: /v1/models
+    inputs:
+      - &task { name: task, label: "Only models for: automatic-speech-recognition, text-to-speech, speaker-embedding or voice-activity-detection" }
+    query: { task: "{{ input.task }}" }
+    items: value.data
+    max_pages: 1
+    output: { id: text, created: number, object: text, owned_by: text, language: list, task: text }
+  list_registry:
+    label: List models it can download
+    description: "The models the server knows how to download, each with its id, what it is for and its languages."
+    method: GET
+    path: /v1/registry
+    inputs: [*task]
+    query: { task: "{{ input.task }}" }
+    items: value.data
+    max_pages: 1
+    output: { id: text, created: number, object: text, owned_by: text, language: list, task: text }
+  list_loaded:
+    label: Models in memory now
+    description: "The ids of the models the server has loaded in memory at this moment."
+    method: GET
+    path: /api/ps
+    output: { models: list }
+  health:
+    label: Is the server up
+    description: "Whether the server answers (message OK). This address asks for no key."
+    method: GET
+    path: /health
+    output: { message: text }

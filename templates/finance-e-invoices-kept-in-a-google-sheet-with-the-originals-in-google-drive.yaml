@@ -1,0 +1,95 @@
+format: 2
+name: E-invoices kept in a Google Sheet, the originals in Google Drive
+description: >-
+  A business with no accounting software still receives XRechnung, ZUGFeRD, Factur-X and Peppol (UBL) e-invoices -
+  XML files, or PDFs with the XML inside - and has to keep them, readable, for its accountant. Every five minutes this
+  reads the e-invoices attached to new mail in a mailbox (any, over IMAP), checks each one, saves the original in a
+  Google Drive folder under the supplier's name and the invoice's number, and adds a row to a Google Sheet: supplier
+  and VAT id, number, invoice or credit note, dates, currency, net, VAT, total and amount due, the bank account and
+  payment reference, the invoice a credit note corrects, what the checks found, and a link to the original. The
+  sheet is what the monthly file for the accountant and the weekly payment list are made from. Nothing of the invoice
+  goes to a model. Needs: an IMAP credential called invoices-mail, a Google Drive sign-in called drive, a Google
+  Sheets sign-in called sheets, a folder in Drive and a spreadsheet whose sheet E-invoices has the header row Received,
+  Supplier, Supplier VAT id, Number, Type, Issued, Due, Currency, Without VAT, VAT, Total, Amount due, IBAN, BIC,
+  Payment reference, Corrects, Specification, Checked, Problems, Original, Key.
+category: Finance
+trigger:
+  mailbox: { credential: invoices-mail, folder: INBOX, every: 5m }
+# What a test runs on: a new message as this trigger gives it.
+sample:
+  uid: 1003
+  uidvalidity: 1
+  folder: INBOX
+  subject: Invoice EX-2026-0143
+  from: { name: Example Office Supplies, address: invoices@supplies.example.com }
+  to: [{ name: Accounts, address: accounts@example.com }]
+  date: "2026-11-20T09:00:00Z"
+  seen: false
+  text: Please find invoice EX-2026-0143 attached.
+  attachments: [{ name: EX-2026-0143.xml, type: application/xml, size: 9120 }]
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the spreadsheet's id and the Drive folder's id (each the end of its address).
+      spreadsheet_id: '{{ "1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789" }}'
+      folder_id: '{{ "1FolderAbC" }}'
+      filed_folder: '{{ "E-invoices" }}'
+  - name: email
+    mailbox: { action: read, credential: invoices-mail, uid: "{{ value.uid }}" }
+  - name: files
+    for_each:
+      items: "{{ Coalesce(steps.email.attachments, []) }}"
+      steps:
+        - name: read
+          read_einvoice: { file: "{{ item }}", attachments: false }
+        - name: got
+          set: { file: "{{ item }}" }
+  # Each e-invoice in the mail (a mail may carry several); mail with none goes no further.
+  - name: found
+    set:
+      invoices: '{{ Filter(ForAll(Coalesce(steps.files, []) As f, { file: f.got.file, read: f.read }), read.found = true) }}'
+  - where: "{{ CountRows(steps.found.invoices) > 0 }}"
+  - name: each
+    for_each:
+      items: "{{ steps.found.invoices }}"
+      steps:
+        - name: saved
+          google_drive:
+            action: upload_file
+            credential: drive
+            file: "{{ item.file }}"
+            folder_id: "{{ steps.settings.folder_id }}"
+            name: >-
+              {{ regex_replace(Coalesce(item.read.invoice.seller.name, "supplier") & " " & Coalesce(item.read.invoice.number, "no number"),
+              "[^A-Za-z0-9 ._-]+", "-") & If(EndsWith(Lower(Coalesce(item.file.name, "")), ".pdf"), ".pdf", ".xml") }}
+          retry: { attempts: 3, wait: 30s }
+        # Text is written with a ' before it, so the sheet keeps it as written: a number such as 0143 or a date stays text.
+        - name: row
+          google_sheets:
+            action: add_row
+            credential: sheets
+            spreadsheet_id: "{{ steps.settings.spreadsheet_id }}"
+            sheet: E-invoices
+            values: >-
+              {{ With({ i: item.read.invoice, t: item.read.invoice.totals, a: First(item.read.invoice.payment.accounts) }, [
+              "'" & Left(Coalesce(steps.email.date, Text(Now())), 10),
+              "'" & Coalesce(i.seller.name, ""),
+              "'" & Coalesce(i.seller.vat_id, i.seller.tax_id, ""),
+              "'" & Coalesce(i.number, ""),
+              i.type,
+              "'" & Coalesce(i.issue_date, ""),
+              "'" & Coalesce(i.due_date, ""),
+              i.currency,
+              t.without_vat, t.vat, t.with_vat, t.due,
+              "'" & Coalesce(a.iban, ""),
+              "'" & Coalesce(a.bic, ""),
+              "'" & Coalesce(i.payment.reference, ""),
+              "'" & Concat(ForAll(i.preceding_invoices As p, p.number), Value, ", "),
+              item.read.specification & If(IsBlank(item.read.profile), "", " (" & item.read.profile & ")"),
+              If(item.read.valid, "ok", Text(CountRows(item.read.problems)) & " problems"),
+              Concat(ForAll(item.read.problems As p, p.message & " (" & p.rule & ")"), Value, "; "),
+              steps.saved.webViewLink,
+              "'" & Lower(Coalesce(i.seller.vat_id, i.seller.name, "")) & "|" & Coalesce(i.number, "")]) }}
+          retry: { attempts: 3, wait: 30s }
+  - name: filed
+    mailbox: { action: move, credential: invoices-mail, uid: "{{ value.uid }}", to_folder: "{{ steps.settings.filed_folder }}" }

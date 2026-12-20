@@ -2,13 +2,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! The model steps that are not a conversation: `transcribe` (a recording's words, as text), `make_image` (pictures
-//! from a description, as run files) and `speak` (a text read aloud, as an audio run file). Each goes to the
-//! credential's service the way its own documentation says (read 2026-12-04); a service that documents no way to do
-//! it is refused before anything is sent, saying so.
+//! from a description, as run files), `speak` (a text read aloud, as an audio run file) and `make_video` (a video
+//! from a description, as a run file: [`video`]). Each goes to the credential's service the way its own
+//! documentation says (read 2026-12-04; for videos, 2026-12-13); a service that documents no way to do it is refused
+//! before anything is sent, saying so.
 
 mod picture;
 mod speech;
 mod transcribe;
+pub(crate) mod video;
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -24,7 +26,7 @@ use crate::run::{Effects, HttpRequest};
 pub(crate) type Fields = BTreeMap<String, Value>;
 
 /// The steps made here.
-pub(crate) const KINDS: &[&str] = &["transcribe", "make_image", "speak"];
+pub(crate) const KINDS: &[&str] = &["transcribe", "make_image", "speak", "make_video"];
 
 /// The most pictures one step makes.
 pub(crate) const MAX_PICTURES: u64 = 4;
@@ -57,12 +59,15 @@ pub(crate) fn way(kind: &str, credential: &Credential) -> Result<Way, String> {
             "OpenAI, Azure OpenAI, Google Gemini, xAI, Together AI, or a server of your own with the standard \
              /images/generations",
         ),
+        "make_video" => ("make videos", video::OFFERED),
         _ => (
             "speak a text",
             "OpenAI, Azure OpenAI, Groq, Mistral AI, or a server of your own with the standard /audio/speech",
         ),
     };
     let refused = match (kind, id.as_str()) {
+        // Videos are made in each service's own API, not the standard's: only where one is documented.
+        ("make_video", id) => !matches!(id, "gemini" | "xai"),
         (_, "anthropic" | "deepseek" | "bedrock" | "openrouter") => true,
         ("transcribe" | "speak", "xai") => true,
         ("make_image", "groq" | "mistral") => true,
@@ -97,6 +102,20 @@ pub(crate) fn check(kind: &str, name: &str, value: &Json, at: &str) -> Result<()
             _ => Err(format!("{at}: how many pictures, 1 to {MAX_PICTURES}")),
         },
         ("speak", "format") if !FORMATS.contains(&text) => Err(format!("{at}: {}", FORMATS.join(", "))),
+        ("make_video", "duration") => {
+            match value.as_u64().or_else(|| text.trim_end_matches('s').parse().ok()) {
+                Some(n) if (1..=15).contains(&n) => Ok(()),
+                _ => Err(format!("{at}: the video's length in seconds, 1 to 15")),
+            }
+        }
+        ("make_video", "audio") if !value.is_boolean() => Err(format!("{at}: true or false")),
+        ("make_video", "timeout") => match crate::model::duration(text) {
+            Some(d) if (video::EVERY..=video::MOST_TIMEOUT).contains(&d) => Ok(()),
+            _ => Err(format!(
+                "{at}: how long to wait for the video, 5s to {}",
+                video::shown(video::MOST_TIMEOUT)
+            )),
+        },
         _ => Ok(()),
     }
 }
@@ -114,7 +133,9 @@ pub(crate) async fn run(
     let mut result = match kind {
         "transcribe" => transcribe::run(effects, files, credential, fields, way).await?,
         "make_image" => picture::run(effects, files, credential, fields).await?,
-        _ => speech::run(effects, files, credential, fields, way).await?,
+        "speak" => speech::run(effects, files, credential, fields, way).await?,
+        // A video is asked for, then waited on: the run's to do ([`crate::run`]).
+        other => return Err(format!("{other} is made by the run, not here")),
     };
     if let Some(record) = result.as_object_mut()
         && !record.contains_key("test")

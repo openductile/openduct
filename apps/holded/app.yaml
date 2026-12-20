@@ -1,0 +1,148 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Holded: written by hand from Holded's API reference, https://www.holded.com/en-us/developers/api-reference
+# (read 2026-12-19): the pages Authentication (Authorization: Bearer <API key>, scoped permissions), Error handling
+# ({type, title, status, detail}), Pagination and API limits, and of the reference Invoices (List invoices, Get an
+# invoice, Create an invoice), Contact (List contacts, Search contacts by name, Get a contact by ID) and Products
+# (List all products). Every address is https://api.holded.com/api/v2/...; fields are snake_case; lists answer
+# {items, has_more, cursor}, 50 a page and 200 at most as each list's own page says.
+format: 2
+app: holded
+name: Holded
+category: erp
+description: "Sales invoices, contacts and products in Holded: invoices listed, read and raised; contacts found by name, email or tax number; the product catalogue listed."
+docs: https://www.holded.com/en-us/developers/api-reference
+hosts: [api.holded.com]
+base_url: "https://api.holded.com/api/v2"
+sign_in:
+  - id: holded
+    label: An API key
+    fields:
+      - { name: api_key, label: "The API key (Holded: Settings, Developers, Credentials, Add API Token)", secret: true }
+    headers:
+      Authorization: "Bearer {{ credential.api_key }}"
+      Accept: application/json
+error: "status >= 400 && type(value) == map ? (has(value.detail) ? value.detail : (has(value.title) ? value.title : null)) : null"
+default_action: list_invoices
+actions:
+  list_invoices:
+    label: List invoices
+    description: "Sales invoices, each with its number, contact, dates, totals, payment status and what is still to be paid - all, one contact's, by payment status (overdue: unpaid and past due) or by issue or due date; up to 2,000."
+    method: GET
+    path: /invoices
+    inputs:
+      - { name: contact_id, label: "Only this contact's" }
+      - { name: status, label: "Only: pending, partial, outstanding (the two together), overdue, completed, cancelled or failed" }
+      - { name: approval_status, label: "Only: draft or approved" }
+      - { name: start_date, label: "Issued on or after (such as 2026-12-01)" }
+      - { name: end_date, label: "Issued on or before" }
+      - { name: due_date_start, label: "Due on or after" }
+      - { name: due_date_end, label: "Due on or before" }
+      - { name: sort, label: "Order: date, -date (newest first), dueDate, -dueDate, total or -total" }
+    query:
+      limit: "200"
+      contact_id: "{{ input.contact_id }}"
+      status: "{{ input.status }}"
+      approval_status: "{{ input.approval_status }}"
+      start_date: "{{ input.start_date }}"
+      end_date: "{{ input.end_date }}"
+      due_date_start: "{{ input.due_date_start }}"
+      due_date_end: "{{ input.due_date_end }}"
+      sort: "{{ input.sort }}"
+    items: value.items
+    next: &next "has(value.has_more) && value.has_more == true && has(value.cursor) && value.cursor != null ? {'cursor': value.cursor} : null"
+    max_pages: 10
+    output: { id: text, document_number: text, contact_id: text, contact_name: text, description: text, date: text, due_date: text, subtotal: text, discount: text, total: text, tax: text, currency: text, status: text, tags: list, lines: list, payments_total: text, payments_pending: text }
+  get_invoice:
+    label: Get an invoice
+    description: "One sales invoice in full: its lines, notes, whether it is still a draft, and the payments made on it. Amounts are decimal text, such as 121.00."
+    method: GET
+    path: "/invoices/{{ input.invoice_id }}"
+    inputs:
+      - { name: invoice_id, label: "The invoice's id", required: true }
+    output: { id: text, document_number: text, contact_id: text, contact_name: text, description: text, date: text, due_date: text, subtotal: text, discount: text, total: text, tax: text, currency: text, status: text, lines: list, notes: text, draft: boolean, approved_at: text, payments_total: text, payments_pending: text, payments_detail: list }
+  create_invoice:
+    label: Create an invoice
+    description: "A sales invoice for an existing contact, with its lines (each a name, units, price and tax keys). A draft, unless the account approves new documents at once. Gives the new invoice's id."
+    write: true
+    method: POST
+    path: /invoices
+    inputs:
+      - { name: contact_id, label: "The contact's id", required: true }
+      - { name: items, label: "Its lines: each with name, units, price and (optional) taxes such as [s_iva_21], discount, description, product_id", required: true, kind: list }
+      - { name: date, label: "Issue date (such as 2026-12-19)" }
+      - { name: due_date, label: "Due date (such as 2027-01-18)" }
+      - { name: description, label: "Description" }
+      - { name: notes, label: "Notes for your own team" }
+      - { name: currency, label: "Currency code, such as EUR" }
+      - { name: default_taxes, label: "Give untaxed lines the account's default taxes", kind: boolean }
+      - { name: number_line_id, label: "The numbering series to take the next number from" }
+    send:
+      contact_id: "{{ input.contact_id }}"
+      items: "{{ input.items }}"
+      date: "{{ input.date }}"
+      due_date: "{{ input.due_date }}"
+      description: "{{ input.description }}"
+      notes: "{{ input.notes }}"
+      currency: "{{ input.currency }}"
+      default_taxes: "{{ input.default_taxes }}"
+      number_line_id: "{{ input.number_line_id }}"
+    output: { id: text }
+  list_contacts:
+    label: List contacts
+    description: "Contacts - clients, suppliers, leads, debtors and creditors - oldest first, each with its name, tax number, email and phone; or only those whose email, phone, mobile, tax number or own reference is exactly the one given; up to 2,000."
+    method: GET
+    path: /contacts
+    inputs:
+      - { name: email, label: "Only this email address (exactly)" }
+      - { name: phone, label: "Only this phone number (exactly)" }
+      - { name: mobile, label: "Only this mobile number (exactly)" }
+      - { name: code, label: "Only this tax number (NIF/CIF, exactly)" }
+      - { name: custom_id, label: "Only this reference of your own" }
+      - { name: type, label: "Only: client, supplier, lead, debtor or creditor" }
+      - { name: sort, label: "Order: created_at (oldest first) or -created_at (newest first)" }
+    query:
+      limit: "200"
+      email: "{{ input.email }}"
+      phone: "{{ input.phone }}"
+      mobile: "{{ input.mobile }}"
+      code: "{{ input.code }}"
+      custom_id: "{{ input.custom_id }}"
+      type: "{{ input.type }}"
+      sort: "{{ input.sort }}"
+    items: value.items
+    next: *next
+    max_pages: 10
+    output: &contact { id: text, custom_id: text, name: text, code: text, vat_number: text, trade_name: text, is_person: boolean, email: text, mobile: text, phone: text, type: text, iban: text, tags: list, created_at: text, updated_at: text, bill_address: record, contact_persons: list, custom_fields: list }
+  search_contacts:
+    label: Find contacts by name
+    description: "Contacts whose name begins with the words given (Joh finds John Smith), whatever their capitals or accents; up to 2,000."
+    method: GET
+    path: /contacts/search
+    inputs:
+      - { name: name, label: "The name, or how it begins", required: true }
+    query: { limit: "200", name: "{{ input.name }}" }
+    items: value.items
+    next: *next
+    max_pages: 10
+    output: *contact
+  get_contact:
+    label: Get a contact
+    description: "One contact in full: billing and shipping addresses, contact persons, custom fields and invoicing defaults."
+    method: GET
+    path: "/contacts/{{ input.contact_id }}"
+    inputs:
+      - { name: contact_id, label: "The contact's id", required: true }
+    output: *contact
+  list_products:
+    label: List products
+    description: "The catalogue's products, each with its name, SKU, barcode, price, cost, taxes and stock - all, or those whose name matches; up to 2,000."
+    method: GET
+    path: /products
+    inputs:
+      - { name: name, label: "Only those whose name matches" }
+    query: { limit: "200", name: "{{ input.name }}" }
+    items: value.items
+    next: *next
+    max_pages: 10
+    output: { id: text, kind: text, name: text, description: text, price: text, taxes: list, has_stock: boolean, stock: text, barcode: text, sku: text, cost: text, purchase_price: text, weight: text, tags: list, for_sale: boolean, for_purchase: boolean, archived: boolean, min_stock: text }

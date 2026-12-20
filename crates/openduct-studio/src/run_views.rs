@@ -46,7 +46,7 @@ async fn sent_to(state: &State, workspace: &str, setting: &str, to: &str) -> Res
     };
     let definition = crate::workflows::definition_of(state, &other).await;
     let takes = crate::custom_apps::workflow(workspace, &definition, Some(to))
-        .is_ok_and(|w| matches!(w.trigger, Trigger::FailedRuns));
+        .is_ok_and(|w| w.has_trigger(|t| matches!(t, Trigger::FailedRuns)));
     if !takes {
         return wrong(format!(
             "{setting}: {} is not started by failed runs - give it the trigger \"When one fails\", with no \

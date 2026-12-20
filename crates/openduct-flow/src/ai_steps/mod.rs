@@ -31,11 +31,15 @@ use crate::template::Template;
 
 pub(crate) mod classify; // a guard's topics are judged as a classify step sorts
 mod extract;
+mod sources;
 mod summarise;
 
 pub(crate) use classify::{OTHER, plain_labels};
-pub(crate) use extract::{FIELD_TYPES, Field, schema_of};
+pub(crate) use extract::{FIELD_TYPES, Field, Written, schema_of};
+pub(crate) use sources::Unsupported;
 
+/// What stands for a step's text when it has only files.
+pub(crate) const IN_THE_FILES: &str = "(in the files given with this message)";
 /// The longest text one model call is given, in characters.
 pub(crate) const MAX_TEXT: usize = 200_000;
 /// The most categories (or labels) a step sorts into.
@@ -73,6 +77,10 @@ pub(crate) enum Task {
         schema: Json,
         /// Made from `fields`: a field the answer leaves out is null, and one it adds is dropped.
         simple: bool,
+        /// The fields copied as the text prints them, and read by the step.
+        written: Written,
+        /// A quote asked for beside each value and checked against the text (see [`sources`]).
+        sources: Option<sources::Unsupported>,
     },
     Summarise {
         length: Option<String>,
@@ -83,6 +91,7 @@ pub(crate) enum Task {
     /// An `ai` step whose answer must meet a schema.
     Ask {
         schema: Json,
+        sources: Option<sources::Unsupported>,
     },
 }
 
@@ -222,7 +231,7 @@ pub(crate) async fn run(
         None => Vec::new(),
     };
     let text = match text {
-        Value::Null if !given.is_empty() => Value::text("(in the files given with this message)"),
+        Value::Null if !given.is_empty() => Value::text(IN_THE_FILES),
         other => other,
     };
     // The models asked when the step's own fails for its own reasons, in order.
@@ -249,11 +258,16 @@ pub(crate) async fn run(
             other,
         } => classify::sort(&call, &one_text(&text)?, labels, *several, other.is_some()).await,
         Task::Sentiment { labels } => classify::sentiment(&call, &one_text(&text)?, labels).await,
-        Task::Extract { schema, simple } => extract::extract(&call, &one_text(&text)?, schema, *simple).await,
+        Task::Extract {
+            schema,
+            simple,
+            written,
+            sources,
+        } => extract::extract(&call, &one_text(&text)?, schema, *simple, written, *sources).await,
         Task::Summarise { length, style, piece } => {
             summarise::summarise(&call, &texts(&text), length.as_deref(), style.as_deref(), *piece).await
         }
-        Task::Ask { schema } => extract::ask(&call, schema).await,
+        Task::Ask { schema, sources } => extract::ask(&call, schema, *sources).await,
     }?;
     if !call.given.is_empty()
         && let Value::Record(record) = &mut did.result

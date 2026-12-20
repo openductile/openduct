@@ -38,6 +38,7 @@ const ALIASES: &[(&str, &str)] = &[
     ("parse_json", "parsejson"),
     ("sha256", "hash"),
     ("url_encode", "encodeurl"),
+    ("spreadsheet_safe", "spreadsheetsafe"),
     ("url_decode", "decodeurl"),
     ("guid", "uuid"),
     ("unique", "distinct"),

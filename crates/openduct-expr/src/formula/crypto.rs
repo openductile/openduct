@@ -153,8 +153,9 @@ fn random_text(args: &[Value]) -> Result<Value, String> {
     text_of(out)
 }
 
-/// Base32 (RFC 4648) as an authenticator's secret is written: either case, spaces and `=` left out.
-fn base32(text: &str) -> Result<Vec<u8>, String> {
+/// Base32 (RFC 4648) as an authenticator's secret is written: either case, spaces and `=` left out. Also what the
+/// studio's two-factor sign-in reads a secret with.
+pub fn base32(text: &str) -> Result<Vec<u8>, String> {
     let (mut out, mut buffer, mut bits) = (Vec::new(), 0_u32, 0_u32);
     for c in text
         .chars()
@@ -210,14 +211,28 @@ fn totp(args: &[Value]) -> Result<Value, String> {
     };
     let step =
         u64::try_from(at).map_err(|_| "a time after 1970".to_owned())? / u64::try_from(period).unwrap_or(30);
-    let signed = mac::<Sha1>(&secret, &step.to_be_bytes())?;
+    text_of(authenticator_code(
+        &secret,
+        step,
+        u32::try_from(digits).unwrap_or(6),
+    )?)
+}
+
+/// The code an authenticator app shows for `secret` in time step `step` (RFC 4226 over RFC 6238's steps, SHA-1),
+/// `digits` long (6 to 8): text, as its leading zeros are part of it. `Totp` in formulas and the studio's two-factor
+/// sign-in both make their codes here.
+pub fn authenticator_code(secret: &[u8], step: u64, digits: u32) -> Result<String, String> {
+    if !(6..=8).contains(&digits) {
+        return Err("a code has 6 to 8 digits".to_owned());
+    }
+    let signed = mac::<Sha1>(secret, &step.to_be_bytes())?;
     let offset = usize::from(signed.last().copied().unwrap_or(0) & 0x0f);
     let part = signed
         .get(offset..offset + 4)
         .and_then(|b| <[u8; 4]>::try_from(b).ok())
         .ok_or("the code could not be made")?;
     let number = u32::from_be_bytes(part) & 0x7fff_ffff;
-    let modulus = 10_u32.pow(u32::try_from(digits).unwrap_or(6));
-    // Text, not a number: its leading zeros are part of the code.
-    text_of(format!("{:0width$}", number % modulus, width = digits))
+    let modulus = 10_u32.pow(digits);
+    let width = usize::try_from(digits).unwrap_or(6);
+    Ok(format!("{:0width$}", number % modulus))
 }

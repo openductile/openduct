@@ -1,0 +1,115 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# GoCardless Bank Account Data: written by hand from the API's own description ("GoCardless Bank Account Data
+# API", 2.0 (v2), OpenAPI at https://bankaccountdata.gocardless.com/api/v2/swagger.json) and the documentation at
+# https://docs.gocardless.com/docs/bank-account-data, read 2026-12-19: a token for the secret id and key (POST
+# /api/v2/token/new/, answered {access, access_expires in seconds, refresh, refresh_expires}), sent as a bearer
+# token; institutions (GET /institutions/, a bare list; country), requisitions (POST /requisitions/ with redirect
+# and institution_id required, answered 201; GET /requisitions/{id}/; status CR, ID, LN, RJ, ER, SU, EX, GC, UA,
+# GA or SA), and an account's details ({account}), balances ({balances}) and transactions ({transactions:
+# {booked, pending}, last_updated}; date_from, date_to); refusals as {summary, detail, status_code}, or the same
+# under a field's name. Labels and descriptions are our own words.
+format: 2
+app: gocardless_bank_account_data
+name: GoCardless Bank Account Data
+category: payments
+description: "Open banking connections through GoCardless Bank Account Data (formerly Nordigen): link a bank, then read its accounts, balances and transactions."
+docs: "https://docs.gocardless.com/docs/bank-account-data"
+hosts: [bankaccountdata.gocardless.com]
+base_url: "https://bankaccountdata.gocardless.com/api/v2"
+sign_in:
+  - id: gocardless_bank_account_data
+    label: "A secret id and key pair"
+    fields:
+      - { name: secret_id, label: "The secret id (from the GoCardless Bank Account Data portal)", secret: true }
+      - { name: secret_key, label: "The secret key", secret: true }
+    login:
+      url: https://bankaccountdata.gocardless.com/api/v2/token/new/
+      send: { secret_id: "{{ credential.secret_id }}", secret_key: "{{ credential.secret_key }}" }
+      token: value.access
+      expires_in: value.access_expires
+    headers:
+      Authorization: "Bearer {{ credential.access_token }}"
+# Refusals are {"summary", "detail", "status_code"}; one about a field has them under the field's name.
+error: >-
+  status < 400 || type(value) != map ? null
+  : (has(value.detail) ? string(value.detail)
+  : (has(value.summary) ? string(value.summary)
+  : (has(value.reference) && type(value.reference) == map && has(value.reference.detail) ? string(value.reference.detail)
+  : (has(value.agreement) && type(value.agreement) == map && has(value.agreement.detail) ? string(value.agreement.detail)
+  : string(value)))))
+default_action: list_institutions
+check: list_institutions
+actions:
+  list_institutions:
+    label: "List banks in a country"
+    description: "The banks and financial institutions available for open banking in one country, each with its id, name, logo and how many days of transactions it gives."
+    method: GET
+    path: /institutions/
+    inputs:
+      - { name: country, label: "The two-letter country code, such as GB or DE (every country when left empty)" }
+    query:
+      country: "{{ input.country }}"
+    items: "type(value) == list ? value : []"
+    output: { id: text, name: text, bic: text, logo: text, transaction_total_days: text, max_access_valid_for_days: text, countries: list }
+  create_requisition:
+    label: "Start a bank connection"
+    description: "Creates a link request for a bank; the person follows the returned link to sign in at their bank and approve access."
+    write: true
+    method: POST
+    path: /requisitions/
+    inputs:
+      - { name: institution_id, label: "The bank's id from the list (such as REVOLUT_REVOGB21)", required: true }
+      - { name: redirect, label: "Where to send the person after they approve, as a web address", required: true }
+      - { name: reference, label: "A reference of your own for this connection" }
+      - { name: agreement, label: "An end-user agreement id, if one was created beforehand" }
+      - { name: user_language, label: "The language for the bank's consent page, as a two-letter code such as EN" }
+      - { name: account_selection, label: "Let the person choose which accounts to share", kind: boolean }
+    send:
+      institution_id: "{{ input.institution_id }}"
+      redirect: "{{ input.redirect }}"
+      reference: "{{ input.reference }}"
+      agreement: "{{ input.agreement }}"
+      user_language: "{{ input.user_language }}"
+      account_selection: "{{ input.account_selection }}"
+    output: { id: text, created: text, redirect: text, status: text, institution_id: text, agreement: text, reference: text, accounts: list, user_language: text, link: text, account_selection: boolean, redirect_immediate: boolean }
+  get_requisition:
+    label: "Look up a bank connection"
+    description: "A bank connection by its id, with its status (CR for created, LN for linked, RJ for rejected, EX for expired, ...) and the ids of the accounts the person gave access to."
+    method: GET
+    path: "/requisitions/{{ input.requisition_id }}/"
+    inputs:
+      - { name: requisition_id, label: "The connection's id from Start a bank connection", required: true }
+    output: { id: text, created: text, redirect: text, status: text, institution_id: text, agreement: text, reference: text, accounts: list, user_language: text, link: text, account_selection: boolean, redirect_immediate: boolean }
+  get_account_details:
+    label: "Get account details"
+    description: "The details of a linked bank account: its name, IBAN, currency, owner name and product type."
+    method: GET
+    path: "/accounts/{{ input.account_id }}/details/"
+    inputs:
+      - { name: account_id, label: "The account's id from the connection", required: true }
+    result: value.account
+    output: { resourceId: text, iban: text, currency: text, ownerName: text, name: text, product: text, cashAccountType: text }
+  get_account_balances:
+    label: "Get account balances"
+    description: "The balances of a linked bank account: each with its type (such as expected or closing), amount and currency."
+    method: GET
+    path: "/accounts/{{ input.account_id }}/balances/"
+    inputs:
+      - { name: account_id, label: "The account's id", required: true }
+    items: "has(value.balances) ? value.balances : []"
+    output: { balanceAmount: record, balanceType: text, referenceDate: text }
+  get_account_transactions:
+    label: "Get account transactions"
+    description: "The booked and pending transactions of a linked bank account, optionally in a date range."
+    method: GET
+    path: "/accounts/{{ input.account_id }}/transactions/"
+    inputs:
+      - { name: account_id, label: "The account's id", required: true }
+      - { name: date_from, label: "Only from this day on, as 2026-01-01" }
+      - { name: date_to, label: "Only up to this day" }
+    query:
+      date_from: "{{ input.date_from }}"
+      date_to: "{{ input.date_to }}"
+    result: value.transactions
+    output: { booked: list, pending: list }

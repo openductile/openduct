@@ -51,7 +51,7 @@ impl Run<'_> {
         &self,
         name: &str,
         workflow: &str,
-        input: Option<&openduct_expr::Compiled>,
+        (input, once): (Option<&openduct_expr::Compiled>, Option<&crate::contract::Once>),
         env: &Env<'_>,
     ) -> Result<Done, String> {
         let depth = depth_of(&self.event.details);
@@ -69,6 +69,27 @@ impl Run<'_> {
         let value = match input {
             Some(expr) => expr.evaluate(env).map_err(|e| format!("input: {e}"))?,
             None => self.event.value.clone(),
+        };
+        // Its contract: the input checked before anything runs, naming the caller; and a key's first answer.
+        let given: Json = serde_json::from_str(&value.to_json()).unwrap_or(Json::Null);
+        if let Some(contract) = &inner.contract
+            && let Err(problems) = contract.check_input(&given)
+        {
+            return Err(format!(
+                "{} does not take this input - {} (called by {} at {name})",
+                inner.name,
+                problems.join("; "),
+                self.name
+            ));
+        }
+        let keyed = match once {
+            None => None,
+            Some(once) => {
+                match crate::contract::once::first_answer(self.effects, &inner.id, once, env, &given).await? {
+                    (_, Some(answer)) => return Ok(Done::Value(answer)),
+                    (keyed, None) => Some(keyed),
+                }
+            }
         };
         let event = Event {
             value,
@@ -90,6 +111,12 @@ impl Run<'_> {
             .segment
             .inside(own.then_some(name), &inner, self.effects, journal, answer);
         segment.place = replay::place_in(&self.place, name, "run");
+        // An agent's tool: the agent's step is what a run cut short goes on from - whole, or run again whole - so what
+        // the workflow does is not written to the run's journal, where it would come before the agent's own record and
+        // set aside every step from the agent's on. Its requests' keys are made as before.
+        if !own {
+            segment.progress = None;
+        }
         let mut record = Box::pin(run_with(
             &inner,
             &event,
@@ -134,7 +161,28 @@ impl Run<'_> {
             record.steps.last().map_or(Value::Null, |s| s.result.clone()),
         );
         out.insert("steps".to_owned(), Value::record(steps));
-        Ok(Done::Value(Value::record(out)))
+        // A workflow with a contract gives its answer as a webhook or an assistant gets it (its respond step's body, or
+        // its last step's result), and says which it is and which version answered: the rules at the time.
+        if inner.contract.is_some() {
+            let answer = crate::contract::answer_of(&record.steps);
+            out.insert("answer".to_owned(), Value::from_json(&answer));
+            out.insert(
+                "workflow".to_owned(),
+                Value::from_json(&json!({ "id": inner.id, "name": inner.name })),
+            );
+            out.insert(
+                "version".to_owned(),
+                self.effects
+                    .workflow_version(workflow)
+                    .await
+                    .unwrap_or(Value::Null),
+            );
+        }
+        let answer = Value::record(out);
+        if let Some(keyed) = keyed {
+            crate::contract::once::keep_answer(self.effects, keyed, &answer).await;
+        }
+        Ok(Done::Value(answer))
     }
 
     /// After the step that runs another workflow: its hand-over put away and - when this run waits with that

@@ -151,38 +151,97 @@ async fn upload(state: &State, call: &Call) -> Answer {
         );
     }
     let content_type = kind_of(&path, text(&call.body, "content_type"));
-    if (content_type.contains("csv") || content_type.contains("json"))
-        && let Err(e) = rows_of(&bytes, &content_type)
+    match kept(
+        state,
+        &access.workspace.id,
+        path,
+        &bytes,
+        content_type,
+        &access.user.id,
+    )
+    .await
     {
-        return problem(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            &format!("the file cannot be read as rows: {e}"),
-        );
+        Ok(record) => json(StatusCode::CREATED, &shown(&record)),
+        Err((status, e)) => problem(status, &e),
     }
-    let parts = match keep_bytes(state, &bytes).await {
-        Ok(p) => p,
-        Err(e) => return problem(StatusCode::SERVICE_UNAVAILABLE, &e),
-    };
-    let key = file_key(&access.workspace.id, &path);
+}
+
+/// Keeps `bytes` as the lookup file at `path` of `workspace`, once they read as rows when they should.
+async fn kept(
+    state: &State,
+    workspace: &str,
+    path: String,
+    bytes: &[u8],
+    content_type: String,
+    by: &str,
+) -> Result<FileRecord, (StatusCode, String)> {
+    if (content_type.contains("csv") || content_type.contains("json"))
+        && let Err(e) = rows_of(bytes, &content_type)
+    {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("the file cannot be read as rows: {e}"),
+        ));
+    }
+    let parts = keep_bytes(state, bytes)
+        .await
+        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
+    let key = file_key(workspace, &path);
     let id = state.model.files.get(&key).await.map_or_else(new_id, |f| f.id);
-    let sha = digest::digest(&digest::SHA256, &bytes);
+    let sha = digest::digest(&digest::SHA256, bytes);
     let record = FileRecord {
         schema: SCHEMA,
         id,
-        workspace: access.workspace.id,
+        workspace: workspace.to_owned(),
         path,
         content_type,
         size: bytes.len() as u64,
         sha256: sha.as_ref().iter().map(|b| format!("{b:02x}")).collect(),
         parts,
         updated: now(),
-        by: access.user.id,
+        by: by.to_owned(),
         deleted: None,
     };
-    match state.model.files.put(&key, &record).await {
-        Ok(()) => json(StatusCode::CREATED, &shown(&record)),
-        Err(e) => problem(StatusCode::SERVICE_UNAVAILABLE, &e),
+    state
+        .model
+        .files
+        .put(&key, &record)
+        .await
+        .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
+    Ok(record)
+}
+
+/// A file of the workspace folder kept as the lookup file at `path`: checked as an upload is.
+pub(crate) async fn keep_file(
+    state: &State,
+    workspace: &str,
+    path: &str,
+    bytes: &[u8],
+    by: &str,
+) -> Result<(), String> {
+    if let Some(why) = path_problem(path) {
+        return Err(why.to_owned());
     }
+    if bytes.len() > MAX_FILE {
+        return Err(format!("a file of at most {MAX_FILE} bytes"));
+    }
+    let content_type = kind_of(path, "");
+    kept(state, workspace, path.to_owned(), bytes, content_type, by)
+        .await
+        .map(|_| ())
+        .map_err(|(_, e)| e)
+}
+
+/// The bytes of the lookup file at `path` of `workspace`.
+pub(crate) async fn bytes_at(state: &State, workspace: &str, path: &str) -> Result<Vec<u8>, String> {
+    let file = state
+        .model
+        .files
+        .get(&file_key(workspace, path))
+        .await
+        .filter(|f| f.deleted.is_none())
+        .ok_or("no such file")?;
+    bytes_of(state, &file).await
 }
 
 /// Writes the bytes in parts; answers each part's offset.

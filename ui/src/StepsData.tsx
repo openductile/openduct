@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Data steps in the builder: a JSON Web Token signed, checked or read (jwt); Markdown written as HTML and back
-// (markdown); two lists of records compared (compare); only the items no earlier run passed (only_new); a few values
+// (markdown); two lists of records compared, or one with itself last time (compare); only the items no earlier run
+// passed (only_new); a few values
 // saved with the run, to find its runs by (run_data). Each step's
 // form, its first settings, and what it says on the canvas.
 
@@ -41,6 +42,7 @@ export function dataSummary(kind: string, f: Fields): string {
     case "markdown":
       return `${short(f.text, 26)} as ${f.to === "markdown" ? "Markdown" : "HTML"}`;
     case "compare":
+      if (f.against === "last_time") return `${short(f.a, 22)} since last time, by ${short(onText(f.on), 14)}`;
       return `${short(f.a, 16)} and ${short(f.b, 16)} on ${short(onText(f.on), 14)}`;
     case "run_data":
       return `save ${Object.keys(f).join(", ") || "nothing yet"}`;
@@ -181,14 +183,99 @@ function namesValue(text: string): string[] | undefined {
   return names.length ? names : undefined;
 }
 
-function CompareBody(props: { fields: Fields; set: Put }) {
+const RULE_KINDS: [string, string][] = [
+  ["text", "text"],
+  ["number", "a number"],
+  ["set", "a list, any order"],
+  ["list", "a list, in order"],
+  ["url", "an address"],
+  ["colour", "a colour"],
+  ["json", "JSON, part by part"],
+];
+
+type RuleValue = string | { as?: string; within?: string | number; case?: boolean };
+
+/** Each field (or path) with how it is compared: its kind, how far apart for a number or a colour, capitals for text. */
+function RulesEditor(props: { value: unknown; onChange: (v: Record<string, RuleValue> | undefined) => void }) {
+  const given = (props.value && typeof props.value === "object" ? props.value : {}) as Record<string, RuleValue>;
+  const rows = Object.entries(given).map(([field, r]) => {
+    const rule = typeof r === "string" ? { as: r } : r;
+    return { field, as: String(rule.as ?? "text"), within: rule.within == null ? "" : String(rule.within), nocase: rule.case === false };
+  });
+  type Row = (typeof rows)[number];
+  const write = (next: Row[]) => {
+    const out: Record<string, RuleValue> = {};
+    for (const row of next) {
+      const tolerant = (row.as === "number" || row.as === "colour") && row.within.trim() !== "";
+      const nocase = row.as === "text" && row.nocase;
+      out[row.field] = tolerant || nocase ? { as: row.as, ...(tolerant ? { within: row.within.trim() } : {}), ...(nocase ? { case: false } : {}) } : row.as;
+    }
+    props.onChange(next.length ? out : undefined);
+  };
+  const change = (i: number, part: Partial<Row>) => write(rows.map((row, j) => (j === i ? { ...row, ...part } : row)));
+  return (
+    <div className="rules">
+      {rows.map((row, i) => (
+        <div className="row" key={i}>
+          <Text label={`Field ${i + 1}`} value={row.field} onChange={(v) => change(i, { field: v })} placeholder="price, or address.city" />
+          <label className="narrow">
+            Compared as
+            <select value={row.as} onChange={(e) => change(i, { as: e.target.value, within: "", nocase: false })}>
+              {RULE_KINDS.map(([value, label]) => (
+                <option key={value} value={value}>
+                  {label}
+                </option>
+              ))}
+            </select>
+          </label>
+          {(row.as === "number" || row.as === "colour") && (
+            <Text label={`Alike within ${i + 1}`} value={row.within} onChange={(v) => change(i, { within: v })} placeholder={row.as === "number" ? "0.5 or 1%" : "3 (2 is hard to see)"} />
+          )}
+          {row.as === "text" && (
+            <label className="check">
+              <input type="checkbox" checked={row.nocase} onChange={(e) => change(i, { nocase: e.target.checked })} />
+              Capitals don&apos;t count
+            </label>
+          )}
+          <button type="button" className="quiet" aria-label={`Remove rule ${i + 1}`} onClick={() => write(rows.filter((_, j) => j !== i))}>
+            Remove
+          </button>
+        </div>
+      ))}
+      <button type="button" className="quiet" onClick={() => write([...rows, { field: `field_${rows.length + 1}`, as: "set", within: "", nocase: false }])}>
+        Add a rule
+      </button>
+    </div>
+  );
+}
+
+const LAST_TIME_ONLY = ["against", "keep", "gone_after", "failed", "report_first"];
+
+function CompareBody(props: { fields: Fields; set: Put; setBody: (v: unknown) => void }) {
   const { fields, set } = props;
+  const lastTime = fields.against === "last_time";
+  const keep = (fields.keep && typeof fields.keep === "object" ? fields.keep : {}) as { in?: string; table?: string; history?: number };
+  const putKeep = (next: { in?: string; table?: string; history?: number }) => {
+    const cleaned = Object.fromEntries(Object.entries(next).filter(([, v]) => v !== undefined && v !== ""));
+    set("keep", Object.keys(cleaned).length ? cleaned : undefined);
+  };
+  const choose = (last: boolean) => {
+    const rest = Object.fromEntries(Object.entries(fields).filter(([k]) => k !== "b" && !LAST_TIME_ONLY.includes(k)));
+    props.setBody(last ? { ...rest, against: "last_time" } : { ...rest, b: "{{ value.after }}" });
+  };
   return (
     <>
-      <Expr label="List A" value={String(fields.a ?? "")} onChange={(v) => set("a", v)} />
-      <Expr label="List B" value={String(fields.b ?? "")} onChange={(v) => set("b", v)} />
+      <label className="narrow">
+        Compare with
+        <select value={lastTime ? "last_time" : "list"} onChange={(e) => choose(e.target.value === "last_time")}>
+          <option value="list">another list</option>
+          <option value="last_time">the list last time</option>
+        </select>
+      </label>
+      <Expr label={lastTime ? "List" : "List A"} value={String(fields.a ?? "")} onChange={(v) => set("a", v)} />
+      {!lastTime && <Expr label="List B" value={String(fields.b ?? "")} onChange={(v) => set("b", v)} />}
       <div className="row">
-        <Text label="Matched on" value={onText(fields.on)} onChange={(v) => set("on", onValue(v))} placeholder="id, or customer_id = id" />
+        <Text label={lastTime ? "Told apart by" : "Matched on"} value={onText(fields.on)} onChange={(v) => set("on", onValue(v))} placeholder={lastTime ? "site, or site, page" : "id, or customer_id = id"} />
         <Text label="Compare only" value={namesText(fields.fields)} onChange={(v) => set("fields", namesValue(v))} placeholder="every field" />
         <Text label="Never compare" value={namesText(fields.ignore)} onChange={(v) => set("ignore", namesValue(v))} placeholder="updated_at" />
       </div>
@@ -196,7 +283,30 @@ function CompareBody(props: { fields: Fields; set: Put }) {
         <input type="checkbox" checked={fields.loosely === true} onChange={(e) => set("loosely", e.target.checked || undefined)} />
         Compare as text (1 and &quot;1&quot; alike, blank and missing alike)
       </label>
-      <p className="tg-note">The result holds same, different (each with a, b and the fields that differ), only_in_a and only_in_b.</p>
+      <RulesEditor value={fields.rules} onChange={(v) => set("rules", v)} />
+      {lastTime && (
+        <>
+          <Expr label="Not read when" value={String(fields.failed ?? "")} onChange={(v) => set("failed", v || undefined)} />
+          <div className="row">
+            <label className="narrow">
+              Keep the list
+              <select value={keep.table !== undefined ? "table" : "state"} onChange={(e) => putKeep(e.target.value === "table" ? { table: "snapshots", history: keep.history } : { history: keep.history })}>
+                <option value="state">with the workflow</option>
+                <option value="table">in a data table</option>
+              </select>
+            </label>
+            {keep.table !== undefined && <Text label="Table" value={String(keep.table)} onChange={(v) => putKeep({ ...keep, table: v })} placeholder="with columns key and snapshot" />}
+            <Text label="Versions kept" value={keep.history == null ? "" : String(keep.history)} onChange={(v) => putKeep({ ...keep, history: v === "" ? undefined : Number(v) })} placeholder="10" />
+            <Text label="Gone after" value={fields.gone_after == null ? "" : String(fields.gone_after)} onChange={(v) => set("gone_after", v === "" ? undefined : Number(v))} placeholder="1 run missing" />
+          </div>
+          <label className="check">
+            <input type="checkbox" checked={fields.report_first === true} onChange={(e) => set("report_first", e.target.checked || undefined)} />
+            Tell the first run&apos;s items as new
+          </label>
+          <p className="tg-note">The first run keeps the list quietly. Then the result holds new, changed (each field before and after), unchanged, missing, gone, failed, counts and a summary in words.</p>
+        </>
+      )}
+      {!lastTime && <p className="tg-note">The result holds same, different (each with a, b and the fields that differ), only_in_a and only_in_b.</p>}
     </>
   );
 }
@@ -224,8 +334,13 @@ function OnlyNewBody(props: { fields: Fields; set: Put; setBody: (v: unknown) =>
           <select
             value={keep}
             onChange={(e) => {
-              const { remember: _r, keep: _k, ...rest } = fields;
-              props.setBody(e.target.value === "new" ? { ...rest, ...(fields.remember ? { remember: fields.remember } : {}) } : { ...rest, keep: e.target.value });
+              // Higher numbers and later times remember only the highest key: no remember or forget_after for the engine to refuse.
+              const { remember: _r, forget_after: _f, keep: _k, ...rest } = fields;
+              props.setBody(
+                e.target.value === "new"
+                  ? { ...rest, ...(fields.remember ? { remember: fields.remember } : {}), ...(fields.forget_after ? { forget_after: fields.forget_after } : {}) }
+                  : { ...rest, keep: e.target.value },
+              );
             }}
           >
             <option value="new">keys not seen before</option>
@@ -236,10 +351,14 @@ function OnlyNewBody(props: { fields: Fields; set: Put; setBody: (v: unknown) =>
         {keep === "new" && (
           <Text label="Remember" value={String(fields.remember ?? "")} onChange={(v) => set("remember", v === "" ? undefined : Number(v))} placeholder="1000 keys" />
         )}
+        {keep === "new" && (
+          <Text label="Forget after" value={String(fields.forget_after ?? "")} onChange={(v) => set("forget_after", v || undefined)} placeholder="never (as 30d)" />
+        )}
         <Text label="History" value={String(fields.history ?? "")} onChange={(v) => set("history", v || undefined)} placeholder="this step's name" />
       </div>
       <p className="tg-note">
-        Kept with the workflow, on every node and through restarts. A test run reads it and keeps nothing.{" "}
+        Kept with the workflow, on every node and through restarts. A test run reads it and keeps nothing.
+        {keep === "new" && " With Forget after, an item passes again once no run has seen it for that long; one still in each list is not passed again."}{" "}
         <button type="button" className="link" onClick={() => props.setBody({ clear: true, ...(fields.history ? { history: fields.history } : {}) })}>
           Forget the history instead
         </button>
@@ -269,7 +388,7 @@ export function DataBody(props: { kind: string; fields: Fields; set: Put; setBod
     case "only_new":
       return <OnlyNewBody fields={props.fields} set={props.set} setBody={props.setBody} />;
     case "compare":
-      return <CompareBody fields={props.fields} set={props.set} />;
+      return <CompareBody fields={props.fields} set={props.set} setBody={props.setBody} />;
     case "markdown":
       return <MarkdownBody fields={props.fields} set={props.set} setBody={props.setBody} />;
     default:

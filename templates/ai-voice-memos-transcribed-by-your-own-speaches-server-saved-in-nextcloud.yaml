@@ -1,0 +1,66 @@
+format: 2
+name: Voice memos transcribed by faster-whisper on your own Speaches server, the text saved in Nextcloud
+description: >-
+  Record a voice memo on your phone - after a site visit, a client call, an idea on the road - and let it land in
+  your memos folder. Each new recording is transcribed by faster-whisper on your own Speaches server, and a text
+  file of the same name - each line with the minute and second it was said - is saved in Nextcloud beside your
+  memos, ready to read, search or copy into notes. The recording goes to your own server only: no outside service
+  hears it. The folder is one both see: a folder of this machine shown in Nextcloud as Local external storage, so
+  what the phone's auto upload sends lands in it. Needs: OpenDuct started with --files-root memos=<that folder>, a
+  Speaches credential called speaches (with a faster-whisper model downloaded), and a Nextcloud credential called
+  nextcloud.
+category: AI
+trigger:
+  storage:
+    root: memos
+    folder: Recordings
+    pattern: "*.m4a, *.mp3, *.wav, *.ogg, *.opus, *.webm"
+    every: 2m
+# What a test runs on: a new recording as the trigger gives it.
+sample:
+  name: site-visit-harbour-road.m4a
+  path: Recordings/site-visit-harbour-road.m4a
+  kind: file
+  size: 912384
+  modified: "2026-12-04T10:05:00Z"
+  change: new
+steps:
+  - name: settings
+    set:
+      # Change these to your own: where the text files go in Nextcloud (a folder that is there already), the model as
+      # your Speaches server names it, and the language spoken (empty to have it found).
+      nextcloud_folder: '{{ "Voice memos/Transcripts" }}'
+      model: '{{ "Systran/faster-whisper-small" }}'
+      language: '{{ "" }}'
+  # The text file's name: the recording's, ending in .txt.
+  - name: names
+    set:
+      text_file: '{{ With({ file: value.name }, regex_replace(file, "\.\w+$", "") & ".txt") }}'
+  - name: recording
+    storage: { action: read, root: memos, path: "{{ value.path }}" }
+  - name: heard
+    speaches:
+      action: transcribe
+      credential: speaches
+      file: "{{ steps.recording }}"
+      model: "{{ steps.settings.model }}"
+      language: "{{ steps.settings.language }}"
+      response_format: verbose_json
+    retry: { attempts: 3, wait: 30s }
+  - where: '{{ Not(IsBlank(Trim(Coalesce(steps.heard.text, "")))) }}'
+  # The memo's shape turned into the text file's: a heading, then a line for each thing said, with its time.
+  - name: text
+    set:
+      heading: >-
+        {{ "Voice memo " & value.name & " - " & Text(RoundDown(Coalesce(steps.heard.duration, 0) / 60, 0)) & " min " &
+        Text(Mod(RoundDown(Coalesce(steps.heard.duration, 0), 0), 60)) & " s, language: " & Coalesce(steps.heard.language, "unknown") }}
+      lines: >-
+        {{ If(CountRows(Coalesce(steps.heard.segments, [])) = 0, [Trim(steps.heard.text)],
+        ForAll(steps.heard.segments As s, "[" & Text(RoundDown(s.start / 60, 0)) & ":" & Text(Mod(RoundDown(s.start, 0), 60), "00") & "] " & Trim(s.text))) }}
+  - name: saved
+    nextcloud:
+      action: upload_file
+      credential: nextcloud
+      path: '{{ steps.settings.nextcloud_folder & "/" & steps.names.text_file }}'
+      content: "{{ steps.text.heading & Char(10) & Char(10) & Concat(steps.text.lines, Value, Char(10)) & Char(10) }}"
+    retry: { attempts: 3, wait: 30s }

@@ -19,15 +19,17 @@ import { AI_STEP_KINDS, AiStepBody, SchemaField, freshAi } from "./StepsAi"; // 
 import { aiInnerLists } from "./flow/aiBranches"; // more AI steps
 import { parallelBranches, withBranches } from "./flow/parallelBranches"; // steps that go at the same time
 import { McpBody } from "./StepsMcp"; // MCP
+import { DeviceBody, freshDevice } from "./StepsDevices"; // devices
 import { RETRIEVAL_KINDS, RetrievalBody, retrievalStep } from "./StepsRetrieval"; // retrieval
 import { TABLE_KINDS, TableStepBody } from "./StepsTables"; // data tables
-import { Attachments, FILE_KINDS, FilesBody, HttpFiles, freshFile } from "./StepsFiles"; // files
+import { FILE_KINDS, FilesBody, HttpFiles, freshFile } from "./StepsFiles"; // files
 import { HttpBatch, HttpFromCurl, HttpPages, HttpWay } from "./StepsHttp";
 import { STORAGE_KINDS, StorageBody, freshStorage } from "./StepsStorage"; // storage
 import { BrowserBody, freshBrowser } from "./StepsBrowser"; // browser
 import { WebBody, freshWeb } from "./StepsWeb"; // web
 import { ComputerBody, freshComputer } from "./StepsComputer"; // computer use
 import { MailboxBody, freshMailbox } from "./StepsMailbox"; // messaging
+import { EmailBody, SuppressionBody, freshSuppression } from "./StepsEmail"; // e-mail sent once, suppressed
 import { ScriptRuntime } from "./StepsScript"; // this machine's Python and Node.js
 import { CommandBody, SshBody, freshCommand, freshSsh } from "./StepsCommands"; // command and SSH
 import { DATA_KINDS, DataBody, freshData } from "./StepsData"; // data steps
@@ -36,9 +38,10 @@ import { OWN_API_KINDS, OwnApiBody, freshOwnApi } from "./StepsOwnApi"; // the s
 import type { AppInfo } from "./api";
 import { AgentBody, agentStep } from "./StepsAgent"; // AI agents
 import { ModelFallback, ModelFiles } from "./StepsModelMore"; // files to the model, fallback models
-import { MAKE_KINDS, MAKE_KIND_LIST, MakeBody, freshMake } from "./StepsAiMake"; // transcribe, make_image, speak
+import { MAKE_KINDS, MAKE_KIND_LIST, MakeBody, freshMake } from "./StepsAiMake"; // transcribe, make_image, speak, make_video
 import { MEMORY_KIND, MemoryBody, freshMemory } from "./StepsMemory"; // the memory step
 import { GUARD_KIND, GuardBody, freshGuard } from "./StepsGuard"; // guards
+import { INTAKE_KIND, IntakeBody, freshIntake } from "./StepsIntake"; // a conversation that fills in fields
 import { DATABASE_KINDS, DatabaseBody, DatabaseLimits, SqlValues, freshDatabase, placesHint } from "./StepsDatabases"; // sql databases
 import { MONGO_KIND, MongoBody, freshMongo } from "./StepsMongo";
 import { LDAP_KIND, LdapBody, freshLdap } from "./StepsLdap";
@@ -56,7 +59,7 @@ export const TAKES: Record<string, string[]> = {
   sentiment: ["ai"],
   extract: ["ai"],
   summarise: ["ai"],
-  agent: ["ai"], // AI agents
+  agent: ["ai"], intake: ["ai"], // AI agents, a conversation that fills in fields
   ...Object.fromEntries(MAKE_KINDS.map((k) => [k, ["ai"]])),
   telegram: ["telegram"],
   slack: ["slack", "slack_webhook"],
@@ -74,6 +77,7 @@ export const TAKES: Record<string, string[]> = {
   email: ["smtp"],
   computer: ["vnc"], // computer use
   mcp: ["bearer", "header", "basic"], // MCP
+  device_connect: ["nats"], // devices: an agent's devices on Device Connect
   a2a_agent: ["bearer", "header", "basic"], // an agent elsewhere, over A2A
   storage: ["sftp", "ftp", "s3", "azure_blob", "gcs", "dropbox", "box", "box_token", "microsoft_365", "google_drive"], // storage, storage places
   redis: ["redis"], // storage
@@ -89,6 +93,7 @@ export const KINDS: { kind: string; label: string; hint: string }[] = [
   { kind: "switch", label: "Switch (several ways)", hint: "Take the first case whose condition holds, or the default" },
   { kind: "for_each", label: "Loop (for each)", hint: "Run steps for every item of a list" },
   { kind: "repeat", label: "Repeat until good", hint: "Try steps again until a condition holds, a few times at most" },
+  { kind: "rounds", label: "Rounds of changes", hint: "Make something, ask a person about it, and again with the change they ask for" },
   { kind: "parallel", label: "Branches at once", hint: "Run branches of steps at the same time, each its own way" },
   { kind: "list", label: "List tools", hint: "Keep, sort, de-duplicate and limit a list's items" },
   { kind: "group", label: "Group and summarise", hint: "Count, sum, average, least and greatest per group" },
@@ -96,7 +101,7 @@ export const KINDS: { kind: string; label: string; hint: string }[] = [
   { kind: "datetime", label: "Date and time", hint: "Read, move and write a time, in a time zone" },
   { kind: "jwt", label: "JSON Web Token", hint: "Sign a token with your key, check one that came in, or read it" }, // data steps
   { kind: "markdown", label: "Markdown and HTML", hint: "Write Markdown as HTML, or HTML as Markdown" }, // data steps
-  { kind: "compare", label: "Compare two lists", hint: "What is in both, what differs and what is only in one" }, // data steps
+  { kind: "compare", label: "Compare lists", hint: "Two lists, or one with itself last time: what is new, what changed field by field, what is gone" }, // data steps
   { kind: "only_new", label: "Only new items", hint: "Pass on only what no earlier run passed, remembered between runs" }, // data steps
   { kind: "run_data", label: "Save with the run", hint: "Keep a few values with the run - an order's number - to find its runs by" }, // a run's own data
   { kind: "ai", label: "Ask AI", hint: "A model's answer, the same form whatever the model" },
@@ -109,6 +114,7 @@ export const KINDS: { kind: string; label: string; hint: string }[] = [
   { kind: "agent", label: "AI agent", hint: "A model that uses tools over several turns to reach a goal, with memory" }, // AI agents
   MEMORY_KIND,
   GUARD_KIND,
+  INTAKE_KIND,
   ...MAKE_KIND_LIST,
   { kind: "split_text", label: "Split text", hint: "Cut documents into pieces for search" }, // retrieval
   { kind: "vector_store", label: "Vector store", hint: "Keep pieces with their vectors in Postgres or a vector database; find the nearest" }, // retrieval, vector stores
@@ -121,11 +127,13 @@ export const KINDS: { kind: string; label: string; hint: string }[] = [
   { kind: "sqlserver", label: "SQL Server", hint: "SQL on SQL Server or Azure SQL, its values beside it" }, // sql databases
   { kind: "mongodb", label: "MongoDB", hint: "Find, insert, update, delete or aggregate the documents of a collection, on MongoDB or Atlas" },
   { kind: "ldap", label: "LDAP directory", hint: "Search, add, change or delete people and groups in OpenLDAP, Active Directory or another LDAP directory" },
-  { kind: "email", label: "Send an e-mail", hint: "Through your own mail server" },
+  { kind: "email", label: "Send an e-mail", hint: "Through your own mail server, or a provider you have an account with: once for a key, never to a suppressed address" },
+  { kind: "suppression", label: "Suppression list", hint: "Keep bounced, complained and unsubscribed addresses off your sends: from a provider's delivery events, or by hand" },
   { kind: "javascript", label: "Code: JavaScript", hint: "A snippet of your own: return the result" },
   { kind: "python", label: "Code: Python", hint: "A snippet of your own: set result" },
   { kind: "http", label: "HTTP request", hint: "Call any API" },
   { kind: "mcp", label: "MCP tool", hint: "Call a tool of an MCP server, or list its tools" }, // MCP
+  { kind: "device_connect", label: "Call a device", hint: "Call one function of a lab instrument, robot or sensor on Device Connect" }, // devices
   { kind: "telegram", label: "Telegram", hint: "Send a Telegram message" },
   { kind: "slack", label: "Slack", hint: "Post to a Slack channel" },
   { kind: "discord", label: "Discord", hint: "Post to a Discord channel" },
@@ -148,6 +156,9 @@ export const KINDS: { kind: string; label: string; hint: string }[] = [
   // A convert step that makes a PDF, offered by its own name: document generation, found where it is looked for.
   { kind: "pdf", label: "Make a PDF", hint: "An invoice, a letter or a report: headings, bold, lists and tables from a template, or a table of rows" },
   { kind: "file_details", label: "File details", hint: "A file's name, type and size; rename it" },
+  { kind: "share_file", label: "Share a file by link", hint: "A temporary address for a run's file, for a service that takes a file only by its URL" },
+  { kind: "picture", label: "Change a picture", hint: "Resize, crop, convert or compress a photo, add a logo, fit it to a platform; leave out where it was taken" },
+  { kind: "read_einvoice", label: "Read an e-invoice", hint: "XRechnung, ZUGFeRD, Factur-X, Peppol: the invoice's fields, lines and totals, checked" },
   { kind: "computer", label: "Use a computer", hint: "A model works a whole desktop from pictures of it: for programs with no API and no web page" }, // computer use
   // storage
   { kind: "storage", label: "Files on a server or a folder", hint: "List, read, write, move, copy or delete files: SFTP, FTP, S3, Azure, Google Cloud, Dropbox, Box, OneDrive, Google Drive, or a folder here" }, // storage places
@@ -182,10 +193,13 @@ export function kindOf(step: Step): string {
 }
 
 /** A new step of `kind`, named so no other step has its name. */
-/** The kinds that reach a service, a model or a server: what can fail for a moment and work the next. */
+/**
+ * The kinds that reach a service, a model or a server: what can fail for a moment and work the next. Not a video:
+ * tried again, it would ask for (and pay for) another one while the first may still be made.
+ */
 const REACHES_OUTSIDE = new Set([
-  "http", "email", "ai", "embed", ...AI_STEP_KINDS, ...MAKE_KINDS, "postgres", ...DATABASE_KINDS, MONGO_KIND, LDAP_KIND, "storage", "redis", "web", "mailbox", "mcp",
-  "run_workflow", "telegram", "slack", "discord", "teams", "google_chat", "whatsapp", "vector_store", "ask_documents",
+  "http", "email", "ai", "embed", ...AI_STEP_KINDS, ...MAKE_KINDS.filter((k) => k !== "make_video"), "postgres", ...DATABASE_KINDS, MONGO_KIND, LDAP_KIND, "storage", "redis", "web", "mailbox", "mcp", "device_connect",
+  "run_workflow", "telegram", "slack", "discord", "teams", "google_chat", "whatsapp", "vector_store", "ask_documents", "intake",
 ]);
 
 /** What a new step that reaches outside starts with: three tries, five seconds apart. */
@@ -208,6 +222,7 @@ function made(kind: string, name: string): Step {
   if (MAKE_KINDS.includes(kind)) return freshMake(kind, name);
   if (kind === "memory") return freshMemory(name);
   if (kind === "guard") return freshGuard(name);
+  if (kind === "intake") return freshIntake(name);
   if (FILE_KINDS.includes(kind)) return freshFile(kind, name); // files
   if (DATABASE_KINDS.includes(kind)) return freshDatabase(kind, name); // sql databases
   if (kind === MONGO_KIND) return freshMongo(name);
@@ -217,6 +232,8 @@ function made(kind: string, name: string): Step {
   if (kind === "browser") return freshBrowser(name); // browser
   if (kind === "web") return freshWeb(name); // web
   if (kind === "mailbox") return freshMailbox(name); // messaging
+  if (kind === "suppression") return freshSuppression(name);
+  if (kind === "device_connect") return freshDevice(name); // devices
   if (kind === "command") return freshCommand(name); // command and SSH
   if (kind === "ssh") return freshSsh(name); // command and SSH
   if (DATA_KINDS.includes(kind)) return freshData(kind, name); // data steps
@@ -239,6 +256,8 @@ function made(kind: string, name: string): Step {
       return { name, for_each: { items: "{{ value.items }}", steps: [] } };
     case "repeat":
       return { name, repeat: { steps: [], until: "", max: 3 } };
+    case "rounds": // its approval at the end of each round
+      return { name, rounds: { max: 5, steps: [{ name: `${name}_ok`, approval: { title: "Is this right?", comment: true } }] } };
     case "parallel":
       return { name, parallel: { branches: { first: [], second: [] } } };
     case "switch":
@@ -315,7 +334,7 @@ function made(kind: string, name: string): Step {
 /** The lists of steps a step holds: a branch's two, a switch's cases and default, a loop's own. */
 export function innerLists(step: Step): Step[][] {
   const branch = step.if as { then?: Step[]; else?: Step[] } | undefined;
-  const loop = (step.for_each ?? step.repeat) as { steps?: Step[] } | undefined; // a loop's, or a repeat's
+  const loop = (step.for_each ?? step.repeat ?? step.rounds) as { steps?: Step[] } | undefined; // a loop's, a repeat's, rounds'
   const choice = step.switch as { cases?: { steps?: Step[] }[]; default?: Step[] } | undefined;
   const together = parallelBranches(step).map((b) => b.steps); // steps that go at the same time
   return [branch?.then, branch?.else, ...(choice?.cases ?? []).map((c) => c.steps), choice?.default, loop?.steps, ...aiInnerLists(step), ...together].filter(
@@ -355,7 +374,7 @@ export function StepCard(props: CardProps) {
   const label = KINDS.find((k) => k.kind === kind)?.label ?? kind;
   const body = props.step[kind];
   const setBody = (value: unknown) => props.onChange({ ...props.step, [kind]: value });
-  const retry = (props.step.retry as { attempts?: number; wait?: string } | undefined) ?? {};
+  const retry = (props.step.retry as { attempts?: number; wait?: string; after_may_have_arrived?: boolean } | undefined) ?? {};
   // In a step's window, its settings are the window's middle part, labelled as Input and Output are.
   const inWindow = useContext(InStepWindow);
   return (
@@ -421,6 +440,16 @@ export function StepCard(props: CardProps) {
               <option value="continue">go on to the next step</option>
             </select>
           </label>
+          {(retry.attempts ?? 1) > 1 && (
+            <label title="A request that changes something and was sent, with no answer that settles it, is not sent again unless this is on: it may be done twice">
+              <input
+                type="checkbox"
+                checked={retry.after_may_have_arrived === true}
+                onChange={(e) => props.onChange({ ...props.step, retry: { ...retry, after_may_have_arrived: e.target.checked || undefined } })}
+              />{" "}
+              Try again even if it may have arrived
+            </label>
+          )}
         </div>
       </details>}
     </section>
@@ -437,6 +466,7 @@ function Body({ kind, body, setBody }: BodyProps) {
   if (MAKE_KINDS.includes(kind)) return <MakeBody kind={kind} fields={fields} set={set} />;
   if (kind === "memory") return <MemoryBody fields={fields} setBody={setBody} />;
   if (kind === "guard") return <GuardBody fields={fields} setBody={setBody} />;
+  if (kind === "intake") return <IntakeBody fields={fields} setBody={setBody} />;
   if (RETRIEVAL_KINDS.includes(kind)) return <RetrievalBody kind={kind} fields={fields} set={set} setBody={setBody} />; // retrieval
   if (TABLE_KINDS.includes(kind)) return <TableStepBody kind={kind} fields={fields} set={set} setBody={setBody} />; // data tables
   if (FILE_KINDS.includes(kind)) return <FilesBody kind={kind} fields={fields} set={set} setBody={setBody} />; // files
@@ -448,6 +478,9 @@ function Body({ kind, body, setBody }: BodyProps) {
   if (kind === "browser") return <BrowserBody fields={fields} set={set} />; // browser
   if (kind === "web") return <WebBody fields={fields} set={set} setBody={setBody} />; // web
   if (kind === "mailbox") return <MailboxBody fields={fields} set={set} setBody={setBody} />; // messaging
+  if (kind === "email") return <EmailBody fields={fields} set={set} setBody={setBody} />;
+  if (kind === "suppression") return <SuppressionBody fields={fields} setBody={setBody} />;
+  if (kind === "device_connect") return <DeviceBody fields={fields} set={set} />; // devices
   if (kind === "command") return <CommandBody fields={fields} set={set} setBody={setBody} />; // command and SSH
   if (kind === "ssh") return <SshBody fields={fields} set={set} setBody={setBody} />; // command and SSH
   if (DATA_KINDS.includes(kind)) return <DataBody kind={kind} fields={fields} set={set} setBody={setBody} />; // data steps
@@ -521,6 +554,7 @@ function Body({ kind, body, setBody }: BodyProps) {
           <CredentialPicker kind="embed" value={String(fields.credential ?? "")} onChange={(v) => set("credential", v)} />
           <ModelPicker credential={String(fields.credential ?? "")} value={String(fields.model ?? "")} onChange={(v) => set("model", v)} />
           <Text label="Text" value={String(fields.input ?? "")} onChange={(v) => set("input", v)} />
+          <Text label="Numbers in the vector (empty: the model's own)" value={String(fields.dimensions ?? "")} onChange={(v) => set("dimensions", v.trim() === "" ? undefined : Number(v) || v)} placeholder="512" />
         </>
       );
     case "lookup":
@@ -537,22 +571,6 @@ function Body({ kind, body, setBody }: BodyProps) {
       );
     case "postgres":
       return <PostgresBody fields={fields} set={set} />;
-    case "email":
-      return (
-        <>
-          <CredentialPicker kind="email" value={String(fields.credential ?? "")} onChange={(v) => set("credential", v)} />
-          <Text label="To" value={String(fields.to ?? "")} onChange={(v) => set("to", v)} placeholder="addresses, separated by commas" wide />
-          <div className="row">
-            <Text label="Cc" value={String(fields.cc ?? "")} onChange={(v) => set("cc", v || undefined)} />
-            <Text label="Bcc" value={String(fields.bcc ?? "")} onChange={(v) => set("bcc", v || undefined)} />
-            <Text label="Reply to" value={String(fields.reply_to ?? "")} onChange={(v) => set("reply_to", v || undefined)} />
-          </div>
-          <Text label="Subject" value={String(fields.subject ?? "")} onChange={(v) => set("subject", v)} wide />
-          <Area label="Text" hint="text, with formulas in {{ }}" value={String(fields.text ?? "")} onChange={(v) => set("text", v || undefined)} />
-          <Area label="HTML" hint="optional: sent beside the text" value={String(fields.html ?? "")} onChange={(v) => set("html", v || undefined)} />
-          <Attachments value={fields.attachments} onChange={(v) => set("attachments", v)} /> {/* files */}
-        </>
-      );
     case "telegram":
     case "slack":
     case "discord":

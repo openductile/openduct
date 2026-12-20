@@ -9,7 +9,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use clap::Args;
 use tokio::sync::watch;
 
-use crate::serve::{self, ServeArgs};
+use crate::serve::{self, ServeArgs, say};
 
 #[derive(Debug, Args)]
 pub(crate) struct StartArgs {
@@ -50,6 +50,22 @@ pub(crate) struct StartArgs {
     /// The private key of --studio-tls-cert (PEM).
     #[arg(long, env = "OPENDUCT_STUDIO_TLS_KEY", value_name = "FILE")]
     studio_tls_key: Option<std::path::PathBuf>,
+    /// Let workflows share a run's file by link (the share_file step): OpenDuct keeps the file and serves it at an
+    /// address nobody can guess until the link expires (at most 7 days). Off by default. Needs the address links are
+    /// reached at: --studio-url, or --file-links-url.
+    #[arg(long, env = "OPENDUCT_FILE_LINKS")]
+    file_links: bool,
+    /// Serve file links on a listener of their own, and nothing else on it (0.0.0.0:5490): a file served there
+    /// shares no origin with the studio. The studio's own port then serves no link. Needs --file-links-url.
+    #[arg(long, env = "OPENDUCT_FILE_LINKS_ADDRESS", requires = "file_links")]
+    file_links_address: Option<SocketAddr>,
+    /// The address file links start with (https://files.example.net): that of --file-links-address, as people and
+    /// services reach it. Default: --studio-url.
+    #[arg(long, env = "OPENDUCT_FILE_LINKS_URL", requires = "file_links")]
+    file_links_url: Option<String>,
+    /// The most the installation's file links may hold at once, in MiB (default 1024): a link beyond it is refused.
+    #[arg(long, env = "OPENDUCT_FILE_LINKS_DISK_MIB", requires = "file_links", value_parser = clap::value_parser!(u64).range(1..=1_048_576))]
+    file_links_disk_mib: Option<u64>,
     /// Let workflows and the studio's pipelines reach this machine's own network: localhost, private ranges,
     /// link-local (a model server or a database beside OpenDuct, say). Off by default, so no workspace's workflow or
     /// pipeline can read what sits beside OpenDuct - a cloud's metadata service among it.
@@ -139,6 +155,12 @@ pub(crate) struct StartArgs {
     /// of a cluster all write the same token. Not used once an account exists.
     #[arg(long, env = "OPENDUCT_STUDIO_SETUP_TOKEN_FILE")]
     studio_setup_token_file: Option<std::path::PathBuf>,
+    /// A file naming the identity providers people sign in to the studio with: OpenID Connect, Entra ID, SAML, LDAP
+    /// directories, and a proxy in front of the studio that signs people in (docs/studio/sign-in.md). Their secrets
+    /// are files of their own, which it names. Read when OpenDuct starts; passwords and the admin token go on working
+    /// beside it.
+    #[arg(long, env = "OPENDUCT_SIGN_IN_FILE", value_name = "FILE")]
+    sign_in_file: Option<std::path::PathBuf>,
     /// Steps on this machine's Python and Node.js: which interpreters, and where their packages come from.
     #[command(flatten)]
     runtimes: crate::packages_cmd::RuntimeArgs,
@@ -208,7 +230,26 @@ fn keep_values_given(
     given.unwrap_or(openduct_flow::keep_values::KeepValues::All)
 }
 
-pub(crate) async fn run(args: StartArgs) -> Result<(), String> {
+pub(crate) async fn run(mut args: StartArgs) -> Result<(), String> {
+    // Where everything is kept: worked out, and said, before anything else.
+    args.serve.settle()?;
+    args.serve
+        .studio_key_file
+        .clone_from(&args.unattended.studio_key_file);
+    // A restore's test copy: its studio beside the installation's too, and told what it is.
+    let test_copy = match (&args.serve.test_copy, args.serve.layout()) {
+        (Some(marker), Some(layout)) => {
+            if args.studio_listen == crate::backup::test_copy::DEFAULT_STUDIO {
+                args.studio_listen = crate::backup::test_copy::STUDIO;
+            }
+            Some((
+                marker.shown(layout),
+                crate::backup::test_copy::said(marker, layout),
+            ))
+        }
+        _ => None,
+    };
+    say(&args.serve.said());
     serve::init_logging(args.serve.log_format, args.serve.log_files());
     // Steps on this machine's interpreters, unconfined: never where OpenDuct is started with the installation's token.
     args.runtimes.check()?;
@@ -295,22 +336,53 @@ pub(crate) async fn run(args: StartArgs) -> Result<(), String> {
         .transpose()?;
     let setup_token_given = setup_token.is_some();
     // Steps on this machine's Python and Node.js: found, and kept away from the data folder and every key given.
-    let runtimes = crate::packages_cmd::discover(args.runtimes.settings(
-        (!args.serve.memory).then_some(args.serve.data_dir.as_path()),
-        crate::packages_cmd::private_paths(&args.serve.data_dir),
-    )?)
+    let layout = args.serve.layout().cloned();
+    let runtimes = crate::packages_cmd::discover(
+        args.runtimes.settings(
+            layout.as_ref().map(|l| l.data.as_path()),
+            crate::packages_cmd::private_paths(
+                &layout
+                    .as_ref()
+                    .map(crate::workspace::Layout::private)
+                    .unwrap_or_default(),
+            ),
+        )?,
+    )
     .await;
     let unconfined = runtimes.unconfined();
     let first_node = args.serve.first_node();
     let (stop, stopping) = watch::channel(false);
     let (ready, broker_ready) = tokio::sync::oneshot::channel();
-    let key_dir = (!args.serve.memory).then(|| args.serve.data_dir.join("studio"));
+    let key_dir = layout.as_ref().map(|l| l.keys.clone());
     let cluster_secret = args.serve.cluster.shared_secret()?;
-    let data = if args.serve.memory {
-        "in memory (lost when it stops)".to_owned()
-    } else {
-        args.serve.data_dir.display().to_string()
+    let (place, data) = match &layout {
+        None => ("Data:", "in memory (lost when it stops)".to_owned()),
+        Some(l) => match &l.workspace {
+            Some(w) => (
+                "Workspace:",
+                format!(
+                    "{}   (workflows, pipelines, files, backups: openduct status)",
+                    w.display()
+                ),
+            ),
+            None => ("Data:", l.data.display().to_string()),
+        },
     };
+    // The installation's folders, and its backups' schedule, for the studio to show.
+    let folder = layout
+        .as_ref()
+        .map(|l| {
+            let mut shown = l.shown();
+            shown.backups = args
+                .serve
+                .backups
+                .schedule(Some(l), false)
+                .ok()
+                .flatten()
+                .map(|s| s.said());
+            shown
+        })
+        .unwrap_or_default();
     let mut broker = tokio::spawn(serve::run_until(
         args.serve,
         stopped(stopping.clone()),
@@ -343,6 +415,7 @@ pub(crate) async fn run(args: StartArgs) -> Result<(), String> {
         model_calls_unmasked: args.model_calls_unmasked,
         cluster_secret,
         log_dir: crate::otel_log::dir(),
+        folder,
         pipelines: pipeline_runner(&reachable(listening).to_string()),
         runs_connector_sources: first_node,
         desktops, // computer use
@@ -371,6 +444,15 @@ pub(crate) async fn run(args: StartArgs) -> Result<(), String> {
             .unattended
             .fastest_schedule_secs
             .map(std::time::Duration::from_secs),
+        // a run's file shared by link
+        file_links: openduct_studio::FileLinkSettings {
+            on: args.file_links,
+            url: args.file_links_url,
+            listen: args.file_links_address,
+            disk_mib: args.file_links_disk_mib,
+        },
+        test_copy: test_copy.as_ref().map(|(shown, _)| shown.clone()),
+        sign_in_file: args.sign_in_file, // signing in through an identity provider
     })
     .await;
     let studio = match studio {
@@ -390,8 +472,14 @@ pub(crate) async fn run(args: StartArgs) -> Result<(), String> {
         reachable(page),
         if built { "" } else { "   (built without its page)" }
     ));
+    if let Some(links) = studio.links_addr() {
+        say(&format!("  Links:   {links}   (file links only)"));
+    }
     say(&format!("  Broker:  {listening}   (Kafka clients connect here)"));
-    say(&format!("  Data:    {data}"));
+    say(&format!("  {place:<8} {data}"));
+    if let Some((_, words)) = &test_copy {
+        say(&format!("  Test copy: {words}"));
+    }
     // A studio other machines reach, with no account yet: its first account needs the token, said here only.
     match studio.setup_token().await {
         Some(_) if setup_token_given => {
@@ -459,14 +547,6 @@ fn studio_tls(
             Ok(Some(tls))
         }
     }
-}
-
-/// A line for whoever started OpenDuct. Nobody may be reading (output closed, `| head -1`): that is no reason to
-/// stop, so a failed write is let go.
-fn say(line: &str) {
-    use std::io::Write as _;
-    let mut out = std::io::stdout().lock();
-    let _ = writeln!(out, "{line}").and_then(|()| out.flush());
 }
 
 /// Resolves once `stop` says so.

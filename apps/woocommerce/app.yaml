@@ -1,10 +1,16 @@
 # Copyright 2026 Ductile AI, Inc
 # SPDX-License-Identifier: Apache-2.0
+# Products: from WooCommerce's REST API reference (https://woocommerce.github.io/woocommerce-rest-api-docs/, the
+# sections Products, Product variations and Pagination), read 2026-12-19: GET /wp-json/wc/v3/products (search, sku,
+# status, type, category, on_sale, stock_status, modified_after, per_page, page), GET and PUT
+# /wp-json/wc/v3/products/<id> and /products/<product_id>/variations/<id>; regular_price and sale_price are text,
+# price and on_sale are read-only, manage_stock is false unless set, stock_quantity is a whole number, stock_status
+# is instock, outofstock or onbackorder, and status is draft, pending, private or publish.
 format: 2
 app: woocommerce
 name: WooCommerce
 category: commerce
-description: Orders and customers of a WooCommerce store, on your own site.
+description: Orders, customers and products of a WooCommerce store, on your own site - with their prices and stock, read and changed.
 docs: https://woocommerce.github.io/woocommerce-rest-api-docs/
 base_url_field: store_url
 sign_in:
@@ -98,6 +104,136 @@ actions:
     inputs:
       - { name: customer_id, label: "The customer's id", required: true }
     output: *customer
+  list_products:
+    label: List products
+    description: >-
+      The store's products - those matching some text, with a SKU, of a status or type, in a category, on sale, or
+      in or out of stock, when given - each with its prices and stock, every page. A product with variations (sizes,
+      colours) lists their ids; each variation's own price and stock is read with Look up a product.
+    method: GET
+    path: /wp-json/wc/v3/products
+    inputs:
+      - { name: search, label: "Only those matching this text" }
+      - { name: sku, label: "Only the one with this SKU" }
+      - { name: status, label: "Which: publish, draft, pending, private (any when empty)" }
+      - { name: type, label: "Which kind: simple, variable, grouped or external" }
+      - { name: category, label: "Only those in this category (its id)" }
+      - { name: on_sale, label: "Only those on sale", kind: boolean }
+      - { name: stock_status, label: "Only those instock, outofstock or onbackorder" }
+      - { name: modified_after, label: "Only those changed since (ISO 8601, such as 2026-12-01T00:00:00)" }
+    query:
+      search: "{{ input.search }}"
+      sku: "{{ input.sku }}"
+      status: "{{ input.status }}"
+      type: "{{ input.type }}"
+      category: "{{ input.category }}"
+      on_sale: '{{ If(input.on_sale = true, "true", Blank()) }}'
+      stock_status: "{{ input.stock_status }}"
+      modified_after: "{{ input.modified_after }}"
+      per_page: "100"
+    items: value
+    next: "size(value) < 100 ? null : {'page': (page == null ? 1 : int(page.page)) + 1}"
+    output: &product
+      id: number
+      name: text
+      type: text
+      status: text
+      sku: text
+      price: text
+      regular_price: text
+      sale_price: text
+      on_sale: boolean
+      purchasable: boolean
+      manage_stock: boolean
+      stock_quantity: number
+      stock_status: text
+      permalink: text
+      date_modified: text
+      parent_id: number
+      categories: list
+      variations: list
+  get_product:
+    label: Look up a product
+    description: One product by its id - or one of its variations - with its prices, stock and link.
+    method: GET
+    path: "/wp-json/wc/v3/products/{{ input.product_id }}{{ If(IsBlank(input.variation_id), \"\", \"/variations/\" & input.variation_id) }}"
+    inputs:
+      - { name: product_id, label: "The product's id", required: true }
+      - { name: variation_id, label: "One variation of it (a size, a colour): its id" }
+    output: *product
+  update_product:
+    label: Change a product
+    description: >-
+      Changes only what is given of a product, or of one of its variations: its name, SKU, whether it is shown in
+      the shop, its prices and its stock.
+    write: true
+    method: PUT
+    path: "/wp-json/wc/v3/products/{{ input.product_id }}{{ If(IsBlank(input.variation_id), \"\", \"/variations/\" & input.variation_id) }}"
+    inputs:
+      - { name: product_id, label: "The product's id", required: true }
+      - { name: variation_id, label: "One variation of it (a size, a colour): its id" }
+      - { name: name, label: "Its new name" }
+      - { name: sku, label: "Its new SKU" }
+      - { name: status, label: "Shown in the shop or not: publish, draft, pending or private" }
+      - { name: regular_price, label: "Its everyday price, such as 24.99" }
+      - { name: sale_price, label: "Its sale price, such as 19.99" }
+      - { name: stock_quantity, label: "How many are in stock (the store then counts stock for it)", kind: number }
+      - { name: stock_status, label: "instock, outofstock or onbackorder" }
+    send:
+      name: "{{ input.name }}"
+      sku: "{{ input.sku }}"
+      status: "{{ input.status }}"
+      regular_price: &money_regular '{{ If(IsBlank(input.regular_price), Blank(), Text(input.regular_price)) }}'
+      sale_price: '{{ If(IsBlank(input.sale_price), Blank(), Text(input.sale_price)) }}'
+      manage_stock: &counted '{{ If(IsBlank(input.stock_quantity), Blank(), true) }}'
+      stock_quantity: &quantity '{{ If(IsBlank(input.stock_quantity), Blank(), Value(input.stock_quantity)) }}'
+      stock_status: "{{ input.stock_status }}"
+    refuse: &something >-
+      size(input.filter(k, k != 'product_id' && k != 'variation_id' && input[k] != null && string(input[k]) != '')) == 0
+        ? 'nothing to change was given' : null
+    output: *product
+  set_price:
+    label: Set a product's price
+    description: >-
+      The everyday price of a product or of one of its variations, its sale price, or both; or the sale ended, which
+      puts it back at its everyday price. Prices are in the store's currency.
+    write: true
+    method: PUT
+    path: "/wp-json/wc/v3/products/{{ input.product_id }}{{ If(IsBlank(input.variation_id), \"\", \"/variations/\" & input.variation_id) }}"
+    inputs:
+      - { name: product_id, label: "The product's id", required: true }
+      - { name: variation_id, label: "One variation of it (a size, a colour): its id" }
+      - { name: regular_price, label: "Its everyday price, such as 24.99" }
+      - { name: sale_price, label: "Its sale price, such as 19.99" }
+      - { name: end_sale, label: "End the sale (the sale price is taken off)", kind: boolean }
+    send: '{{ If(input.end_sale = true, If(IsBlank(input.regular_price), { sale_price: "" }, { regular_price: Text(input.regular_price), sale_price: "" }), If(IsBlank(input.regular_price), { sale_price: Text(input.sale_price) }, If(IsBlank(input.sale_price), { regular_price: Text(input.regular_price) }, { regular_price: Text(input.regular_price), sale_price: Text(input.sale_price) }))) }}'
+    refuse: >-
+      (!has(input.regular_price) || input.regular_price == null || string(input.regular_price) == '')
+      && (!has(input.sale_price) || input.sale_price == null || string(input.sale_price) == '')
+      && !(has(input.end_sale) && input.end_sale == true)
+        ? 'give an everyday price, a sale price, or end the sale'
+        : (has(input.end_sale) && input.end_sale == true && has(input.sale_price) && input.sale_price != null && string(input.sale_price) != ''
+            ? 'a sale price and ending the sale were both given: choose one' : null)
+    output: *product
+  set_stock:
+    label: Set a product's stock
+    description: >-
+      How many of a product, or of one of its variations, are in stock - the store then counts stock for it - or
+      only whether it can be bought: instock, outofstock or onbackorder.
+    write: true
+    method: PUT
+    path: "/wp-json/wc/v3/products/{{ input.product_id }}{{ If(IsBlank(input.variation_id), \"\", \"/variations/\" & input.variation_id) }}"
+    inputs:
+      - { name: product_id, label: "The product's id", required: true }
+      - { name: variation_id, label: "One variation of it (a size, a colour): its id" }
+      - { name: stock_quantity, label: "How many are in stock", kind: number }
+      - { name: stock_status, label: "Or only: instock, outofstock or onbackorder" }
+    send:
+      manage_stock: *counted
+      stock_quantity: *quantity
+      stock_status: "{{ input.stock_status }}"
+    refuse: *something
+    output: *product
 triggers:
   new_order:
     label: A new order

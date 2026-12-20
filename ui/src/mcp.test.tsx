@@ -63,6 +63,24 @@ describe("the workspace's MCP server", () => {
     fireEvent.click(screen.getByRole("button", { name: /Revoke/ }));
     await waitFor(() => expect(sent.some((s) => s.route === "DELETE /api/mcp/tokens/t1")).toBe(true));
   });
+  it("gives a token the workflows themselves only when asked, and says so beside it", async () => {
+    const sent = stand_in({
+      "GET /api/mcp": {
+        body: { ...server, tokens: [{ ...server.tokens[0], workflows: "run" }, { id: "t3", name: "Reader", hint: "c3d4", tools: null, per_minute: 60, workflows: "read", created: 1, by: "ada" }] },
+      },
+      "POST /api/mcp/tokens": (body) => ({ status: 201, body: { ...(body as object), id: "t2", hint: "zz99", created: 2, by: "ada", token: "odmcp_secret-once" } }),
+    });
+    render(<McpSettings workspace="w1" onGo={() => undefined} />);
+    expect(await screen.findByText(/every tool, 60 a minute, sees and runs workflows/)).toBeTruthy();
+    expect(screen.getByText(/every tool, 60 a minute, sees workflows/)).toBeTruthy();
+    // Only as tools unless chosen: the choice is sent as the server reads it.
+    expect((screen.getByLabelText("Workflows themselves") as HTMLSelectElement).value).toBe("");
+    fireEvent.change(screen.getByLabelText("What the token is for"), { target: { value: "Ops assistant" } });
+    fireEvent.change(screen.getByLabelText("Workflows themselves"), { target: { value: "read" } });
+    fireEvent.click(screen.getByRole("button", { name: /Make a token/ }));
+    await waitFor(() => expect(sent.some((x) => x.route === "POST /api/mcp/tokens")).toBe(true));
+    expect(sent.find((x) => x.route === "POST /api/mcp/tokens")?.body).toEqual({ name: "Ops assistant", tools: null, per_minute: 60, workflows: "read" });
+  });
 });
 
 function Offering(props: { start: Definition; seen: (d: Definition) => void }) {

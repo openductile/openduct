@@ -38,25 +38,15 @@ impl openduct_flow::Workflows for Folder {
     }
 }
 
-/// The definition of the workflow `said` names in `dir`: the file called `<said>.yaml` (or .yml, .json), or else the
-/// one file whose workflow has that name.
-fn find(dir: &Path, said: &str) -> Result<serde_json::Value, String> {
-    let said = said.trim();
-    let read = |path: &Path| -> Result<serde_json::Value, String> {
-        let text =
-            std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-        Ok(openduct_studio::workflow_files::read(&path.display().to_string(), &text)?.definition)
-    };
-    // A name that could leave the folder is no file's name; it may still be a workflow's.
-    let plain = !said.is_empty() && !said.contains(['/', '\\']) && !said.starts_with('.');
-    if plain {
-        for ending in ENDINGS {
-            let path = dir.join(format!("{said}.{ending}"));
-            if path.is_file() {
-                return read(&path);
-            }
-        }
-    }
+/// The definition of a workflow file.
+fn read(path: &Path) -> Result<serde_json::Value, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    Ok(openduct_studio::workflow_files::read(&path.display().to_string(), &text)?.definition)
+}
+
+/// Every workflow file of `dir` with its definition, in the order of their names: a file that is not a workflow is
+/// left out.
+pub(crate) fn every(dir: &Path) -> Result<Vec<(PathBuf, serde_json::Value)>, String> {
     let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
         .map_err(|e| format!("cannot read {}: {e}", dir.display()))?
         .flatten()
@@ -70,19 +60,36 @@ fn find(dir: &Path, said: &str) -> Result<serde_json::Value, String> {
         })
         .collect();
     files.sort();
-    let mut named = Vec::new();
-    for path in files {
-        // A file that is not a workflow is not the one named.
-        let Ok(definition) = read(&path) else { continue };
-        if definition
-            .get("name")
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            == Some(said)
-        {
-            named.push((path, definition));
+    Ok(files
+        .into_iter()
+        .filter_map(|path| read(&path).ok().map(|definition| (path, definition)))
+        .collect())
+}
+
+/// The definition of the workflow `said` names in `dir`: the file called `<said>.yaml` (or .yml, .json), or else the
+/// one file whose workflow has that name.
+pub(crate) fn find(dir: &Path, said: &str) -> Result<serde_json::Value, String> {
+    let said = said.trim();
+    // A name that could leave the folder is no file's name; it may still be a workflow's.
+    let plain = !said.is_empty() && !said.contains(['/', '\\']) && !said.starts_with('.');
+    if plain {
+        for ending in ENDINGS {
+            let path = dir.join(format!("{said}.{ending}"));
+            if path.is_file() {
+                return read(&path);
+            }
         }
     }
+    let mut named: Vec<(PathBuf, serde_json::Value)> = every(dir)?
+        .into_iter()
+        .filter(|(_, definition)| {
+            definition
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                == Some(said)
+        })
+        .collect();
     match named.len() {
         0 => Err(format!(
             "there is no workflow {said:?} in {}: a file called {said}.yaml, or one whose name is {said:?}",

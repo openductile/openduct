@@ -227,7 +227,7 @@ async fn a_feeds_new_items_run_once_across_two_nodes_and_a_restart() {
     );
     let (broker, shared) = broker().await;
     let workflow = Arc::new(Workflow::parse(&yaml).unwrap());
-    let Trigger::Feed(t) = &workflow.trigger else {
+    let Trigger::Feed(t) = &workflow.triggers[0].trigger else {
         panic!("not a feed trigger");
     };
     assert_eq!(t.every(), Duration::from_secs(60));
@@ -312,7 +312,9 @@ fn a_feed_trigger_is_checked_when_the_workflow_is_read() {
     }
     let w =
         Workflow::parse("name: W\ntrigger:\n  feed: { url: 'https://x.example/f' }\nsteps: []\n").unwrap();
-    let Trigger::Feed(t) = &w.trigger else { panic!() };
+    let Trigger::Feed(t) = &w.triggers[0].trigger else {
+        panic!()
+    };
     assert_eq!(t.every(), Duration::from_secs(900));
     assert_eq!(t.url(), "https://x.example/f");
 }

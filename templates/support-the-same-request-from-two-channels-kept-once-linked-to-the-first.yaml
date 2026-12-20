@@ -1,0 +1,148 @@
+format: 2
+name: The same request from two channels kept once, a repeat linked to the first
+description: >-
+  A customer e-mails about a late order, then asks again in the chat five minutes later - in other words - and the
+  team opens two tickets and answers twice. This workflow is the check your intake workflows call before they open
+  anything, with "Run a workflow" (run_workflow: {workflow: <this one>, input: <the request>}): each passes the
+  request in a few plain fields - channel, id, from, subject, text - and the original as it came, as payload. The
+  request is kept in PostgreSQL with both: the plain fields and the payload untouched. A repeat of the same words by
+  the same sender within a day is caught by its key, and the same delivery twice by its id; a request that says the
+  same thing in other words is caught by meaning, its embedding compared (pgvector) with the requests of the last
+  seven days - closer when it is the same sender. A likely duplicate is kept linked to the earlier request, never
+  opened again: the answer says new, exact repeat, likely duplicate or seen before, with the earlier request's id,
+  channel and subject, so the calling workflow adds a note to the ticket it opened then. Two requests from one sender
+  at the same moment are decided one after the other, so neither misses the other. Only the subject and text go to
+  the embedding model, with e-mail addresses and phone numbers masked first. Needs: a PostgreSQL credential called
+  requests-db, with pgvector, and an AI credential called model with an embedding model. Make the table once:
+  CREATE EXTENSION IF NOT EXISTS vector; CREATE TABLE requests (id bigserial PRIMARY KEY, received_at timestamptz NOT
+  NULL DEFAULT now(), channel text NOT NULL, source_id text, sender text, subject text, body text, content_key text
+  NOT NULL, embedding vector(1536), duplicate_of bigint REFERENCES requests (id), match text, similarity real,
+  payload jsonb NOT NULL, UNIQUE (channel, source_id)); CREATE INDEX ON requests (content_key, received_at); CREATE
+  INDEX ON requests USING hnsw (embedding vector_cosine_ops) - 1536 is your embedding model's dimensions.
+category: Support
+trigger: manual
+# What a test runs on: what an intake workflow gives it - here an e-mail, from Gmail's new email trigger.
+sample:
+  channel: email
+  id: 18c2f1a9e3b40d71
+  from: Ana Ruiz <ana.ruiz@example.com>
+  subject: Order A-1042 has not arrived
+  text: Hi, my order A-1042 was due on Monday and has not arrived yet. Can you check where it is? Thanks, Ana
+  payload:
+    id: 18c2f1a9e3b40d71
+    thread_id: 18c2f1a9e3b40d71
+    from: Ana Ruiz <ana.ruiz@example.com>
+    to: help@pots.example
+    subject: Order A-1042 has not arrived
+    date: Fri, 11 Dec 2026 09:14:02 +0000
+    snippet: Hi, my order A-1042 was due on Monday and has not arrived yet. Can you check where it is? Thanks, Ana
+    labels: [INBOX, UNREAD]
+steps:
+  - name: settings
+    set:
+      # Change these to your own: how long the same words count as a repeat, how far back to compare meaning, and how
+      # close (0 to 1) a request must be to an earlier one to be its duplicate - from the same sender, and from anyone.
+      exact_hours: 24
+      near_days: 7
+      same_sender: 0.85
+      anyone: 0.93
+  - name: request
+    set:
+      channel: '{{ Lower(Trim(Coalesce(value.channel, "unknown"))) }}'
+      source_id: '{{ Trim(Coalesce(Text(value.id), "")) }}'
+      # An e-mail address found in "Ana Ruiz <ana.ruiz@example.com>" is the sender; a chat's own user id otherwise.
+      sender: >-
+        {{ Lower(Coalesce(regex_extract(Coalesce(value.from, ""), "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"),
+        Trim(Coalesce(value.from, "")))) }}
+      subject: '{{ Trim(RegexReplace(Coalesce(value.subject, ""), "\s+", " ")) }}'
+      body: '{{ Trim(RegexReplace(Coalesce(value.text, ""), "\s+", " ")) }}'
+  - name: normalised
+    set:
+      # The words alone, in small letters, for the key: "Re:" and punctuation make no difference.
+      words: >-
+        {{ Trim(RegexReplace(RegexReplace(Lower(steps.request.subject), "^((re|fw|fwd|aw|wg)\s*:\s*)+", "") & " " &
+        Lower(steps.request.body), "[^\p{L}\p{N}]+", " ")) }}
+      # What the embedding model reads: e-mail addresses and phone numbers masked.
+      for_model: >-
+        {{ RegexReplace(RegexReplace(Trim(steps.request.subject & ". " & steps.request.body),
+        "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", "[email]"), "\+?[0-9][0-9 ().-]{6,}[0-9]", "[phone]") }}
+  - name: has_words
+    if:
+      when: "{{ IsBlank(steps.normalised.words) }}"
+      then:
+        - stop: { error: "the request has no subject or text to compare" }
+  - name: keys
+    set:
+      content_key: '{{ sha256(steps.request.sender & "|" & steps.normalised.words) }}'
+      # Requests of one sender are decided one after the other; one with no sender, by its words.
+      lock: '{{ If(IsBlank(steps.request.sender), steps.normalised.words, steps.request.sender) }}'
+  - name: vector
+    embed:
+      credential: model
+      input: "{{ steps.normalised.for_model }}"
+    retry: { attempts: 3, wait: 15s }
+  # One transaction: the sender's turn taken, the earlier request found - the same words within a day, else the
+  # closest in meaning within the week - and this one kept, linked to it when it is a duplicate.
+  - name: kept
+    postgres:
+      credential: requests-db
+      transaction: true
+      statements:
+        - sql: SELECT pg_advisory_xact_lock(hashtext(:lock)) IS NULL AS waited
+          params: { lock: "{{ steps.keys.lock }}" }
+        - sql: >-
+            WITH exact AS (
+              SELECT id, 1::real AS similarity, 'exact' AS match FROM requests
+              WHERE content_key = :content_key AND duplicate_of IS NULL
+                AND received_at > now() - make_interval(hours => :exact_hours::int)
+              ORDER BY received_at LIMIT 1
+            ), near AS (
+              SELECT r.id, (1 - (r.embedding <=> :embedding::vector))::real AS similarity, 'near' AS match,
+                r.sender = :sender AND :sender <> '' AS same_sender
+              FROM requests r
+              WHERE r.duplicate_of IS NULL AND r.embedding IS NOT NULL
+                AND r.received_at > now() - make_interval(days => :near_days::int)
+              ORDER BY r.embedding <=> :embedding::vector LIMIT 5
+            ), earlier AS (
+              SELECT id, similarity, match FROM exact
+              UNION ALL
+              SELECT id, similarity, match FROM near
+              WHERE similarity >= CASE WHEN same_sender THEN :same_sender::real ELSE :anyone::real END
+              ORDER BY 3, 2 DESC LIMIT 1
+            )
+            INSERT INTO requests (channel, source_id, sender, subject, body, content_key, embedding, duplicate_of, match,
+              similarity, payload)
+            SELECT :channel, NULLIF(:source_id, ''), NULLIF(:sender, ''), :subject, :body, :content_key,
+              :embedding::vector, e.id, e.match, e.similarity, :payload::jsonb
+            FROM (SELECT 1) AS one LEFT JOIN earlier e ON true
+            ON CONFLICT (channel, source_id) DO NOTHING
+            RETURNING id, duplicate_of, match, similarity,
+              (SELECT json_build_object('id', p.id, 'channel', p.channel, 'received_at', p.received_at,
+                'subject', p.subject) FROM requests p WHERE p.id = requests.duplicate_of) AS earlier
+          params:
+            content_key: "{{ steps.keys.content_key }}"
+            exact_hours: "{{ steps.settings.exact_hours }}"
+            near_days: "{{ steps.settings.near_days }}"
+            same_sender: "{{ steps.settings.same_sender }}"
+            anyone: "{{ steps.settings.anyone }}"
+            embedding: "{{ JSON(steps.vector.embedding) }}"
+            channel: "{{ steps.request.channel }}"
+            source_id: "{{ steps.request.source_id }}"
+            sender: "{{ steps.request.sender }}"
+            subject: "{{ steps.request.subject }}"
+            body: "{{ steps.request.body }}"
+            payload: "{{ JSON(value.payload) }}"
+    retry: { attempts: 3, wait: 10s }
+  # What the calling workflow is given: this, the run's last step. A test or a preview writes nothing: it says new.
+  - name: answer
+    set:
+      kind: >-
+        {{ With({ row: First(Coalesce(steps.kept.rows, [])) }, If(Not(IsBlank(steps.kept.test)), "new",
+        If(IsBlank(row.id), "seen before", Switch(Coalesce(row.match, ""), "exact", "exact repeat", "near", "likely duplicate", "new")))) }}
+      id: "{{ First(Coalesce(steps.kept.rows, [])).id }}"
+      duplicate_of: "{{ First(Coalesce(steps.kept.rows, [])).duplicate_of }}"
+      similarity: "{{ First(Coalesce(steps.kept.rows, [])).similarity }}"
+      earlier: "{{ First(Coalesce(steps.kept.rows, [])).earlier }}"
+      open_new: >-
+        {{ Or(Not(IsBlank(steps.kept.test)), And(Not(IsBlank(First(Coalesce(steps.kept.rows, [])).id)),
+        IsBlank(First(Coalesce(steps.kept.rows, [])).duplicate_of))) }}

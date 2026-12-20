@@ -140,6 +140,10 @@ async fn start(state: &State, call: &Call) -> Answer {
         );
     };
     let workspace = access.workspace.id.clone();
+    // policies: a credential of a kind a policy refuses is not made by signing in at the vendor either.
+    if let Some(why) = crate::policies::credential_refused(&workspace, &sign_in.id) {
+        return problem(StatusCode::FORBIDDEN, &why);
+    }
     // Its access updated: a connection there is, of this app. It changes once the sign-in comes back, not now: one
     // left at the vendor's page leaves it as it was.
     let moving = if update {
@@ -256,6 +260,10 @@ async fn existing(
         .await
         .filter(|r| r.deleted.is_none())
     {
+        // credential sharing: a personal credential is connected again by its owner alone.
+        Some(r) if r.owner.as_deref().is_some_and(|o| o != by) => {
+            Err("someone's personal credential has that name")
+        }
         // Connected again: the same credential, its new tokens.
         Some(r) if r.kind == kind => Ok(r),
         // Its access updated: the same credential - its name, tags, history - signing in another of its app's ways
@@ -266,6 +274,10 @@ async fn existing(
         }
         Some(_) => Err("a credential of another kind has that name"),
         None if update => Err("the connection to update is no longer there"),
+        // credential sharing: none made over a name another workspace's credential is found under here.
+        None if state.vault.found(workspace, PRODUCTION, name) => {
+            Err("a credential shared with this workspace has that name")
+        }
         None => Ok(CredentialRecord::new(workspace, name, kind, by)),
     }
 }
@@ -410,7 +422,7 @@ async fn finish(state: &State, call: &Call) -> Answer {
         Ok(r) => r,
         Err(e) => return back("oauth_error", &e),
     };
-    let live = match openduct_flow::Live::new(&state.broker, state.allow_private_network) {
+    let live = match state.live() {
         Ok(l) => Arc::new(l),
         Err(e) => return back("oauth_error", &e),
     };
@@ -515,7 +527,7 @@ async fn own_finish(state: &State, held: &BTreeMap<String, String>, code: &str) 
         Ok(r) => r,
         Err(e) => return back("oauth_error", &e),
     };
-    let live = match openduct_flow::Live::new(&state.broker, state.allow_private_network) {
+    let live = match state.live() {
         Ok(l) => l,
         Err(e) => return back("oauth_error", &e),
     };

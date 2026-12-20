@@ -174,3 +174,74 @@ describe("the steps that keep data", () => {
     expect(script.at(-1)!.javascript).toEqual({ code: "state.n = (state.n || 0) + 1;", state: true });
   });
 });
+
+describe("vectors, to search by meaning", () => {
+  const notes = {
+    id: "t3",
+    name: "notes",
+    columns: [
+      { name: "text", type: "text" },
+      { name: "embedding", type: "vector", dimensions: 4 },
+    ],
+    rows: 1,
+    bytes: 200,
+    created: 1,
+    updated: 1,
+  };
+
+  it("makes a vector column of a set length, and shows a row's vector short", async () => {
+    const sent = stand_in({
+      "GET /api/tables": { body: { tables: [notes], limits } },
+      "GET /api/workflow-state": { body: { states: [] } },
+      "POST /api/tables": (body) => ({ status: 201, body: { ...notes, id: "t4", name: (body as { name: string }).name, rows: 0 } }),
+      "GET /api/tables/memory/rows": { body: { rows: [], matched: 0, total: 0, offset: 0 } },
+      "GET /api/tables/notes/rows": {
+        body: { rows: [{ id: 1, text: "Buy milk", embedding: [0.12, -0.4, 0.9, 0.1], created_at: "2026-12-13T09:00:00Z", updated_at: "2026-12-13T09:00:00Z" }], matched: 1, total: 1, offset: 0 },
+      },
+    });
+    render(<Tables canEdit />);
+    expect(await screen.findByText("notes")).toBeTruthy();
+    expect(screen.getByText("text, embedding")).toBeTruthy();
+    fireEvent.click(screen.getByText("New table"));
+    fireEvent.change(screen.getByPlaceholderText("leads"), { target: { value: "memory" } });
+    fireEvent.click(screen.getByText("+ Column"));
+    fireEvent.change(screen.getAllByLabelText("Column name")[1]!, { target: { value: "embedding" } });
+    fireEvent.change(screen.getByLabelText("Type of embedding"), { target: { value: "vector" } });
+    fireEvent.change(screen.getByLabelText("Numbers in each vector of embedding"), { target: { value: "1536" } });
+    fireEvent.click(screen.getByText("Make the table"));
+    await waitFor(() => expect(sent.some((s) => s.route === "POST /api/tables")).toBe(true));
+    expect(sent.find((s) => s.route === "POST /api/tables")!.body).toEqual({
+      name: "memory",
+      columns: [
+        { name: "name", type: "text" },
+        { name: "embedding", type: "vector", dimensions: 1536 },
+      ],
+    });
+    cleanup();
+    render(<Tables canEdit={false} />);
+    fireEvent.click(await screen.findByText("notes"));
+    expect(await screen.findByText("[0.12, -0.4, 0.9, …] 4 numbers")).toBeTruthy();
+    expect(screen.getByText("vector of 4")).toBeTruthy();
+  });
+
+  it("asks a table step for the rows nearest a vector, and for their vectors when wanted", async () => {
+    stand_in({ "GET /api/tables": { body: { tables: [notes], limits } } });
+    const changed = card({ name: "found", table: { name: "notes", action: "get", sort: ["-id"], limit: 10 } });
+    fireEvent.click(await screen.findByLabelText(/Nearest by meaning/));
+    // Sorting and paging give way to the nearest, as the engine wants: the step with nearest shows neither.
+    expect(changed.at(-1)!.table).toEqual({ name: "notes", action: "get", nearest: { column: "embedding", to: "{{ steps.vector.embedding }}", limit: 5 } });
+    cleanup();
+    const again = card({ name: "found", table: { name: "notes", action: "get", nearest: { column: "embedding", to: "{{ steps.vector.embedding }}", limit: 5 } } });
+    expect(screen.queryByLabelText("Sorted by")).toBeNull();
+    fireEvent.change(await screen.findByLabelText("Least score"), { target: { value: "0.7" } });
+    expect(again.at(-1)!.table).toMatchObject({ nearest: { column: "embedding", limit: 5, min_score: 0.7 } });
+    fireEvent.click(screen.getByLabelText(/With their vectors/));
+    expect(again.at(-1)!.table).toMatchObject({ vectors: true });
+  });
+
+  it("asks an embed step for vectors of a set length", () => {
+    const changed = card({ name: "vector", embed: { credential: "model", input: "{{ value.text }}" } });
+    fireEvent.change(screen.getByLabelText(/Numbers in the vector/), { target: { value: "512" } });
+    expect(changed.at(-1)!.embed).toEqual({ credential: "model", input: "{{ value.text }}", dimensions: 512 });
+  });
+});

@@ -53,6 +53,34 @@ pub(super) const SHARED: &[Helper] = &[
     h("fixed", "fx_fixed", 2, 2, fixed),
     h("ceil", "fx_ceil", 1, 1, |a| on_number(a, |n| n.ceil())),
     h("floor", "fx_floor", 1, 1, |a| on_number(a, |n| n.floor())),
+    // Text as people type it (`openduct_value::matching`): accents off, how alike two texts are, slips between them.
+    h("unaccent", "fx_unaccent", 1, 1, |a| match arg(a, 0) {
+        Value::Null => Ok(Value::Null),
+        other => text_of(openduct_value::matching::unaccent(&other.to_text())),
+    }),
+    h("similarity", "fx_similarity", 2, 2, |a| {
+        openduct_value::matching::similarity_number(&joinable(arg(a, 0)), &joinable(arg(a, 1)))
+            .map(Value::number)
+    }),
+    h("edit_distance", "fx_edit_distance", 2, 2, |a| {
+        openduct_value::matching::edit_distance(&joinable(arg(a, 0)), &joinable(arg(a, 1)))
+            .map(|slips| Value::number(Decimal::from(slips)))
+    }),
+    // Numbers and dates as a document writes them (`openduct_value::written`).
+    h("number_style", "fx_number_style", 1, 1, |a| {
+        Ok(openduct_value::written::number_style(&joinable(arg(a, 0))))
+    }),
+    h("date_order", "fx_date_order", 1, 1, |a| {
+        Ok(openduct_value::written::date_order(&joinable(arg(a, 0))))
+    }),
+    h("amounts_in", "fx_amounts_in", 2, 2, |a| {
+        openduct_value::written::amounts_in(&joinable(arg(a, 0)), &joinable(arg(a, 1)))
+            .map(|all| Value::List(std::sync::Arc::new(all.into_iter().map(Value::number).collect())))
+    }),
+    // The web addresses a text holds, each with where it is (`openduct_value::links`).
+    h("links_in", "fx_links_in", 1, 1, |a| {
+        Ok(openduct_value::links::links_value(&joinable(arg(a, 0))))
+    }),
     h("regex_match", "fx_regex_match", 2, 2, regex_match),
     h("regex_extract", "fx_regex_extract", 2, 3, regex_extract),
     h("regex_replace", "fx_regex_replace", 3, 3, regex_replace),

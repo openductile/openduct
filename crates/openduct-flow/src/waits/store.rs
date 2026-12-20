@@ -30,8 +30,17 @@ use tokio::sync::{Mutex, watch};
 
 use super::{OnTimeout, Waiting};
 
+mod closed; // what a form or an approval came to, for a late press
 mod compact; // Keep nothing: what finished leaves the disk
+mod lanes; // one at a time: what a sender sends while its run waits, set aside
+mod press; // an approval answered by a press in the chat
+mod remind; // reminders before it expires, timed as its timeout is
 mod sealed; // Keep nothing: a waiting run's values sealed
+
+pub use closed::Closed;
+pub(crate) use lanes::LaneNow;
+pub use press::Pressed;
+pub(crate) use remind::reminder_of;
 
 use crate::forms::{Form, MAX_TIMEOUT};
 use crate::runner::{PARTITIONS, Topics, envelope, iso, now_ms};
@@ -88,6 +97,9 @@ pub(crate) struct Paused {
     /// What its requests' keys are made from, when not its own id: the first run's, for a run run again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_base: Option<String>,
+    /// One at a time: the sender it holds while it waits (runner/lanes.rs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lane: Option<String>,
     pub waiting: Waiting,
 }
 
@@ -110,6 +122,9 @@ pub struct Summary {
     /// A question in a chat: the conversation it waits in, and the reply its answer goes to.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub chat: Option<(String, String)>,
+    /// One at a time: the sender it holds while it waits.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lane: Option<String>,
 }
 
 /// What became of an answer.
@@ -141,6 +156,10 @@ struct Entry {
     queued: bool,
     /// The first run to take it up, and where that was said.
     resumed: Option<String>,
+    /// Its reminders: when, and which went.
+    remind: remind::Due,
+    /// What it came to, for a late press.
+    about: closed::About,
 }
 
 #[derive(Debug, Default)]
@@ -157,6 +176,10 @@ struct Inner {
     ended: bool,
     /// Keep nothing: what a waiting run's values are sealed with.
     seal: Option<Arc<dyn Seal>>,
+    /// One at a time: the events set aside behind a sender's run that waits, by their id.
+    parked: BTreeMap<String, lanes::Parked>,
+    /// What the forms and approvals that went on came to, by token.
+    closed: HashMap<String, closed::Closed>,
 }
 
 /// The runs that wait, on the broker at `broker`.
@@ -183,6 +206,8 @@ impl std::fmt::Debug for Waits {
 struct Head {
     workflow: String,
     run: String,
+    #[serde(default)]
+    lane: Option<String>,
     waiting: Waiting,
 }
 
@@ -573,13 +598,13 @@ impl Waits {
             return Ok(());
         };
         let topic = Topics::of(&workflow).input;
-        let spread = u32::try_from(PARTITIONS.max(2) - 1).unwrap_or(1);
-        let lane = token
-            .bytes()
-            .fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(u32::from(b)));
-        let partition = 1 + i32::try_from(lane % spread).unwrap_or(0);
+        // One at a time (runner/lanes.rs): the answer of a run that holds its sender comes in that sender's place, under
+        // its key - nothing of the sender's starts while it goes on.
+        let lane = inner.entries.get(token).and_then(|e| e.summary.lane.clone());
+        let key = lane.as_deref().unwrap_or(token);
+        let partition = crate::runner::lane_of(key, PARTITIONS);
         let message = Outgoing {
-            key: Some(Bytes::from(token.as_bytes().to_vec())),
+            key: Some(Bytes::from(key.as_bytes().to_vec())),
             value: Some(Bytes::from(envelope(
                 &Json::Null,
                 &json!({ "trigger": "resume", "token": token, "at": iso(now_ms()) }),
@@ -683,6 +708,7 @@ impl Waits {
         let now = now_ms();
         let cutoff = now - DONE_KEPT_MS;
         inner.done.retain(|_, at| *at >= cutoff);
+        closed::forget(&mut inner.closed, now);
         let due: Vec<(String, &'static str)> = inner
             .entries
             .iter()
@@ -719,6 +745,8 @@ impl Waits {
             self.tell(inner, &token).await?;
             count += 1;
         }
+        // Reminders before a question expires: sent as its timeout comes, once.
+        count += self.remind_due(inner, now).await?;
         // Keep nothing: what finished leaves the disk.
         self.compact_if_due(inner, now).await?;
         Ok(count)
@@ -752,6 +780,7 @@ fn entry_of(token: String, head: Head, at: i64) -> Entry {
         Some((field("session")?, field("reply")?))
     };
     let chat = chat_of(&head.waiting);
+    let (remind, about) = (remind::Due::of(&head), closed::About::of(&head));
     let title = head
         .waiting
         .form
@@ -772,11 +801,14 @@ fn entry_of(token: String, head: Head, at: i64) -> Entry {
             on_timeout: head.waiting.on_timeout,
             answered: None,
             chat,
+            lane: head.lane,
         },
         at,
         claim: None,
         queued: false,
         resumed: None,
+        remind,
+        about,
     }
 }
 
@@ -812,6 +844,7 @@ fn fold(inner: &mut Inner, record: &Record) {
     let token = token.to_owned();
     match kind {
         "again" => compact::fold_again(inner, token, record.offset, value),
+        "parked" | "released" => lanes::fold(inner, kind, token, record, value),
         "wait" => {
             if inner.entries.contains_key(&token) || inner.done.contains_key(&token) {
                 return;
@@ -824,7 +857,9 @@ fn fold(inner: &mut Inner, record: &Record) {
                 .insert(token.clone(), entry_of(token, head, record.offset));
         }
         "done" => {
-            inner.entries.remove(&token);
+            if let Some(entry) = inner.entries.remove(&token) {
+                closed::done(inner, &token, &entry);
+            }
             // A done record written again keeps the time it was first written.
             let at = value
                 .as_ref()
@@ -852,8 +887,12 @@ fn fold(inner: &mut Inner, record: &Record) {
                         value.get("at").and_then(Json::as_i64).unwrap_or(record.timestamp),
                         record.offset,
                     ));
+                    closed::claimed(entry, &value);
                 }
                 "queued" => entry.queued = true,
+                "remind" | "remind_told" | "reminded" => {
+                    remind::fold(entry, kind, &value, record.offset, record.timestamp);
+                }
                 "resumed" if entry.resumed.is_none() => {
                     entry.resumed = value.get("run").and_then(Json::as_str).map(str::to_owned);
                 }

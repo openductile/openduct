@@ -1,4 +1,4 @@
-# Data steps: merge, compare, only new, save with the run, Markdown, tokens
+# Data steps: merge, compare, what changed since last time, only new, finding the row people meant, date and time, save with the run, Markdown, tokens
 
 The steps on this page shape a run's data from what earlier steps gave. Each reads lists and records through
 [formulas](../formula-guide.md) and reaches nothing outside, unless it says so.
@@ -111,7 +111,105 @@ left out, so `41` and `"41"` are alike, and so are a blank, an empty text and a 
 **Records with the same key.** Two records of `a` with the same key are matched with those of `b` in their order;
 one left over is only in its list.
 
+**How a field is compared.** `rules` says it for a field, or a path into one (`address.city`): text without
+capitals counting, numbers within an amount or a share, a list whose order does not matter, an address, a colour.
+
+```yaml
+# The shop's products against the supplier's list: only real differences.
+- name: products
+  compare:
+    a: "{{ steps.shop.rows }}"
+    b: "{{ steps.supplier.rows }}"
+    on: sku
+    rules:
+      price: { as: number, within: 1% }      # 1% of the earlier value (b's) either way is alike
+      name: { as: text, case: false }
+      colours: set                           # order doesn't matter
+      image_url: url
+      swatch: { as: colour, within: 3 }
+```
+
+| `as` | Alike when |
+|---|---|
+| `text` | Their text is the same, the spaces around it left out; `case: false` lets capitals differ |
+| `number` | They are the same number (`12.5` and `"12.50"`); `within: 0.5` an amount apart, `within: 1%` a share of the earlier value |
+| `set` | Two lists hold the same items, in any order, each once |
+| `list` | Two lists hold the same items in the same order |
+| `url` | The addresses are the same with what only tracks a visit or busts a cache left out (`utm_...`, `gclid`, `fbclid`, `v`, `ver`, `cb`, `_`, `ts`...), the scheme and host in small letters, the query in order and no `#part` |
+| `colour` | They are the same colour, written as hex (`#0b5fbf`, `#fff`), `rgb()`, `rgba()` or a CSS name; `within: 3` lets them be that far apart, measured in Oklab so that black is 100 from white and 2 is hard to see |
+| `json` | Every part is alike, lists item by item: a change names its path (`tags[2]`) |
+
+A record with no rule is compared field by field; `ignore` may name a path into it (`address.updated_at`).
+
 **Limits.** At most 10,000 records in each list, 10 fields to match on and 200 fields named.
+
+## What changed since last time
+
+With `against: last_time` instead of `b`, a `compare` step keeps the list between runs and compares each run's list
+with the one before: a brand's colours and fonts read each morning from a set of websites, competitors' prices, a
+supplier's price list, stock levels, the settings of a system. Each item is told apart by `on`, compared field by
+field as above, and the result says what is new, what changed (before and after), what is gone and what could not
+be read.
+
+```yaml
+# Each morning: what changed on each site's brand since yesterday.
+- name: drift
+  compare:
+    a: "{{ steps.read.items }}"
+    against: last_time
+    on: site
+    fields: [brand_name, logo_url, primary_colour, palette, heading_font, body_font]
+    ignore: [checked_at]
+    rules:
+      palette: set
+      primary_colour: { as: colour, within: 3 }
+      logo_url: url
+    failed: "{{ item.error != null }}"   # a site that could not be read is not "changed to blank"
+    keep: { in: state, history: 30 }
+    gone_after: 3
+- name: alert
+  if:
+    when: "{{ steps.drift.counts.changed > 0 }}"
+    then:
+      - name: tell
+        email: { credential: mail, to: brand@shop.example, subject: Brand changes, text: "{{ steps.drift.summary }}" }
+```
+
+| Field | Holds |
+|---|---|
+| `first_run` | True on the first run: its items are kept quietly as what the next run compares with, and none is new (`report_first: true` tells them as new) |
+| `new` | The items no earlier run kept |
+| `changed` | Each changed item as `{key, item, before, changes, summary}`: `changes` is a list of `{field, before, after}`, `summary` the same in words |
+| `unchanged` | The keys of the items alike |
+| `missing` | The items not in this run's list, not gone yet, each as `{key, item, runs}`: the copy kept, and how many runs in a row it has been missing from |
+| `gone` | The copies of the items missing `gone_after` runs in a row (1 unless said): told once, then forgotten |
+| `failed` | Each item `failed` says could not be read, as `{key, item, error, last}`: `last` is the copy kept, which stays as it was. An item with a blank key, or a key an earlier item of the list has, is failed too |
+| `counts` | How many of each: `{new, changed, unchanged, missing, gone, failed}` |
+| `summary` | All of it in words: a line per changed item ("acme.com: primary colour #0B5FBF → #1A73E8; heading font Inter → Roboto"), then the new, the gone and those not read. Empty on a quiet run |
+
+`same`, `different`, `only_in_a` and `only_in_b` are there too, as with two lists: the items alike, the changed ones
+with their copy kept as `b`, the new ones and the gone ones.
+
+**What is kept.** Each item's key fields and the fields compared - those `fields` names, or all but those `ignore`
+names - so a field ignored is never kept. An item compared alike keeps the copy kept before: a colour that drifts a
+little each run is compared each time with the one last told, so a drift past `within` is told. `failed` is a formula
+over `item`: true (the item's `error` is the reason, when it has one), or a text saying why.
+
+**History.** `keep: { history: 30 }` keeps each item's last 30 versions - what changed and when - with the copy (10
+unless said, at most 100; 0 keeps none).
+
+**Where it is kept.** With the workflow's state, under `compare.` and the step's name - the same on every node of a
+cluster, through restarts - so renaming the step starts again with a quiet first run. The list may take up to 192 KiB
+of the state: the oldest versions are left out first, and a list larger than that is refused, saying so. Or in a data
+table, `keep: { table: brand_snapshots }`: one row for each item, its key in a `key` column (text) and what is kept
+in a `snapshot` column (JSON), which the table must have - a row may hold up to 64 KiB, its oldest versions left out
+first. *Clear* under *Kept by workflows* on the **Tables** page starts the state's list again; deleting the rows does
+for a table's.
+
+**When it is kept.** When the step runs, as `only_new` keeps its keys: a run that fails at a later step has still
+moved the list on. Two runs at once never both take one change for new. A run that a crash makes run again - the
+same event - compares with what it compared with the first time, so it is told the same. A test run and a preview
+read what is kept, keep nothing, and say so; an installation that keeps no record values refuses the step.
 
 ## Only new
 
@@ -132,13 +230,34 @@ item twice in one list is passed once.
 
 | `keep` | Passes | Remembers |
 |---|---|---|
-| `new` (the default) | Items whose key no earlier run passed | The last `remember` keys (1,000 unless said, at most 10,000), the oldest forgotten first |
+| `new` (the default) | Items whose key no earlier run passed; with `forget_after`, also those no run has seen for that long | The last `remember` keys (1,000 unless said, at most 10,000), the oldest forgotten first |
 | `higher` | Items whose key is a number higher than any passed before | The highest |
 | `later` | Items whose key is a date or a time later than any passed before (`2026-12-04`, `2026-12-04T09:30:00Z`) | The latest |
 
+**Forgetting after a while.** `forget_after: 30d` forgets a key no run has seen for 30 days, so its item passes
+again: a job ad or a listing taken down and put up again later, a customer who comes back. Seen means offered to the
+step, not only passed: a listing that stays up for weeks is in every run's list, so it is not passed again every 30
+days while it stays - only once it has been gone for 30 days and comes back. It is written as other times are (`45m`,
+`12h`, `30d`), at least `1m` and at most `3650d`, and is counted to the minute. `remember` still caps how many keys
+are kept: with `forget_after`, the key seen longest ago goes first. `keep: higher` and `later` remember only the
+highest key, which is never forgotten, and refuse it.
+
+```yaml
+# Each morning, the job ads not seen in the last 30 days.
+- name: new_ads
+  only_new:
+    items: "{{ steps.search.body.results }}"
+    key: "{{ item.url }}"
+    forget_after: 30d
+```
+
+A workflow given `forget_after` after it has been running does not pass again what it already remembers: those keys
+count as seen by the first run with the setting, and are forgotten 30 days after it unless seen again.
+
 **Where it is kept.** With the workflow's state - the same on every node of a cluster, through restarts - under the
-step's name, or under `history: orders` when several steps should share one. Each key is kept as a short fingerprint
-(12 characters), never as itself. Two runs at once never both pass an item. A run that a crash makes run again - the
+step's name, or under `history: orders` when several steps should share one (and then the same `forget_after`). Each
+key is kept as a short fingerprint (12 characters), never as itself; with `forget_after`, with the minute it was last
+seen beside it (5 characters more). Two runs at once never both pass an item. A run that a crash makes run again - the
 same event - passes again what it passed the first time, so the steps after it are not left without the items they
 may not have finished; this is kept for a workflow's last 8 runs.
 
@@ -147,7 +266,120 @@ may not have finished; this is kept for a workflow's last 8 runs.
 a preview read what is remembered and keep nothing, and say so.
 
 **Limits.** At most 10,000 items a run and 10,000 keys remembered; a key may not be blank. The workflow's state holds
-at most 256 KiB, so 10,000 keys leave room for its other values.
+at most 256 KiB, so 10,000 keys leave room for its other values, with `forget_after` too.
+
+## Finding the row people meant
+
+`match` takes what someone typed - in a chat, a search box, an order line - and finds the rows of a list it most
+likely means: a product, a customer, a supplier, a place. Typos, missing accents and other names for the same thing
+are allowed for. No model is asked, so the same text always finds the same rows.
+
+```yaml
+- name: found
+  match:
+    text: "{{ value.message }}"
+    from: "{{ steps.products.rows }}"        # a list of records: a data table's rows, a SQL step's, a sheet's
+    fields: [name, brand, generic, synonyms]  # compared by how alike they are
+    exact: [sku, barcode]                     # match only letter for letter, and then outright
+    limit: 5                                  # how many matches are given (5 unless said, at most 50)
+    least: 0.4                                # the least a row scores to be a match (0.4 unless said)
+    clear: { least: 0.6, ahead: 0.15 }        # when the best match is sure enough (these unless said)
+```
+
+The result:
+
+| Field | What it holds |
+|---|---|
+| `matches` | The matches, the best first: each `{ row, score, field }` - the row as it is, its score from 0 to 1, and the field that gave it |
+| `best` | The first of them, or nothing |
+| `clear` | True when the best scores at least `clear.least` and is at least `clear.ahead` in front of the second: act on it. False: show the matches and ask which was meant |
+| `none` | True when nothing matched: say so, and after two such answers hand the chat to a person |
+
+How rows are ranked:
+
+1. **A code typed wins outright.** A row whose `exact` field - a product code, a barcode - is the whole text, or one
+   of its words, scores 1, whatever the case.
+2. **Otherwise the fields are compared by how alike they are** to the text: the share of three-letter pieces they
+   have in common, accents and case aside - `similarity`, the measure of PostgreSQL's `pg_trgm`.
+   A row's score is its best field's. *dipirona sodica* is *Dipirona Sódica*; *paracetmol* still finds
+   *Paracetamol*, with a lower score.
+3. **Whole words count extra.** When every word of a field is among the words typed, or every word typed is among
+   the field's, 0.2 is added (up to 1): *novalgina* scores for a row whose brand is *Novalgina* as it does not for
+   *Novalginex*.
+4. **Numbers must agree.** When the text holds numbers and a row's fields hold numbers, every number typed must be
+   one of the row's: *dipirona 500* is never the 1 g one, and *2 litros* never the 500 ml bottle. `1,5` and `1.50`
+   are the same number.
+
+**Other names.** A field may hold a list. Keep one - `synonyms` - with what people really type for each row: brand
+names, local names, common misspellings. Fill it from real chats over time: each text that found nothing, and what a
+person then answered, is a name to add.
+
+Limits: the text up to 10,000 bytes; up to 100,000 rows - and a list a formula gives is at most 1 MiB, which is
+some thousands of products with a few fields each. Past that, search in the database itself (PostgreSQL's `pg_trgm`
+scores the same way) and give this step what it found. A test run and a preview match as a real run does: the step
+reaches nothing outside.
+
+## Checking e-mail addresses
+
+Before a list is mailed, imported or paid to enrich, the **Check e-mail addresses** step (`email_check`) sorts its
+addresses into good, risky and bad, with the reasons - with no outside service and no model.
+
+```yaml
+- name: checked
+  email_check:
+    addresses: '{{ map(steps.leads.rows, email) }}'   # one address, or a list
+    mail_servers: true                                 # look up each domain's mail servers in DNS (on unless false)
+- name: good
+  list: { items: '{{ steps.checked.results }}', filter: '{{ item.verdict = "good" }}' }
+```
+
+Each of `results`:
+
+| Field | What it is |
+|---|---|
+| `address`, `normalized` | As given, and trimmed with its domain in lower case. The part before the `@` is kept as written: only the domain is the same in any case |
+| `form_ok`, `reason` | Whether it has the form of an address, by a practical reading of RFC 5321 and 5322: one `@`; at most 64 characters before it, with no space, no dot at either end and no two dots together; a domain of at most 253 characters with a dot in it, its parts of at most 63 letters, digits and hyphens. A quoted part before the `@` is allowed and rare: `form_ok` with the `reason` saying so |
+| `domain` | The domain as DNS takes it: an internationalized one (`bücher.example`) in its ASCII form (`xn--bcher-kva.example`) |
+| `mail_servers`, `accepts_mail` | The domain's MX hosts, the preferred first, and whether it takes mail: `true`; `false` when there is no such domain, when it has neither an MX nor an address record, or when it says it takes none (a single MX of `.`, RFC 7505); empty when DNS did not answer in time or was not asked. A domain with no MX and an address of its own takes mail at that address (RFC 5321) |
+| `role` | The part before the `@` is a role, not a person: `info`, `sales`, `support`, `admin`, `contact`, `hello`, `office`, `noreply`, `billing`, `jobs`, `careers`, `team`, `marketing`, `webmaster`, `postmaster` and the like, a `+tag` left off and dots, hyphens and underscores aside |
+| `disposable` | The domain, or a domain it is under, is a disposable mailbox provider's, by a list that comes with OpenDuct |
+| `free_mailbox` | A free mailbox provider's: gmail.com, outlook.com, hotmail.\*, live.\*, yahoo.\*, icloud.com, gmx.\*, web.de, proton.me, yandex.\*, mail.ru, aol.com and the large regional ones |
+| `verdict`, `reasons` | `bad`: `form`, `no_such_domain`, `no_mail_servers`. `risky`: `role`, `disposable`, `dns_unsure`, `unusual_form`. `good` otherwise. A free mailbox is not a risk: many real customers write from one |
+
+The step's own result has `results` and how many were `good`, `risky` and `bad`; with one address given, that
+address's fields too (`steps.checked.verdict`).
+
+- **What it cannot know:** that a mailbox exists. The step never connects to a mail server to ask (SMTP `RCPT
+  TO`): servers that accept every address and greylisting make the answer unreliable, asking gets the asker's
+  address blocked, and some providers forbid it. A `good` address is one worth sending a confirmation to.
+- **DNS:** each domain is looked up once a step, however many addresses share it, 16 at a time, 2 seconds a lookup
+  and a minute in all; what is not answered by then is `dns_unsure`, never `bad`. The system's resolver is asked.
+  Mail servers are only read, never connected to. A test run looks nothing up.
+- **Personal data:** an address is personal data. Only its domain goes to DNS, nothing goes to a model, and an
+  installation that keeps no record values keeps none of these either. At most 10,000 addresses a step.
+- **The disposable list** is the community's `disposable-email-domains` (CC0), copied into OpenDuct and refreshed
+  by hand before a release: it is never fetched while OpenDuct runs, so a provider newer than the release is not
+  on it.
+
+## Date and time
+
+A `datetime` step gives a time, written several ways. `value` is a formula giving the time - a text as
+`2026-11-16T09:30:00Z` or `2026-11-16`, a number of seconds since 1970, or a time; without it, the step takes the time
+it runs at. `add` and `subtract` move it (`30m`, `2h`, `7d`), `timezone` is the zone it is written in (UTC unless it
+says, as `Europe/London`), and `format` writes it once more, in the `%` codes of a date format (`%d %B %Y`).
+
+```yaml
+- name: due
+  datetime:
+    value: "{{ value.sent }}"
+    add: 7d
+    timezone: Europe/London
+    format: "%d %B %Y"
+```
+
+With `sent` at `2026-11-16T09:30:00Z` the step gives `iso` `2026-11-23T09:30:00Z`, `utc`, `unix` `1795426200`, `date`
+`2026-11-23`, `time` `09:30:00`, `weekday` `Monday`, `timezone` and `formatted` `23 November 2026`; a later step
+reads them as `steps.due.date`.
 
 ## Save with the run
 

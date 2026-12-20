@@ -26,7 +26,8 @@ export function ToolOffer(props: { definition: Definition; onChange: (d: Definit
   const offer = props.definition.tool;
   const starts = props.definition.trigger;
   const kind = typeof starts === "string" ? starts : starts && typeof starts === "object" ? Object.keys(starts)[0] : "manual";
-  if (kind === "topic" || kind === "failed") return null;
+  // Of several triggers, it reads its own topic too, whatever they are: a call reaches it.
+  if (!Array.isArray(props.definition.triggers) && (kind === "topic" || kind === "failed")) return null;
   const write = (next: Offer | undefined) => {
     const d = { ...props.definition };
     if (next) d.tool = next;

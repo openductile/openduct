@@ -24,19 +24,27 @@ pub(crate) struct ServeArgs {
     /// so this must be reachable by them. Defaults to the listen address.
     #[arg(long, env = "OPENDUCT_ADVERTISE")]
     advertise: Option<String>,
-    /// Directory for the durable log. Created if missing; only one broker may use it at a time.
-    #[arg(
-        long,
-        env = "OPENDUCT_DATA_DIR",
-        default_value = "openduct-data",
-        conflicts_with = "memory"
-    )]
-    pub(crate) data_dir: PathBuf,
+    /// Where the installation keeps its work: the workspace, or a data directory as before.
+    #[command(flatten)]
+    pub(crate) place: crate::workspace::Where,
+    /// Where each part is, once worked out ([`ServeArgs::settle`]).
+    #[arg(skip)]
+    layout: Option<crate::workspace::Layout>,
+    /// Backups on a schedule.
+    #[command(flatten)]
+    pub(crate) backups: crate::backup::serving::ScheduleArgs,
+    /// The studio's key file, when `openduct start` is given one: what a backup says opens its credentials.
+    #[arg(skip)]
+    pub(crate) studio_key_file: Option<PathBuf>,
+    /// A restore's test copy, when its marker is beside the log ([`ServeArgs::settle`]).
+    #[arg(skip)]
+    pub(crate) test_copy: Option<crate::backup::test_copy::Marker>,
     /// Keep everything in memory: fast, and lost when the broker stops.
-    #[arg(long, env = "OPENDUCT_MEMORY")]
+    #[arg(long, env = "OPENDUCT_MEMORY", conflicts_with_all = ["data_dir", "workspace"])]
     pub(crate) memory: bool,
     /// Where OpenDuct keeps its own log on disk, as OpenTelemetry log records (OTLP JSON Lines, a file a day), beside
-    /// what it writes to stderr. Default: the data directory's `logs` folder (none with --memory); `none`: no file.
+    /// what it writes to stderr. Default: the workspace's `logs` folder (a data directory's own, given --data-dir
+    /// alone; none with --memory); `none`: no file.
     #[arg(long, env = "OPENDUCT_LOG_DIR")]
     log_dir: Option<PathBuf>,
     /// How many days of log files are kept.
@@ -211,13 +219,69 @@ impl ServeArgs {
         self.node_id <= 1
     }
 
+    /// Works out where each part of the installation is, and makes a workspace's folders: before anything else, so
+    /// where it is can be the first thing said.
+    pub(crate) fn settle(&mut self) -> Result<(), String> {
+        if self.memory || self.layout.is_some() {
+            return Ok(());
+        }
+        let layout = crate::workspace::resolve(&self.place, crate::workspace::Purpose::Use)?;
+        layout.prepare()?;
+        self.test_copy = crate::backup::test_copy::read(&layout.data);
+        self.layout = Some(layout);
+        if self.test_copy.is_some() {
+            self.as_test_copy()?;
+        }
+        Ok(())
+    }
+
+    /// A restore's test copy, whatever it was started with: alone, on ports of its own unless told others, and
+    /// writing nothing to the backups of the installation it was copied from. Nothing in it is removed by age.
+    fn as_test_copy(&mut self) -> Result<(), String> {
+        use crate::backup::test_copy::{BROKER, DEFAULT_BROKER};
+        if self.cluster.replicated() {
+            return Err(
+                "this is a restore test copy: it runs on its own, never as a broker of a cluster (leave out --brokers)"
+                    .to_owned(),
+            );
+        }
+        if self.listen == DEFAULT_BROKER {
+            self.listen = BROKER;
+        }
+        self.backups.off();
+        // Retention would take from the copy what the backup holds, the moment it starts.
+        self.retention_check_secs = 0;
+        Ok(())
+    }
+
+    /// Where each part of the installation is; `None` in memory.
+    pub(crate) fn layout(&self) -> Option<&crate::workspace::Layout> {
+        self.layout.as_ref()
+    }
+
+    /// Where the log is kept on disk.
+    pub(crate) fn data_dir(&self) -> PathBuf {
+        self.layout
+            .as_ref()
+            .map_or_else(|| PathBuf::from("openduct-data"), |l| l.data.clone())
+    }
+
+    /// Where it is, in words: the first line OpenDuct prints.
+    pub(crate) fn said(&self) -> String {
+        let version = env!("CARGO_PKG_VERSION");
+        match &self.layout {
+            Some(layout) => format!("OpenDuct {version}: {}", layout.said()),
+            None => format!("OpenDuct {version}: in memory (nothing is kept when it stops)"),
+        }
+    }
+
     /// Where the log's files go, if anywhere.
     pub(crate) fn log_files(&self) -> Option<crate::otel_log::LogFiles> {
         let dir = match &self.log_dir {
             Some(d) if d.as_os_str() == "none" || d.as_os_str().is_empty() => return None,
             Some(d) => d.clone(),
             None if self.memory => return None,
-            None => self.data_dir.join("logs"),
+            None => self.layout.as_ref()?.logs.clone(),
         };
         Some(crate::otel_log::LogFiles {
             dir,
@@ -342,7 +406,12 @@ fn registry_security(
     Ok((tls, to_broker))
 }
 
-pub(crate) async fn run(args: ServeArgs) -> Result<(), String> {
+pub(crate) async fn run(mut args: ServeArgs) -> Result<(), String> {
+    args.settle()?;
+    say(&args.said());
+    if let (Some(marker), Some(layout)) = (&args.test_copy, args.layout()) {
+        say(&crate::backup::test_copy::said(marker, layout));
+    }
     init_logging(args.log_format, args.log_files());
     run_until(args, stopped(), |_| {}, None).await
 }
@@ -434,6 +503,8 @@ pub(crate) async fn run_until(
         },
     };
     let mut replica = None;
+    let schedule = args.backups.schedule(args.layout(), args.cluster.replicated())?;
+    let mut file_store: Option<Arc<FileStore>> = None;
     let store: Arc<dyn Store> = if args.cluster.replicated() {
         if args.memory {
             return Err(
@@ -448,7 +519,7 @@ pub(crate) async fn run_until(
             args.node_id,
             &args.cluster_id,
             &kafka,
-            &args.data_dir,
+            &args.data_dir(),
             store_config,
         )
         .await?;
@@ -458,15 +529,27 @@ pub(crate) async fn run_until(
         tracing::warn!("running in memory: nothing is kept when the broker stops");
         Arc::new(MemoryStore::new())
     } else {
-        let dir = args.data_dir.clone();
+        let dir = args.data_dir();
         let opened = tokio::task::spawn_blocking(move || FileStore::open(dir, store_config))
             .await
             .map_err(|e| format!("cannot open the data directory: {e}"))?;
         let store = opened.map_err(|e| format!("cannot open the log: {e}"))?;
-        tracing::info!(data_dir = %args.data_dir.display(), fsync = ?args.fsync, "log opened");
-        Arc::new(store)
+        tracing::info!(data_dir = %args.data_dir().display(), fsync = ?args.fsync, "log opened");
+        let store = Arc::new(store);
+        file_store = Some(Arc::clone(&store));
+        store
     };
     let broker = Broker::start(config, store).await.map_err(|e| e.to_string())?;
+    // Backups asked for while it runs, and those on a schedule.
+    let backups = match (file_store, args.layout()) {
+        (Some(store), Some(layout)) => Some(crate::backup::serving::start(
+            store,
+            layout.clone(),
+            args.studio_key_file.clone(),
+            schedule,
+        )),
+        _ => None,
+    };
     let metrics = match args.metrics_listen {
         Some(listen) => Some(
             crate::metrics_http::start(
@@ -502,6 +585,9 @@ pub(crate) async fn run_until(
     ready(broker.local_addr());
     stop.await;
     tracing::info!("stop requested");
+    if let Some(backups) = backups {
+        backups.abort();
+    }
     if let Some(metrics) = metrics {
         metrics.abort();
     }
@@ -597,6 +683,14 @@ pub(crate) fn init_logging(format: LogFormat, files: Option<crate::otel_log::Log
         .try_init();
 }
 
+/// A line for whoever started OpenDuct. Nobody may be reading (output closed, `| head -1`): that is no reason to
+/// stop, so a failed write is let go.
+pub(crate) fn say(line: &str) {
+    use std::io::Write as _;
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{line}").and_then(|()| out.flush());
+}
+
 /// Resolves on Ctrl-C, or on SIGTERM where there is one (what container runtimes and service managers send).
 pub(crate) async fn stopped() {
     let interrupt = async {
@@ -650,6 +744,52 @@ mod tests {
         assert!(!auto_create(&["--auto-create-topics", "false"]));
         assert!(!auto_create(&["--auto-create-topics=off"]));
         assert!(!auto_create(&["--auto-create-topics=0"]));
+    }
+
+    #[test]
+    fn a_test_copy_starts_paused_on_its_own_ports_whatever_it_is_told() {
+        use crate::backup::test_copy::{BROKER, Marker, write};
+        let dir = tempfile::tempdir().unwrap();
+        let top = dir.path().join("copy");
+        let parse = |extra: &[&str]| {
+            let top = top.display().to_string();
+            let mut args = vec![
+                "serve",
+                "--workspace",
+                top.as_str(),
+                "--backup-every",
+                "1h",
+                "--drill-every",
+                "1d",
+            ];
+            args.extend_from_slice(extra);
+            Serve::try_parse_from(args).unwrap().serve
+        };
+        // Live: as told.
+        let mut live = parse(&[]);
+        live.settle().unwrap();
+        assert!(live.test_copy.is_none());
+        assert_eq!(live.listen.port(), 9092);
+        assert!(live.backups.backup_every.is_some());
+        assert_eq!(live.retention_check_secs, 60);
+        // With the marker beside its log: a test copy, on its own port, with no backups, drills or retention.
+        write(
+            &top.join("data"),
+            &Marker::now(std::path::Path::new("b.tar.gz"), "then", false),
+        )
+        .unwrap();
+        let mut copy = parse(&[]);
+        copy.settle().unwrap();
+        assert!(copy.test_copy.is_some());
+        assert_eq!(copy.listen, BROKER);
+        assert!(copy.backups.backup_every.is_none() && copy.backups.drill_every.is_none());
+        assert_eq!(copy.retention_check_secs, 0);
+        // An address given is kept; a cluster is refused.
+        let mut told = parse(&["--listen", "127.0.0.1:0"]);
+        told.settle().unwrap();
+        assert_eq!(told.listen.port(), 0);
+        let mut cluster = parse(&["--brokers", "1@127.0.0.1:9093,2@127.0.0.1:9094", "--node-id", "1"]);
+        assert!(cluster.settle().unwrap_err().contains("restore test copy"));
     }
 
     #[test]

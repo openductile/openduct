@@ -32,8 +32,10 @@ import { partsOf, statusOf, type Status } from "./Output";
 import { sameStep, type StepPath } from "./paths";
 import { noteNodeTypes, noteNodes, type Opened } from "./CanvasNotes"; // notes and groups on the canvas
 import { placeNotes } from "./notes";
+import { triggersOf } from "../triggers"; // several triggers
 
-export type Selection = { kind: "trigger" } | { kind: "step"; at: StepPath } | null;
+/** What is picked: a trigger (of several, the one at `index`), or a step. */
+export type Selection = { kind: "trigger"; index?: number } | { kind: "step"; at: StepPath } | null;
 
 type StepData = {
   step: Step;
@@ -43,7 +45,7 @@ type StepData = {
   selected: boolean;
 };
 
-type TriggerData = { trigger: unknown; selected: boolean };
+type TriggerData = { trigger: unknown; selected: boolean; name?: string; index: number };
 type EmptyData = { at: StepPath; label?: string; onAdd: (at: StepPath) => void };
 type EdgeData = { insert?: StepPath; label?: string; around?: number; onAdd: (at: StepPath) => void };
 
@@ -92,7 +94,7 @@ function StepNode({ data }: NodeProps<Node<StepData>>) {
       <StatusMark status={data.status} ms={data.ms} />
       <Outs />
       {/* Where a loop's way back comes in: a repeat's as much as a for each's. */}
-      {(kind === "for_each" || kind === "repeat") && <Handle id="back" type="target" position={Position.Right} style={hidden} isConnectable={false} />}
+      {(kind === "for_each" || kind === "repeat" || kind === "rounds") && <Handle id="back" type="target" position={Position.Right} style={hidden} isConnectable={false} />}
     </div>
   );
 }
@@ -105,7 +107,7 @@ function TriggerNode({ data }: NodeProps<Node<TriggerData>>) {
         <Icon kind={kind} />
       </span>
       <span className="words">
-        <small>Starts when</small>
+        <small>{data.name ? `${data.name}: starts when` : "Starts when"}</small>
         <strong>{line}</strong>
       </span>
       <Outs />
@@ -236,6 +238,7 @@ export function Canvas(props: {
 }) {
   const laid = useMemo(() => layout(props.definition), [props.definition]);
   const parts = useMemo(() => partsOf(props.run), [props.run]);
+  const triggers = triggersOf(props.definition);
   const nodes: Node[] = laid.nodes.map((n: LaidNode) => {
     const base = { id: n.id, position: { x: n.x, y: n.y }, draggable: false, connectable: false };
     switch (n.kind) {
@@ -250,8 +253,12 @@ export function Canvas(props: {
         };
         return { ...base, type: "step", data, style: { width: n.width } };
       }
-      case "trigger":
-        return { ...base, type: "trigger", data: { trigger: props.definition.trigger, selected: props.selection?.kind === "trigger" }, style: { width: n.width } };
+      case "trigger": {
+        const index = n.index ?? 0;
+        const picked = props.selection?.kind === "trigger" && (props.selection.index ?? 0) === index;
+        const data: TriggerData = { trigger: triggers[index]?.trigger, name: n.label, index, selected: picked };
+        return { ...base, type: "trigger", data, style: { width: n.width } };
+      }
       case "empty":
         return { ...base, type: "empty", data: { at: n.at!, label: n.label, onAdd: props.onAdd }, style: { width: n.width } };
       case "loop-box":
@@ -317,7 +324,7 @@ export function Canvas(props: {
         nodesDraggable={false}
         nodesConnectable={false}
         onNodeClick={(_, node) => {
-          if (node.type === "trigger") props.onSelect({ kind: "trigger" });
+          if (node.type === "trigger") props.onSelect({ kind: "trigger", index: (node.data as TriggerData).index });
           else if (node.type === "step") props.onSelect({ kind: "step", at: (node.data as StepData).at });
         }}
         onPaneClick={() => props.onSelect(null)}

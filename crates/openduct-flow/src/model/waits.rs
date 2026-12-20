@@ -55,6 +55,7 @@ impl Reader {
             },
             on_timeout,
             via: None,
+            remind: None,
         }))
     }
 
@@ -66,24 +67,54 @@ impl Reader {
         } else {
             Use::Step
         };
-        // send and wait in a messenger: `via` is read apart.
-        let (s, via) = crate::messenger_wait::split(s);
+        // send and wait in a messenger: `via` is read apart, as are reminders and working hours.
+        let (mut s, via) = crate::messenger_wait::split(s);
+        let remind = s.remove("remind");
+        let hours = s.remove("hours");
         let spec = FormSpec::read(&s, at, (&self.language, self.format), usage)?;
         let via = via
             .map(|v| crate::messenger_wait::read(v, &format!("{at}.via"), (&self.language, self.format)))
             .transpose()?
             .map(Box::new);
+        // Answered in the chat: an approval's yes or no, nothing to fill in - a form, or fields to change, need the page.
+        if via.as_ref().is_some_and(|v| v.in_chat) {
+            if kind != "approval" {
+                return Err(format!(
+                    "{at}.via.answer: a form's fields are filled in on its page - in_chat answers an approval"
+                ));
+            }
+            if spec.has_fields() {
+                return Err(format!(
+                    "{at}.via.answer: an approval with fields to change is answered on its page, not in the chat"
+                ));
+            }
+            if spec.has_choices() {
+                return Err(format!(
+                    "{at}.via.answer: an approval with its own choices is answered on its page, not in the chat"
+                ));
+            }
+        }
         if via.is_some() && spec.has_field("sent") {
             return Err(format!(
                 "{at}.fields: \"sent\" is what the messenger answered: another name"
             ));
         }
         let (timeout, on_timeout) = timeouts(&s, at)?;
+        let remind = crate::messenger_wait::remind::read(
+            remind.as_ref(),
+            hours.as_ref(),
+            timeout,
+            via.is_some(),
+            at,
+            (&self.language, self.format),
+        )?
+        .map(Box::new);
         Ok(Kind::Pause(Pause {
             on: PauseOn::Form(Box::new(spec)),
             timeout,
             on_timeout,
             via,
+            remind,
         }))
     }
 
@@ -101,6 +132,7 @@ impl Reader {
                         timeout: d,
                         on_timeout: OnTimeout::Continue,
                         via: None,
+                        remind: None,
                     })
                 }));
             }
@@ -134,6 +166,7 @@ impl Reader {
                 timeout: MAX_TIMEOUT,
                 on_timeout: OnTimeout::Continue,
                 via: None,
+                remind: None,
             })));
         }
         if let Some(webhook) = s.get("webhook") {
@@ -150,6 +183,7 @@ impl Reader {
                 timeout,
                 on_timeout,
                 via: None,
+                remind: None,
             })));
         }
         let written = text(s.get("for")).unwrap_or_default();
@@ -168,6 +202,7 @@ impl Reader {
             timeout: wait,
             on_timeout: OnTimeout::Continue,
             via: None,
+            remind: None,
         })))
     }
 }
@@ -246,7 +281,7 @@ mod tests {
             "name: w\ntrigger:\n  form:\n    title: Contact us\n    fields:\n      - { name: email, type: email, required: true }\n    redirect: https://example.com/thanks\nsteps: []\n",
         )
         .unwrap();
-        let Trigger::Form(form) = w.trigger else {
+        let Some(Trigger::Form(form)) = w.triggers.into_iter().next().map(|t| t.trigger) else {
             panic!("a form trigger")
         };
         assert_eq!(form.title, "Contact us");

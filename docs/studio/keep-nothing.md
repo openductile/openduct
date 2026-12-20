@@ -19,13 +19,14 @@ and tables".
 |---|---|---|
 | Workflows, their versions, credentials (sealed), variables, settings, members, files you upload to build with (lookup files, documents to answer from) | Kept | Kept |
 | The audit log | Kept | Kept |
-| A run's history | Its outline only. No input, no step results, nothing a step logged, no saved run data, no error words: an error is kept as its kind (`answered`, `timed out`, `unreachable`, `refused`, `stopped`, `failed`) and, for an answer, its status code, and says them in its words' place: *answered 403; its words are not kept* | Whole runs, as `keep_runs` says |
+| A run's history | Its outline only. No input, no step results, nothing a step logged, no saved run data, no error words: an error is kept as its kind (`answered`, `timed out`, `unreachable`, `refused`, `stopped`, `may have arrived`, `failed`) and, for an answer, its status code, and says them in its words' place: *answered 403; its words are not kept*, *answered 504: may have arrived; its words are not kept*. A step whose request changes something and may have arrived keeps `may_send_twice` ([a write is never repeated blindly](runs.md#a-write-is-never-repeated-blindly)) | Whole runs, as `keep_runs` says |
 | A workflow's goal, measured ([a goal with a number](goals.md)) | Kept with the outline: whether it was met, the measured numbers and the sentence - counts, never a record's own value. The formula's own words for why it could not be worked out are left out | Kept with the run |
 | What a run used: its AI calls and tokens, the name of the model that used them, bytes in and out | Kept with the outline: counts and a name, never a value. A run's cost is worked out from them when it is read ([what a run cost](cost.md)) | Kept with the run |
 | Replaying a kept run, and keeping a run as a case ([kept cases](cases.md#replaying-a-kept-run)) | Refused: there is no input and no result to replay, and nothing of a run is put into a workflow | On: a person replays a run, or keeps it as a case, masked |
 | An AI agent's whole exchange ([AI agents](ai-agents.md)) | Not kept: the outline holds the step's token counts and the model's name only | Kept with the run, masked as the requests were, up to 512 KiB |
 | A failed record | Not set aside. The workflow `on_failure` names still gets it as the run fails, so it can tell someone or send it on. There is no "Run again" | Set aside in CatchErr until it is run again |
-| Data tables, a workflow's state, an agent's memory kept by OpenDuct, an `only_new` step's memory of what it has seen, a workflow's spend for the day (`budget.per_day`) | Off. A workflow that uses one is refused when it is saved, checked or turned on, saying what "needs Keep run data and tables"; one saved before does not run | On |
+| Data tables (their vectors, and searches by meaning in them, too), a workflow's state, an agent's memory kept by OpenDuct, a conversation's record an [intake step](intake.md) keeps in a data table or on the broker, an `only_new` step's memory of what it has seen, a workflow's spend for the day (`budget.per_day`), the keys of a webhook that [treats repeats as one](triggers.md#repeats-taken-as-one) and their answers | Off. A workflow that uses one is refused when it is saved, checked or turned on, saying what "needs Keep run data and tables"; one saved before does not run | On |
+| A run's file shared by link ([files](files.md#sharing-a-file-by-link)) | Refused: a workflow whose `share_file` step has no `via` is refused when it is saved, and links made before are not served. Through a store of the customer's own (`via`), as today | Kept until its link ends, at most 7 days |
 | A workflow started by another workflow's set-aside failures | Refused (there are none): name it in that workflow's `on_failure` instead | As today |
 | A chat | Earlier turns are held in the engine's memory for the open conversation only: forgotten 30 minutes after its last message, and at a restart. The chat page says so | Kept with its runs |
 | The answer a caller waits for (a webhook's *Respond*, a chat's reply, a tool's answer) | Held in memory until it is read, at most 10 minutes | Read from the run's history |
@@ -52,7 +53,8 @@ and tables".
   and wins over `--keep-values` at the next start.
 - **Turning keeping on** keeps from that moment: nothing earlier exists to keep.
 - **Turning keeping off** deletes, for good, what was kept: every run's history, set-aside failures, data tables and
-  workflows' state, agents' memories, the files runs made, runs' journals, and the runs' traces and lineage. So it must be confirmed
+  workflows' state, agents' memories, the files runs made and those shared by link (every link revoked), runs'
+  journals, and the runs' traces and lineage. So it must be confirmed
   (`"delete_kept": true`); without it the request is refused. Workflows, credentials, uploaded files, settings, the
   audit log and the engine's own log stay. Asked again while off, it deletes again.
 

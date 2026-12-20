@@ -1,0 +1,147 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# KoboldCpp: written by hand from KoboldCpp's API description (OpenAPI, "KoboldCpp API" 2026.11.01, in the page at
+# https://lite.koboldai.net/koboldcpp_api; read 2026-12-19): the server's password, when it was started with
+# --password, as Authorization: Bearer; POST /api/v1/generate, POST /v1/chat/completions and /v1/completions and
+# GET /v1/models (the OpenAI formats), GET /api/v1/model, GET /api/v1/config/max_context_length, GET
+# /api/extra/version and POST /api/extra/tokencount; the refusals {detail: {msg, type}} (401, 503) and, of the
+# OpenAI formats, {error: {message, type, code}} (500). Labels and descriptions are our own words.
+format: 2
+app: koboldcpp
+name: KoboldCpp
+category: ai
+description: "Text from a model running on a KoboldCpp server of your own: a prompt continued, a conversation answered, tokens counted, and the model loaded with its context size."
+docs: "https://lite.koboldai.net/koboldcpp_api"
+base_url_field: url
+sign_in:
+  - id: koboldcpp
+    label: "A KoboldCpp server"
+    fields:
+      - { name: url, label: "Your KoboldCpp server's address, such as https://kobold.example.com" }
+      - { name: api_key, label: "The server's password (only when it was started with --password)", secret: true, optional: true }
+    # No password, no header: a header that works out empty is not sent.
+    headers:
+      Authorization: '{{ If(IsBlank(credential.api_key), Blank(), "Bearer " & credential.api_key) }}'
+# KoboldCpp's refusals: {detail: {msg, type}} (401, 503); the OpenAI formats' {error: {message, type, code}} (500).
+error: >-
+  status >= 400 && type(value) == map
+  ? (has(value.detail) ? (type(value.detail) == map && has(value.detail.msg) ? string(value.detail.msg) : string(value.detail))
+  : has(value.error) ? (type(value.error) == map && has(value.error.message) ? string(value.error.message) : string(value.error))
+  : null)
+  : null
+check: get_version
+default_action: generate
+actions:
+  generate:
+    label: Generate text
+    description: "A prompt continued by the model: the text is in results, each with its text. Settings left empty take the server's defaults."
+    write: true
+    method: POST
+    path: /api/v1/generate
+    timeout: 300
+    inputs:
+      - { name: prompt, label: "The text to continue from", required: true }
+      - { name: max_length, label: "How many tokens to generate", kind: number }
+      - { name: max_context_length, label: "At most this many tokens sent to the model", kind: number }
+      - { name: temperature, label: "Temperature (lower is more predictable)", kind: number }
+      - { name: top_p, label: "Top-p sampling", kind: number }
+      - { name: top_k, label: "Top-k sampling", kind: number }
+      - { name: rep_pen, label: "Repetition penalty", kind: number }
+      - { name: stop_sequence, label: "Stop when any of these texts appear", kind: list }
+      - { name: memory, label: "Text put before the prompt each time" }
+      - { name: grammar, label: "A GBNF grammar the text must follow" }
+      - { name: sampler_seed, label: "A seed, for the same text each time", kind: number }
+    send:
+      prompt: "{{ input.prompt }}"
+      max_length: "{{ input.max_length }}"
+      max_context_length: "{{ input.max_context_length }}"
+      temperature: "{{ input.temperature }}"
+      top_p: "{{ input.top_p }}"
+      top_k: "{{ input.top_k }}"
+      rep_pen: "{{ input.rep_pen }}"
+      stop_sequence: "{{ input.stop_sequence }}"
+      memory: "{{ input.memory }}"
+      grammar: "{{ input.grammar }}"
+      sampler_seed: "{{ input.sampler_seed }}"
+    output: { results: list }
+  chat:
+    label: Chat with the model
+    description: "The messages so far (system, user, assistant), answered by the model in the OpenAI chat format: the reply is in choices, with the tokens used."
+    write: true
+    method: POST
+    path: /v1/chat/completions
+    timeout: 300
+    inputs:
+      - { name: messages, label: "The messages so far, each a record with role and content", required: true, kind: list }
+      - { name: max_tokens, label: "At most this many tokens in the reply", kind: number }
+      - { name: temperature, label: "Temperature (lower is more predictable)", kind: number }
+      - { name: top_p, label: "Top-p sampling", kind: number }
+      - { name: stop, label: "Stop when any of these texts appear", kind: list }
+      - { name: seed, label: "A seed, for the same reply each time", kind: number }
+      - { name: response_format, label: "The reply's form, such as a record with type json_object", kind: record }
+    send:
+      messages: "{{ input.messages }}"
+      max_tokens: "{{ input.max_tokens }}"
+      temperature: "{{ input.temperature }}"
+      top_p: "{{ input.top_p }}"
+      stop: "{{ input.stop }}"
+      seed: "{{ input.seed }}"
+      response_format: "{{ input.response_format }}"
+    output: { id: text, object: text, created: number, model: text, choices: list, usage: record }
+  complete:
+    label: Complete text (OpenAI format)
+    description: "A prompt continued by the model, in the OpenAI completions format: the text is in choices, with the tokens used."
+    write: true
+    method: POST
+    path: /v1/completions
+    timeout: 300
+    inputs:
+      - { name: prompt, label: "The text to continue from", required: true }
+      - { name: max_tokens, label: "At most this many tokens", kind: number }
+      - { name: temperature, label: "Temperature (lower is more predictable)", kind: number }
+      - { name: top_p, label: "Top-p sampling", kind: number }
+      - { name: stop, label: "Stop when any of these texts appear", kind: list }
+      - { name: seed, label: "A seed, for the same text each time", kind: number }
+    send:
+      prompt: "{{ input.prompt }}"
+      max_tokens: "{{ input.max_tokens }}"
+      temperature: "{{ input.temperature }}"
+      top_p: "{{ input.top_p }}"
+      stop: "{{ input.stop }}"
+      seed: "{{ input.seed }}"
+    output: { id: text, object: text, created: number, model: text, choices: list, usage: record }
+  count_tokens:
+    label: Count tokens
+    description: "How many tokens the model reads a text as, with their ids."
+    method: POST
+    path: /api/extra/tokencount
+    inputs:
+      - { name: prompt, label: "The text to count", required: true }
+    send: { prompt: "{{ input.prompt }}" }
+    output: { value: number, ids: list }
+  get_model:
+    label: Which model is loaded
+    description: "The model the server is running, by its display name. A server with a password answers koboldcpp/protected-model to a request without it."
+    method: GET
+    path: /api/v1/model
+    output: { result: text }
+  get_max_context:
+    label: Get the context size
+    description: "The most tokens the server sends to the model, as its setting says."
+    method: GET
+    path: /api/v1/config/max_context_length
+    output: { value: number }
+  get_version:
+    label: The server's version
+    description: "KoboldCpp's version and what this server can do: whether it has a password (protected), a text model (llm), image generation, vision, speech and embeddings."
+    method: GET
+    path: /api/extra/version
+    output: { result: text, version: text, protected: boolean, llm: boolean, txt2img: boolean, vision: boolean, audio: boolean, transcribe: boolean, multiplayer: boolean, websearch: boolean, tts: boolean, embeddings: boolean }
+  list_models:
+    label: List models (OpenAI format)
+    description: "The model the server offers, in the OpenAI models format."
+    method: GET
+    path: /v1/models
+    items: value.data
+    max_pages: 1
+    output: { id: text, object: text, created: number, owned_by: text }

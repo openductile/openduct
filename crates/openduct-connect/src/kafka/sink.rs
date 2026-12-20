@@ -35,7 +35,7 @@ const TOPIC_AUTHORIZATION_FAILED: i16 = 29;
 const INVALID_RECORD: i16 = 87;
 
 #[derive(Debug)]
-pub struct KafkaSink {
+pub(crate) struct KafkaSink {
     pub(super) shown: String,
     pub(super) topic: String,
     pub(super) compression: Compression,

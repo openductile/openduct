@@ -25,12 +25,7 @@ fn form(approval: bool) -> Form {
         redirect: String::new(),
         password: String::new(),
         rate_limit: 0,
-        approval: approval.then(|| Approval {
-            approve: "Approve".to_owned(),
-            reject: "Reject".to_owned(),
-            comment: false,
-            approvers: Vec::new(),
-        }),
+        approval: approval.then(|| Approval::plain("Approve", "Reject", false)),
     }
 }
 

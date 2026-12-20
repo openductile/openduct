@@ -1,0 +1,67 @@
+format: 2
+name: Last month's e-invoices sent to the accountant as a spreadsheet and a CSV
+description: >-
+  The accountant asks each month for the incoming invoices - with XRechnung, ZUGFeRD, Factur-X and Peppol e-invoices,
+  for the data in them, not a pile of PDFs. On the first of each month this reads the Google Sheet the e-invoices are
+  kept in (the template "E-invoices kept in a Google Sheet, the originals in Google Drive" fills it), takes the
+  invoices and credit notes issued in the month before, and e-mails them to the accountant as an XLSX spreadsheet and
+  a CSV file, with the month's totals by currency in the mail and a link to each original in Drive. A month with none
+  is said in one line. Nothing goes to a model. Needs: a Google Sheets sign-in called sheets and an SMTP credential
+  called mail.
+category: Finance
+trigger:
+  schedule: { every: month, on: [1], at: "07:00", timezone: Europe/Berlin }
+# What a test runs on: the schedule's time, as the trigger gives it.
+sample:
+  scheduled_at: "2026-12-01T06:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the spreadsheet's id (the end of its address), the accountant's address, and yours.
+      spreadsheet_id: '{{ "1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789" }}'
+      accountant: '{{ "accountant@example.com" }}'
+      copy_to: '{{ "accounts@example.com" }}'
+      month: '{{ Text(DateAdd(DateValue(Left(value.scheduled_at, 10)), -1, "months"), "yyyy-MM") }}'
+  - name: sheet
+    google_sheets: { action: read_rows, credential: sheets, spreadsheet_id: "{{ steps.settings.spreadsheet_id }}", range: E-invoices, render: UNFORMATTED_VALUE }
+    retry: { attempts: 3, wait: 30s }
+  # The rows of invoices issued in the month (the sheet's Issued column), as records.
+  - name: month
+    set:
+      rows: >-
+        {{ ForAll(Filter(Coalesce(steps.sheet, []) As r, Left(Text(Coalesce(r[5], "")), 7) = steps.settings.month) As r, {
+        received: r[0], supplier: r[1], supplier_vat_id: r[2], number: r[3], type: r[4], issued: r[5], due: r[6],
+        currency: r[7], without_vat: r[8], vat: r[9], total: r[10], amount_due: r[11], iban: r[12],
+        payment_reference: r[14], corrects: r[15], checked: r[17], original: r[19] }) }}
+  - name: sums
+    set:
+      text: >-
+        {{ Concat(ForAll(Distinct(steps.month.rows, currency) As c, With({ these: Filter(steps.month.rows, currency = c.Value) },
+        c.Value & ": " & Text(CountRows(these)) & " documents, without VAT " & Text(Sum(these, without_vat), "0.00") &
+        ", VAT " & Text(Sum(these, vat), "0.00") & ", total " & Text(Sum(these, total), "0.00"))), Value, Char(10)) }}
+  - name: none
+    if:
+      when: "{{ CountRows(steps.month.rows) = 0 }}"
+      then:
+        - name: told_none
+          email:
+            credential: mail
+            to: "{{ steps.settings.accountant }}"
+            cc: "{{ steps.settings.copy_to }}"
+            subject: "E-invoices {{ steps.settings.month }}: none"
+            text: "No e-invoice or credit note was received for {{ steps.settings.month }}."
+        - stop: {}
+  - name: spreadsheet
+    convert: { format: xlsx, rows: "{{ steps.month.rows }}", sheet: "{{ steps.settings.month }}", name: "e-invoices-{{ steps.settings.month }}.xlsx" }
+  - name: csv
+    convert: { format: csv, rows: "{{ steps.month.rows }}", name: "e-invoices-{{ steps.settings.month }}.csv" }
+  - name: sent
+    email:
+      credential: mail
+      to: "{{ steps.settings.accountant }}"
+      cc: "{{ steps.settings.copy_to }}"
+      subject: "E-invoices {{ steps.settings.month }}: {{ CountRows(steps.month.rows) }} documents"
+      text: >-
+        {{ "The e-invoices and credit notes issued in " & steps.settings.month & ", one row each, are attached as a spreadsheet and a CSV file; " &
+        "each row links to its original in Google Drive." & Char(10) & Char(10) & steps.sums.text }}
+      attachments: ["{{ steps.spreadsheet }}", "{{ steps.csv }}"]

@@ -24,7 +24,7 @@ use openduct_expr::{Compiled, Record, Value};
 use crate::run::Effects;
 use crate::template::Template;
 
-mod csv;
+pub(crate) mod csv; // also the web step's tables, as CSV files
 mod docx;
 mod extract;
 mod html;
@@ -33,13 +33,26 @@ pub mod multipart;
 mod ods;
 mod pdf;
 mod pdf_write;
+pub mod picture; // the picture step
 mod rtf;
+pub mod share; // a run's file shared by link
+#[cfg(test)]
+mod share_tests;
 pub(crate) mod steps;
 mod xls;
 mod xls_write;
 mod xlsx;
 pub(crate) mod xml;
 pub(crate) mod zip; // storage: archives packed and unpacked
+
+// e-invoices: the files a PDF carries, a Factur-X or ZUGFeRD invoice's XML among them.
+pub(crate) use pdf::attached::{Attached as PdfAttached, attached as pdf_attached};
+
+/// A text laid out as a PDF by the own writer (headings, lists, tables: see `pdf_write`), for a page made outside a
+/// run - a workflow's handover sheet.
+pub(crate) fn document_pdf(text: &str) -> Result<Vec<u8>, String> {
+    pdf_write::document(text)
+}
 
 /// The largest file.
 pub const MAX_FILE: usize = 10 * 1024 * 1024;

@@ -4,7 +4,7 @@
 //! A workflow as written - YAML in a file, JSON from the studio - read, checked and compiled: every expression and
 //! template compiled, every step named, so a mistake is found before the first event and said with where it is.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::time::Duration;
 
 use openduct_expr::Compiled;
@@ -17,28 +17,36 @@ mod ai_steps; // more AI steps
 mod app_trigger; // app triggers
 mod browser; // browser
 mod computer; // computer use
-mod data; // data steps: jwt, markdown, compare, only_new
+mod data; // data steps: jwt, markdown, compare, only_new, match
 mod files; // files
 mod guard; // guards
+mod hook_idempotency; // a webhook's repeats taken as one
 mod hook_stream; // a webhook's answer as it is written
 mod http;
 mod kinds;
+mod lane; // a trigger's events lined up by who sent them
 mod mailbox; // messaging
-pub(crate) use kinds::KINDS;
+mod webhook; // the webhook trigger's settings
+pub use kinds::{KINDS, SETTINGS, TRIGGER_NAMES, TRIGGERS};
 mod mcp; // MCP
 mod merge;
 mod more;
+pub use hook_idempotency::{AfterFailure, Idempotency, KeyFormula, MAX_KEY_CHARS}; // a webhook's repeats taken as one
 pub use hook_stream::HookStream;
+pub use lane::{Formula, Gather, Lane}; // a trigger's events lined up by who sent them
 pub use more::{MAX_RESPOND_WITHIN, RESPOND_WITHIN, Respond};
 mod repeat; // steps tried until good
 mod retrieval; // retrieval
 mod retry; // a step's tries, and an agent tool's
+mod rounds; // rounds of changes: make, ask, again
 mod shell; // command and SSH
 mod step_more; // a step's fingerprint and its key
 mod undo; // what undoes a step
 pub(crate) use repeat::Repeat;
 mod together; // steps that go at the same time
 pub(crate) use together::Branch;
+mod trigger; // what starts its runs: one trigger, or several named
+pub use trigger::{MAX_TRIGGERS, Named, Trigger, sample_of, test_details};
 mod storage; // storage
 pub(crate) mod tables; // data tables
 mod waits; // forms-and-resume
@@ -60,13 +68,16 @@ pub struct Workflow {
     /// Letters, digits and `-`: names its topics and its group.
     pub id: String,
     pub name: String,
-    pub trigger: Trigger,
+    /// What starts its runs: its one `trigger:` (no name), or each of its `triggers:`, by name - never none.
+    pub triggers: Vec<Named>,
     pub steps: Vec<Step>,
     /// How many of its runs go at once on each node (`runs_at_once`, 1 to 50; 1 runs each record after the one
     /// before). Records with the same key always run in order.
     pub runs_at_once: u32,
     /// MCP: offered as a tool (`tool:`), to AI assistants through the studio's MCP server and to agents.
     pub tool: Option<crate::tool::Tool>,
+    /// What it takes and answers, held for every way in (`contract:`): [`crate::contract`].
+    pub contract: Option<crate::contract::Contract>,
     /// How long a run may take (`timeout: 10m`, at most 3 hours, the most any run takes): one that takes longer is
     /// stopped where it is and fails. Time spent waiting for a form, an approval or a time to come is not counted.
     pub timeout: Option<Duration>,
@@ -74,55 +85,11 @@ pub struct Workflow {
     pub runs: crate::runs::RunSettings,
     /// What each step has besides its kind and its tries, by the step's name.
     pub(crate) more: std::collections::HashMap<String, StepMore>,
-}
-
-/// What starts a run.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Trigger {
-    /// A request to `/hooks/<workflow id>`; a token, when given, must come with it - or the caller signs in as the
-    /// credential says (a `basic`, `bearer`, `header` or `jwt` one); from one of `allow_from`, when it lists any; its
-    /// answer sent as a step writes it, when it says `stream`.
-    Webhook {
-        token: Option<String>,
-        credential: Option<String>,
-        allow_from: Vec<crate::ip_range::IpRange>,
-        stream: Option<HookStream>,
-    },
-    /// A run at each interval, counted from midnight UTC (`every: 15m` runs at :00, :15, :30, :45).
-    Every(Duration),
-    // cron-schedules
-    /// A run at set times - a cron expression, or every day, weekday, week or month at a time, or every hour at a
-    /// minute - in the schedule's time zone.
-    Calendar(crate::calendar::Calendar),
-    /// A run for every message of a topic. `may_wait`: its runs may stop to wait for an answer - and the messages
-    /// after one that waits run without waiting for it.
-    Topic {
-        name: String,
-        earliest: bool,
-        may_wait: bool,
-    },
-    /// A run when someone asks for one: the studio's Run button, or `POST /api/workflows/<id>/run`.
-    Manual,
-    /// A run for each record another workflow sends to CatchErr: that record, with why its run failed. `may_wait`:
-    /// its runs may stop to wait for an answer, as a topic's may.
-    Failed { workflow: String, may_wait: bool },
-    /// A run for each failed run another workflow sends here, naming this one in its `on_failure`.
-    FailedRuns,
-    /// A run for each message of a conversation, on the studio's chat page, a site's or a front end's: see
-    /// [`crate::chat`].
-    Chat(Box<crate::chat::Chat>),
-    /// A run for each answer to a form the studio serves at `/forms/<hook>`: the answers, by field.
-    Form(Box<crate::forms::Form>),
-    /// A trigger of an app's: a poll for new items, or the app's own webhook deliveries.
-    App(AppTrigger),
-    /// A table's new or changed rows, polled by a cursor column.
-    Rows(Box<crate::databases::trigger::RowsTrigger>),
-    /// New files in a folder, polled, or a Redis channel's messages (see [`crate::storage::Watch`]).
-    Storage(Box<crate::storage::Watch>),
-    /// A feed's new items, polled (see [`crate::web::FeedTrigger`]).
-    Feed(Box<crate::web::FeedTrigger>),
-    /// New messages in a folder of any mailbox, over IMAP (see [`crate::mailbox::MailWatch`]).
-    Mailbox(Box<crate::mailbox::MailWatch>),
+    /// The fields its own text reads from each step's answer, watched for a change ([`crate::shape_change`]).
+    pub(crate) shape: crate::shape_change::Watch,
+    /// policies: the kinds of its steps as written (`http`, `command`, an app's name), nested steps and agents' tools
+    /// too (an agent's `browse` tool as `browser`).
+    pub kinds: BTreeSet<String>,
 }
 
 /// One step.
@@ -244,6 +211,8 @@ pub enum Kind {
     RunWorkflow {
         workflow: String,
         input: Option<Compiled>,
+        /// Its key: a second call with the same key and input gets the first answer (contract/once.rs).
+        once: Option<crate::contract::Once>,
     },
     /// A time: read, moved, and written in a zone and a form.
     DateTime(DateTimeOps),
@@ -365,6 +334,8 @@ pub struct Email {
     pub html: Option<Template>,
     /// Files it carries: each expression a file or a list of files.
     pub attachments: Vec<Compiled>,
+    /// The provider it goes through, its key sent once, what a suppressed address does ([`crate::sending`]).
+    pub sending: Box<crate::sending::Settings>,
 }
 
 /// A step that talks to an app.
@@ -385,6 +356,8 @@ pub struct Defined {
     pub action: String,
     pub credential: String,
     pub inputs: Vec<(String, Tree)>,
+    /// An action that sends e-mail: its key sent once, what a suppressed address does ([`crate::sending`]).
+    pub sending: Option<Box<crate::sending::Settings>>,
 }
 
 #[derive(Debug, Clone)]
@@ -444,29 +417,10 @@ impl Workflow {
             .as_object()
             .ok_or("a workflow is a set of settings: name, trigger, steps")?;
         for key in top.keys() {
-            if !matches!(
-                key.as_str(),
-                "name"
-                    | "id"
-                    | "language"
-                    | "format"
-                    | "trigger"
-                    | "steps"
-                    | "description"
-                    | "category"
-                    | "runs_at_once"
-                    | "expect_run_every"
-                    | "sample"
-                    | "timeout"
-                    | "looked_at" // reminders before it goes live, looked at and set aside
-                    | "tool" // MCP
-                    | "notes"
-                    | "groups" // notes and groups on the canvas
-            ) && !crate::runs::SETTINGS.contains(&key.as_str())
-            {
+            if !SETTINGS.contains(&key.as_str()) && !crate::runs::SETTINGS.contains(&key.as_str()) {
                 return Err(format!(
-                    "{key:?} is not a workflow setting: name, trigger, steps, description, category, format, language, \
-                     runs_at_once, expect_run_every, timeout, sample, looked_at, notes, groups, {}",
+                    "{key:?} is not a workflow setting: name, trigger, triggers, steps, description, category, format, language, \
+                     runs_at_once, expect_run_every, timeout, sample, looked_at, notes, groups, tool, contract, {}",
                     crate::runs::SETTINGS.join(", ")
                 ));
             }
@@ -492,28 +446,29 @@ impl Workflow {
             .unwrap_or(openduct_expr::DEFAULT)
             .to_owned();
         openduct_expr::language(&language).map_err(|e| format!("language: {e}"))?;
-        let trigger = trigger(top.get("trigger")).map_err(|e| format!("trigger: {e}"))?;
+        let mut triggers = trigger::read(top, &id)?;
         crate::watch::expected(top.get("expect_run_every"))?;
-        if matches!(&trigger, Trigger::Failed { workflow, .. } if *workflow == id) {
-            return Err("trigger: failed.workflow: another workflow, not this one".to_owned());
-        }
         let mut reader = Reader {
             language,
             format: crate::template::Format::read(top.get("format"))?,
             names: HashSet::new(),
             count: 0,
             more: std::collections::HashMap::new(),
+            reads: std::cell::RefCell::default(),
+            kinds: BTreeSet::new(),
         };
+        for (i, named) in triggers.iter_mut().enumerate() {
+            hook_idempotency::compile(&mut named.trigger, &|source, at| reader.template(source, at))?; // its key, as written
+            let at = named.at(i);
+            lane::compile(&mut named.lane, &at, &|source, at| reader.template(source, at))?;
+        }
         let mut steps = reader.steps(top.get("steps"), "steps")?;
         crate::canvas::check(top.get("notes"), top.get("groups"), &reader.names)?; // never read by a run
         crate::agent::memory_step::link(&mut steps)?; // memory step: the agent's memory it reaches
-        let tool = crate::tool::offered(top.get("tool"), &name, &trigger)?; // MCP
-        if let Trigger::Chat(chat) = &trigger {
-            chat.check(&steps)?; // chat trigger
-        }
-        hook_stream::check(&trigger, &steps)?; // a webhook's answer as it is written
-        // forms-and-resume
-        crate::waits::check(&trigger, &steps)?;
+        let mut tool = crate::tool::offered(top.get("tool"), &name, &triggers)?; // MCP
+        let contract = crate::contract::read(top.get("contract"), tool.as_mut())?;
+        // A chat's or a webhook's answer as it is written; steps that wait only where their runs may.
+        trigger::checked_with(&triggers, &steps)?;
         let runs_at_once = match top.get("runs_at_once") {
             None | Some(Json::Null) => crate::runner::RUNS_AT_ONCE,
             Some(n) => n
@@ -538,7 +493,8 @@ impl Workflow {
         };
         let runs = crate::runs::read(top, &id, &|source, at| reader.template(source, at))?;
         crate::cases::check(&steps, &runs.cases)?;
-        if runs.keep.keeps_steps_only() && answers_from_history(&trigger, tool.as_ref()) {
+        crate::catcherr::check(&triggers, runs.catcherr.as_ref())?;
+        if runs.keep.keeps_steps_only() && answers_from_history(&triggers, tool.as_ref()) {
             return Err("keep_runs: a chat's and a tool's answers are read from their runs: keep its successful runs \
                         whole (all)"
                 .to_owned());
@@ -546,20 +502,56 @@ impl Workflow {
         Ok(Self {
             id,
             name,
-            trigger,
-            steps,
+            triggers,
             runs_at_once,
             tool, // MCP
+            contract,
             timeout,
             runs,
+            shape: crate::shape_change::Watch::read(top, &steps, &reader.more, reader.reads.take())?,
+            steps,
             more: reader.more,
+            kinds: reader.kinds, // policies
         })
     }
 }
 
 /// Whether a workflow's answers to those who call it are read from its runs' history: a chat's, a tool's.
-pub(crate) fn answers_from_history(trigger: &Trigger, tool: Option<&crate::tool::Tool>) -> bool {
-    matches!(trigger, Trigger::Chat(_)) || tool.is_some()
+pub(crate) fn answers_from_history(triggers: &[Named], tool: Option<&crate::tool::Tool>) -> bool {
+    triggers.iter().any(|t| matches!(t.trigger, Trigger::Chat(_))) || tool.is_some()
+}
+
+impl Workflow {
+    /// Whether it names its triggers (`triggers:`): its runs say which one started them, in `trigger.name`.
+    pub fn several(&self) -> bool {
+        self.triggers.iter().any(|t| t.name.is_some())
+    }
+
+    /// Its trigger called `name`; with none asked for, its one trigger (`trigger:`).
+    pub fn trigger_named(&self, name: Option<&str>) -> Option<&Named> {
+        self.triggers.iter().find(|t| t.name.as_deref() == name)
+    }
+
+    /// The trigger that started a run, by the run's details: the one its `name` says, or the workflow's one.
+    pub fn started_by(&self, details: &openduct_expr::Value) -> Option<&Named> {
+        let name = match details {
+            openduct_expr::Value::Record(fields) if self.several() => {
+                Some(crate::template::as_text(fields.get("name")?))
+            }
+            _ => None,
+        };
+        self.trigger_named(name.as_deref())
+    }
+
+    /// Its triggers of a kind: those for which `which` is true.
+    pub fn triggers_where(&self, which: impl Fn(&Trigger) -> bool) -> impl Iterator<Item = &Named> {
+        self.triggers.iter().filter(move |t| which(&t.trigger))
+    }
+
+    /// Whether any of its triggers is one `which` is true for.
+    pub fn has_trigger(&self, which: impl Fn(&Trigger) -> bool) -> bool {
+        self.triggers.iter().any(|t| which(&t.trigger))
+    }
 }
 
 fn text(v: Option<&Json>) -> Option<&str> {
@@ -579,152 +571,22 @@ pub fn slug(name: &str) -> String {
     out.trim_end_matches('-').chars().take(64).collect()
 }
 
-fn trigger(value: Option<&Json>) -> Result<Trigger, String> {
-    let Some(value) = value else {
-        return Ok(Trigger::Manual);
-    };
-    if matches!(value.as_str(), Some("manual" | "webhook" | "failed")) {
-        return trigger(Some(
-            &serde_json::json!({ value.as_str().unwrap_or_default(): {} }),
-        ));
-    }
-    let fields = value
-        .as_object()
-        .ok_or("webhook, schedule, topic, manual or failed")?;
-    let [(kind, settings)] = fields.iter().collect::<Vec<_>>()[..] else {
-        return Err("one of webhook, schedule, topic, manual or failed".to_owned());
-    };
-    let settings = match settings {
-        Json::Null => Map::new(),
-        Json::Object(m) => m.clone(),
-        _ => return Err(format!("{kind}: a set of settings")),
-    };
-    let only = |allowed: &[&str]| -> Result<(), String> {
-        match settings.keys().find(|k| !allowed.contains(&k.as_str())) {
-            Some(k) => Err(format!(
-                "{kind}.{k}: not a setting of {kind} ({})",
-                allowed.join(", ")
-            )),
-            None => Ok(()),
-        }
-    };
-    match kind.as_str() {
-        "webhook" => {
-            only(&["token", "credential", "allow_from", "stream"])?;
-            let allow_from = crate::ip_range::list(settings.get("allow_from"), "webhook.allow_from")?;
-            let stream = hook_stream::read(settings.get("stream"))?;
-            let token = text(settings.get("token")).map(str::to_owned);
-            // A credential not chosen yet: none.
-            let credential = text(settings.get("credential"))
-                .map(|c| c.trim().to_owned())
-                .filter(|c| !c.is_empty());
-            if token.is_some() && credential.is_some() {
-                return Err("webhook: a token or a credential - callers sign in one way".to_owned());
-            }
-            Ok(Trigger::Webhook {
-                token,
-                credential,
-                allow_from,
-                stream,
-            })
-        }
-        "schedule" => {
-            // cron-schedules: set times (cron, or every: day with at, ...) are the calendar's to read.
-            if let Some(calendar) = crate::calendar::Calendar::from_settings(&settings)? {
-                return Ok(Trigger::Calendar(calendar));
-            }
-            only(&["every"])?;
-            let every = text(settings.get("every")).ok_or("schedule.every: how often, as 15m, 1h or 1d")?;
-            let every = duration(every)
-                .ok_or_else(|| format!("schedule.every: {every:?} is not 30s, 15m, 1h or 1d"))?;
-            if every < Duration::from_secs(1) {
-                return Err("schedule.every: at least 1s".to_owned());
-            }
-            Ok(Trigger::Every(every))
-        }
-        "topic" => {
-            only(&["name", "start", "may_wait"])?;
-            let name = text(settings.get("name"))
-                .ok_or("topic.name: the topic to read")?
-                .to_owned();
-            let earliest = match text(settings.get("start")) {
-                None | Some("latest") => false,
-                Some("earliest") => true,
-                Some(other) => return Err(format!("topic.start: earliest or latest, not {other:?}")),
-            };
-            Ok(Trigger::Topic {
-                name,
-                earliest,
-                may_wait: may_wait(&settings, "topic")?,
-            })
-        }
-        "manual" => {
-            only(&[])?;
-            Ok(Trigger::Manual)
-        }
-        // forms-and-resume
-        "form" => Ok(Trigger::Form(Box::new(crate::forms::trigger(&settings, "form")?))),
-        "failed" => {
-            only(&["workflow", "may_wait"])?;
-            let waits = may_wait(&settings, "failed")?;
-            let workflow = match settings.get("workflow") {
-                None | Some(Json::Null) => None,
-                Some(Json::String(w)) if w.trim().is_empty() => None,
-                Some(Json::String(w)) => Some(w.trim().to_owned()),
-                Some(_) => {
-                    return Err(
-                        "failed.workflow: the id of the workflow whose failed runs start this one".to_owned(),
-                    );
-                }
-            };
-            match workflow {
-                Some(workflow) => Ok(Trigger::Failed {
-                    workflow,
-                    may_wait: waits,
-                }),
-                None if waits => Err(
-                    "failed.may_wait: for failed.workflow - a workflow that other workflows' \
-                                      on_failure names may wait already, as one started by a webhook may"
-                        .to_owned(),
-                ),
-                // Without a workflow: the failed runs every workflow naming this one in its `on_failure` sends.
-                None => Ok(Trigger::FailedRuns),
-            }
-        }
-        "chat" => Ok(Trigger::Chat(Box::new(crate::chat::Chat::parse(&settings)?))), // chat trigger
-        "postgres" | "mysql" | "sqlserver" => crate::databases::trigger::read(kind, &settings), // sql databases
-        "storage" | "redis" => crate::storage::watch::trigger(kind, &settings),                 // storage
-        "feed" => crate::web::trigger::read(&settings),                                         // web
-        "mailbox" => crate::mailbox::watch::trigger(&settings),                                 // messaging
-        // app triggers: an app's own trigger, as `gmail: {when: new_email, credential: ...}`.
-        app if crate::app_files::find(app).is_some() => {
-            app_trigger::read(app, &settings).unwrap_or_else(|| Err(format!("{app:?} is not an app")))
-        }
-        other => Err(format!(
-            "{other:?} is not a trigger: webhook, schedule, topic, manual, form or failed"
-        )),
-    }
-}
-
-/// A topic's or another workflow's failures' `may_wait`: whether its runs may stop to wait for an answer.
-fn may_wait(settings: &Map<String, Json>, kind: &str) -> Result<bool, String> {
-    match settings.get("may_wait") {
-        None | Some(Json::Null) => Ok(false),
-        Some(Json::Bool(b)) => Ok(*b),
-        Some(_) => Err(format!(
-            "{kind}.may_wait: true, to let its runs wait for an answer - a form, an approval, an agent's call a person \
-             approves first. The messages after one that waits run without waiting for it"
-        )),
-    }
-}
-
 /// The longest script, and how long one runs: by default and at most.
 const MAX_SCRIPT: usize = 256 * 1024;
 const SCRIPT_TIME: Duration = Duration::from_secs(10);
 const MAX_SCRIPT_TIME: Duration = Duration::from_secs(60);
 /// The most parameters a `postgres` step passes.
 const MAX_PARAMS: usize = 100;
-const COMMON: &[&str] = &["name", "retry", "on_error", "idempotency_key", "undo", "off"];
+/// What every step may say besides its kind.
+pub const COMMON: &[&str] = &[
+    "name",
+    "retry",
+    "on_error",
+    "idempotency_key",
+    "undo",
+    "off",
+    "on_shape_change",
+];
 
 struct Reader {
     language: String,
@@ -734,6 +596,10 @@ struct Reader {
     count: usize,
     /// What each step read has besides its kind and its tries.
     more: std::collections::HashMap<String, StepMore>,
+    /// The paths each field read so far reads, by where the field is: what the workflow watches in its answers.
+    reads: std::cell::RefCell<crate::shape_change::Reads>,
+    /// policies: the kinds of the steps read.
+    kinds: BTreeSet<String>,
 }
 
 impl Reader {
@@ -743,13 +609,18 @@ impl Reader {
             Json::Bool(_) | Json::Number(_) => source.to_string(),
             _ => return Err(format!("{at}: an expression")),
         };
-        openduct_expr::compile(&self.language, &source).map_err(|e| format!("{at}: {e}"))
+        let read = openduct_expr::compile(&self.language, &source).map_err(|e| format!("{at}: {e}"))?;
+        self.reads.borrow_mut().push((at.to_owned(), read.paths()));
+        Ok(read)
     }
 
     fn template(&self, source: &Json, at: &str) -> Result<Template, String> {
         match source {
             Json::String(s) => {
-                Template::read(s, &self.language, self.format).map_err(|e| format!("{at}: {e}"))
+                let read =
+                    Template::read(s, &self.language, self.format).map_err(|e| format!("{at}: {e}"))?;
+                self.reads.borrow_mut().push((at.to_owned(), read.paths()));
+                Ok(read)
             }
             Json::Bool(_) | Json::Number(_) => Ok(Template::text(&source.to_string())),
             _ => Err(format!("{at}: text")),
@@ -819,6 +690,7 @@ impl Reader {
         let [kind] = kinds[..] else {
             return Err(format!("{at}: one of {} in each step", KINDS.join(", ")));
         };
+        self.kinds.insert(kind.clone()); // policies
         if let Some(other) = fields.keys().find(|k| {
             !KINDS.contains(&k.as_str())
                 && crate::apps::app(k).is_none()
@@ -909,6 +781,7 @@ impl Reader {
             }
             "parallel" => self.parallel(body, at)?,
             "repeat" => self.repeat(body, at)?,
+            "rounds" => self.rounds(body, at)?,
             "http" => Kind::Http(self.http(settings()?, at)?),
             "lookup" => self.lookup(body, at)?,
             "postgres" => self.postgres(body, at)?,
@@ -980,16 +853,21 @@ impl Reader {
                     .transpose()?,
             },
             "agent" => self.agent(body, at)?, // AI agents
-            "extract_file" | "convert" | "file_details" => self.file_step(kind, body, at)?, // files
+            "extract_file" | "convert" | "file_details" | "share_file" | "picture" => {
+                self.file_step(kind, body, at)?
+            } // files
             "storage" | "compress" | "redis" => self.storage(kind, body, at)?, // storage
             "browser" => self.browser(body, at)?, // browser
             "web" => self.web(body, at)?,     // web
             "mailbox" => self.mailbox(body, at)?, // messaging
             "command" | "ssh" => self.shell(kind, body, at)?, // command and SSH
-            "jwt" | "markdown" | "compare" | "only_new" => self.data_step(kind, name, body, at)?, // data steps
+            "jwt" | "markdown" | "compare" | "only_new" | "match" | "invoice_check" | "email_check"
+            | "price" => {
+                self.data_step(kind, name, body, at)? // data steps
+            }
             "run_data" => Kind::RunData(crate::runs::data::read(body, at, |v, a| self.template(v, a))?),
             "chat_message" => self.chat_step(body, at)?, // chat during a run
-            "openduct" => self.own_api(body, at)?,       // the studio's own API
+            k if kinds::EXTRA.contains(&k) => self.extra_step(kind, body, at)?, // own API, e-invoices, intake, mail, devices
             other => match (crate::app_files::find(other), crate::apps::app(other)) {
                 (Some(def), _) => Kind::Defined(self.defined(def, settings()?, at)?),
                 (None, Some(spec)) => Kind::App(self.app(spec, settings()?, at)?),
@@ -1025,7 +903,7 @@ impl Reader {
         let known: Vec<&str> = action.inputs.iter().map(|i| i.name.as_str()).collect();
         let mut inputs = Vec::new();
         for (k, v) in s {
-            if k == "credential" || k == "action" {
+            if k == "credential" || k == "action" || crate::sending::app_setting(action, k) {
                 continue;
             }
             if !known.contains(&k.as_str()) {
@@ -1045,11 +923,14 @@ impl Reader {
                 ));
             }
         }
+        // An action that sends e-mail: sent once, never to a suppressed address.
+        let sending = self.app_sending(action, s, at)?;
         Ok(Defined {
             app: def,
             action: action_name.to_owned(),
             credential,
             inputs,
+            sending,
         })
     }
 

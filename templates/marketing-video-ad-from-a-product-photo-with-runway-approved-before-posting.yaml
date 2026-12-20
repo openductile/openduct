@@ -1,0 +1,146 @@
+format: 2
+name: A product video ad from a product photo, made with Runway, approved before posting
+description: >-
+  A short video of a product sells better than a still photo, but filming one for each product is out of reach. Add
+  a row to your Video ads sheet in Google Sheets - the product, its photo's address (a public https link, such as the
+  picture in your shop) and a short script of what should happen in the shot - and Runway turns the photo into a
+  video that starts from it, with the script as its prompt, in the shape you choose (wide, tall or square) and for
+  the seconds you set. The run looks at Runway's task every 30 seconds until the video is made, saves it in your
+  Google Drive folder under the product's name, and writes its Drive link and status back to the row. Then the
+  person you name is asked by e-mail - with the video's link - to approve it before anything is posted; the row says
+  Approved, ready to post, or Rejected with their comment. Nothing is posted by this workflow. Only Runway's own
+  inputs are used: the picture's address, the prompt, the model, the shape and the seconds. Nothing goes to a model
+  other than Runway's video model, which gets the photo and the script. Needs: a Google Sheets credential called
+  google-sheets (a Video ads sheet with Product, Photo, Script, Shape, Status, Video and Comment, in columns A to G),
+  a Runway credential called runway, a Google Drive credential called google-drive and a mail server credential
+  called mail for the approval.
+category: Marketing
+trigger:
+  google_sheets: { when: new_row, credential: google-sheets, spreadsheet_id: 1V1d304dsSh33tId0001, sheet: Video ads }
+# What a test runs on: a row as the trigger gives it.
+sample:
+  row_number: 4
+  Product: Terracotta pot, 20 cm
+  Photo: https://cdn.pots.example/products/terracotta-20.jpg
+  Script: Slow turn of the pot on a sunlit wooden table, a trailing ivy moves gently in a breeze, soft shadows.
+  Shape: Tall
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the sheet, the Drive folder for the videos (its id, the end of its address), the
+      # Runway model and seconds, and who approves.
+      spreadsheet_id: '{{ "1V1d304dsSh33tId0001" }}'
+      sheet: '{{ "Video ads" }}'
+      folder_id: '{{ "1V1d30F0ld3rId" }}'
+      model: '{{ "gen4.5" }}'
+      seconds: 5
+      approver: '{{ "marketing@pots.example" }}'
+  - name: ad
+    set:
+      product: '{{ Trim(Coalesce(value.Product, "")) }}'
+      photo: '{{ Trim(Coalesce(value.Photo, "")) }}'
+      script: '{{ Left(Trim(Coalesce(value.Script, "")), 1000) }}'
+      ratio: >-
+        {{ If(StartsWith(Lower(Coalesce(value.Shape, "")), "tall"), "720:1280",
+        If(StartsWith(Lower(Coalesce(value.Shape, "")), "square"), "960:960", "1280:720")) }}
+      # Where the run writes back: the row's Status to Comment cells (E to G).
+      cells: '{{ steps.settings.sheet & "!E" & value.row_number & ":G" & value.row_number }}'
+  - name: ready
+    where: >-
+      {{ And(Not(IsBlank(steps.ad.product)), StartsWith(steps.ad.photo, "https://"), Not(IsBlank(steps.ad.script)),
+      IsBlank(value.Status)) }}
+  - name: making
+    google_sheets:
+      action: set_rows
+      credential: google-sheets
+      spreadsheet_id: "{{ steps.settings.spreadsheet_id }}"
+      range: "{{ steps.ad.cells }}"
+      rows: '{{ [["Making the video", "", ""]] }}'
+    retry: { attempts: 3, wait: 30s }
+  - name: started
+    runway:
+      action: image_to_video
+      credential: runway
+      prompt_image: "{{ steps.ad.photo }}"
+      prompt_text: "{{ steps.ad.script }}"
+      model: "{{ steps.settings.model }}"
+      ratio: "{{ steps.ad.ratio }}"
+      duration: "{{ steps.settings.seconds }}"
+    retry: { attempts: 3, wait: 30s }
+  # A video takes a minute or two: look every 30 seconds, for up to fifteen minutes.
+  - name: checks
+    for_each:
+      items: "{{ Sequence(30) }}"
+      steps:
+        - name: pause
+          wait: 30s
+        - name: task
+          runway: { action: get_task, credential: runway, task_id: "{{ steps.started.id }}" }
+          retry: { attempts: 3, wait: 15s }
+        - name: finished
+          if:
+            when: '{{ steps.task.status in ["SUCCEEDED", "FAILED", "CANCELLED"] }}'
+            then:
+              - stop: {}
+  - name: final
+    runway: { action: get_task, credential: runway, task_id: "{{ steps.started.id }}" }
+    retry: { attempts: 3, wait: 15s }
+  - name: made
+    if:
+      when: '{{ Not(And(steps.final.status = "SUCCEEDED", CountRows(Coalesce(steps.final.output, [])) > 0)) }}'
+      then:
+        - name: not_made
+          google_sheets:
+            action: set_rows
+            credential: google-sheets
+            spreadsheet_id: "{{ steps.settings.spreadsheet_id }}"
+            range: "{{ steps.ad.cells }}"
+            rows: >-
+              {{ [["Not made", "", If(steps.final.status = "FAILED", Coalesce(steps.final.failure, steps.final.failureCode, "Runway did not say why"),
+              "still " & Lower(Coalesce(steps.final.status, "waiting")) & " after fifteen minutes - see Runway's tasks")]] }}
+          retry: { attempts: 3, wait: 30s }
+        - stop: {}
+  # Runway's address for the video lasts a day or two: the video is kept in Drive.
+  - name: download
+    http:
+      url: "{{ First(steps.final.output) }}"
+      response: file
+      timeout: 2m
+      fail_on_status: true
+      # What a test reads instead of the video.
+      sample: "MP4 video"
+    retry: { attempts: 3, wait: 30s }
+  - name: saved
+    google_drive:
+      action: upload_file
+      credential: google-drive
+      file: "{{ steps.download.body }}"
+      name: '{{ Left(RegexReplace(steps.ad.product, "[^\p{L}\p{N} ,.-]", ""), 80) & " - video ad " & Text(Today(), "yyyy-MM-dd") & ".mp4" }}'
+      folder_id: "{{ steps.settings.folder_id }}"
+    retry: { attempts: 3, wait: 30s }
+  - name: waiting
+    google_sheets:
+      action: set_rows
+      credential: google-sheets
+      spreadsheet_id: "{{ steps.settings.spreadsheet_id }}"
+      range: "{{ steps.ad.cells }}"
+      rows: '{{ [["Waiting for approval", steps.saved.webViewLink, ""]] }}'
+    retry: { attempts: 3, wait: 30s }
+  - name: decide
+    approval:
+      title: '{{ "Video ad for " & steps.ad.product }}'
+      description: '{{ "The video: " & steps.saved.webViewLink & Char(10) & "From the photo: " & steps.ad.photo & Char(10) & "Script: " & steps.ad.script }}'
+      comment: true
+      via: { app: email, credential: mail, to: "{{ steps.settings.approver }}", subject: '{{ "Approve the video ad for " & steps.ad.product }}' }
+      timeout: 7d
+      on_timeout: continue
+  - name: decided
+    google_sheets:
+      action: set_rows
+      credential: google-sheets
+      spreadsheet_id: "{{ steps.settings.spreadsheet_id }}"
+      range: "{{ steps.ad.cells }}"
+      rows: >-
+        {{ [[If(steps.decide.approved, "Approved, ready to post", If(steps.decide.decision = "timed_out", "Not answered", "Rejected")),
+        steps.saved.webViewLink, Coalesce(steps.decide.comment, "")]] }}
+    retry: { attempts: 3, wait: 30s }

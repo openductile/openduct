@@ -1,0 +1,142 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Skyvern: written by hand from Skyvern's API description (OpenAPI, "Skyvern API" 1.0.0,
+# https://www.skyvern.com/docs/api-reference/openapi.json, listed at https://docs.skyvern.com/llms.txt; read
+# 2026-12-19): the x-api-key header, https://api.skyvern.com, Run a task (POST /v1/run/tasks), Get run info by id
+# (GET /v1/runs/{run_id}), Cancel a run by id (POST /v1/runs/{run_id}/cancel), List runs (GET /v1/runs), Run an
+# agent (POST /v1/run/agents) and Get all agents (GET /v1/agents). A request Skyvern cannot read is refused 422
+# with {detail: [{loc, msg, type}]}; the description shows no body for its other refusals. Labels and
+# descriptions are our own words.
+format: 2
+app: skyvern
+name: Skyvern
+category: automation
+description: "A browser worked by an AI agent at Skyvern: a task described in plain words started on a page, a saved agent run with its parameters, and a run's status, result and recording read back."
+docs: "https://www.skyvern.com/docs/api-reference/runs/get-run-info-by-id"
+hosts: [api.skyvern.com]
+base_url: "https://api.skyvern.com/v1"
+sign_in:
+  - id: skyvern
+    label: "An API key"
+    fields:
+      - { name: api_key, label: "The API key (app.skyvern.com/settings)", secret: true }
+    headers: { x-api-key: "{{ credential.api_key }}" }
+# 422: {detail: [{loc, msg, type}]}. Other refusals, when they carry a detail that is text, say it.
+error: "status >= 400 && type(value) == map && has(value.detail) ? (type(value.detail) == list && size(value.detail) > 0 ? string(value.detail[0].msg) : string(value.detail)) : null"
+check: list_runs
+default_action: create_task
+actions:
+  create_task:
+    label: "Start a browser task"
+    description: >-
+      A task for Skyvern's agent, described in plain words: it opens the page, clicks, fills in forms and brings
+      back what you ask for. The answer comes at once with the run's id (tsk_...) and its status; the task goes on
+      in the background - Look up a run says when it is completed and what it found.
+    write: true
+    method: POST
+    path: /run/tasks
+    inputs:
+      - { name: prompt, label: "What to do and what to bring back, in plain words", required: true }
+      - { name: url, label: "The page to start from (Skyvern looks for one when empty)" }
+      - { name: engine, label: "The engine: skyvern-1.0 (when empty), skyvern-2.0, skyvern-3.0, openai-cua, anthropic-cua or ui-tars" }
+      - { name: title, label: "A title for the run" }
+      - { name: data_extraction_schema, label: "The shape of what to bring back, as a JSON Schema", kind: record }
+      - { name: max_steps, label: "The task's budget of steps", kind: number }
+      - { name: proxy_location, label: "Where the browser appears to be: RESIDENTIAL (US, when empty), RESIDENTIAL_GB, RESIDENTIAL_DE, RESIDENTIAL_IN, ... or NONE" }
+      - { name: error_code_mapping, label: "Your own error codes, each with the words that describe when it applies", kind: record }
+      - { name: webhook_url, label: "An address Skyvern tells when the run is finished" }
+      - { name: totp_identifier, label: "The name sign-in codes pushed to Skyvern are filed under" }
+      - { name: browser_session_id, label: "A Skyvern browser session to go on in" }
+      - { name: browser_profile_id, label: "A saved browser profile to use" }
+    send:
+      prompt: "{{ input.prompt }}"
+      url: "{{ input.url }}"
+      engine: "{{ input.engine }}"
+      title: "{{ input.title }}"
+      data_extraction_schema: "{{ input.data_extraction_schema }}"
+      max_steps: "{{ input.max_steps }}"
+      proxy_location: "{{ input.proxy_location }}"
+      error_code_mapping: "{{ input.error_code_mapping }}"
+      webhook_url: "{{ input.webhook_url }}"
+      totp_identifier: "{{ input.totp_identifier }}"
+      browser_session_id: "{{ input.browser_session_id }}"
+      browser_profile_id: "{{ input.browser_profile_id }}"
+    output: { run_id: text, status: text, output: record, downloaded_files: list, recording_url: text, screenshot_urls: list, failure_reason: text, created_at: text, modified_at: text, queued_at: text, started_at: text, finished_at: text, app_url: text, errors: list, step_count: number, run_type: text, run_request: record }
+  get_run:
+    label: "Look up a run"
+    description: "A task's or an agent's run by its id: its status (created, queued, running, paused, completed, failed, terminated, timed_out, canceled), what it brought back (output), why it failed, how many steps it took, and its recording and screenshots."
+    method: GET
+    path: "/runs/{{ input.run_id }}"
+    inputs:
+      - { name: run_id, label: "The run's id (tsk_... for a task, wr_... for an agent's run)", required: true }
+    output: { run_id: text, status: text, output: record, downloaded_files: list, recording_url: text, screenshot_urls: list, failure_reason: text, created_at: text, modified_at: text, queued_at: text, started_at: text, finished_at: text, app_url: text, errors: list, step_count: number, run_type: text, run_request: record }
+  cancel_run:
+    label: "Cancel a run"
+    description: "A task's or an agent's run stopped."
+    write: true
+    method: POST
+    path: "/runs/{{ input.run_id }}/cancel"
+    body: none
+    inputs:
+      - { name: run_id, label: "The run's id (tsk_... or wr_...)", required: true }
+    result: "{'run_id': input.run_id, 'canceled': status == 200}"
+    output: { run_id: text, canceled: boolean }
+  list_runs:
+    label: "List runs"
+    description: "The runs of tasks and agents, the newest first, each with its id, kind, status, title and times; all, or those of a status, or matching words. One page (10 unless you say)."
+    method: GET
+    path: /runs
+    inputs:
+      - { name: status, label: "Only these statuses (created, queued, running, paused, completed, failed, terminated, timed_out, canceled)", kind: list }
+      - { name: search_key, label: "Words in the run's title, address or id (3 letters or more)" }
+      - { name: page, label: "Which page (the first when empty)", kind: number }
+      - { name: page_size, label: "How many a page (10 when empty)", kind: number }
+    query:
+      status: "{{ input.status }}"
+      search_key: "{{ input.search_key }}"
+      page: "{{ input.page }}"
+      page_size: "{{ input.page_size }}"
+    items: value
+    max_pages: 1
+    output: { task_run_id: text, run_id: text, task_run_type: text, status: text, title: text, started_at: text, finished_at: text, created_at: text, workflow_permanent_id: text, script_run: boolean }
+  run_agent:
+    label: "Run a saved agent"
+    description: "A saved agent (which Skyvern used to call a workflow) started with its parameters. The answer comes at once with the run's id (wr_...) and its status; Look up a run says when it is completed and what it gave."
+    write: true
+    method: POST
+    path: /run/agents
+    inputs:
+      - { name: agent_id, label: "The agent's id (wpid_...)", required: true }
+      - { name: parameters, label: "The agent's parameters, by name", kind: record }
+      - { name: title, label: "A title for the run" }
+      - { name: proxy_location, label: "Where the browser appears to be: RESIDENTIAL (US, when empty), RESIDENTIAL_GB, RESIDENTIAL_DE, RESIDENTIAL_IN, ... or NONE" }
+      - { name: webhook_url, label: "An address Skyvern tells when the run is finished" }
+      - { name: max_elapsed_time_minutes, label: "Stop the run after this many minutes (240 when empty, 480 at most)", kind: number }
+      - { name: browser_session_id, label: "A Skyvern browser session to go on in" }
+      - { name: browser_profile_id, label: "A saved browser profile to use" }
+    send:
+      agent_id: "{{ input.agent_id }}"
+      parameters: "{{ input.parameters }}"
+      title: "{{ input.title }}"
+      proxy_location: "{{ input.proxy_location }}"
+      webhook_url: "{{ input.webhook_url }}"
+      max_elapsed_time_minutes: "{{ input.max_elapsed_time_minutes }}"
+      browser_session_id: "{{ input.browser_session_id }}"
+      browser_profile_id: "{{ input.browser_profile_id }}"
+    output: { run_id: text, status: text, output: record, downloaded_files: list, recording_url: text, screenshot_urls: list, failure_reason: text, created_at: text, modified_at: text, queued_at: text, started_at: text, finished_at: text, app_url: text, errors: list, step_count: number, run_type: text, run_request: record }
+  list_agents:
+    label: "List saved agents"
+    description: "The saved agents, each with its id (agent_id, wpid_...), title, description, version and status; all, or those matching words. One page (10 unless you say)."
+    method: GET
+    path: /agents
+    inputs:
+      - { name: search_key, label: "Words in the agent's title, folder or parameters" }
+      - { name: page, label: "Which page (the first when empty)", kind: number }
+      - { name: page_size, label: "How many a page (10 when empty)", kind: number }
+    query:
+      search_key: "{{ input.search_key }}"
+      page: "{{ input.page }}"
+      page_size: "{{ input.page_size }}"
+    items: value
+    max_pages: 1
+    output: { agent_id: text, workflow_id: text, workflow_permanent_id: text, organization_id: text, title: text, description: text, version: number, status: text, is_saved_task: boolean, workflow_definition: record, created_at: text, modified_at: text }

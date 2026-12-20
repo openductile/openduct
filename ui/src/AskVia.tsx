@@ -16,6 +16,16 @@ export const MESSENGERS: [string, string, string][] = [
   ["email", "E-mail", "boss@example.com, deputy@example.com"],
 ];
 
+/** The messengers whose buttons call back, so an approval may be answered in the chat. */
+export const CALL_BACK = ["telegram", "slack", "discord", "whatsapp"];
+
+/** The fields a message shows, as the box writes them: names apart by commas - or none to show, when one says more
+ * (a label, a format), which the workflow file holds as it is. */
+export function shownFields(show: unknown): string | undefined {
+  if (!Array.isArray(show)) return "";
+  return show.every((f) => typeof f === "string") ? show.join(", ") : undefined;
+}
+
 function text(v: unknown): string {
   return typeof v === "string" || typeof v === "number" ? String(v) : "";
 }
@@ -24,11 +34,13 @@ function text(v: unknown): string {
 export function AskVia(props: { via: unknown; approval: boolean; onChange: (v: Fields | undefined) => void }) {
   const via = (props.via && typeof props.via === "object" ? props.via : undefined) as Fields | undefined;
   const app = text(via?.app);
-  const set = (k: string, v: string) => {
+  const set = (k: string, v: unknown) => {
     const next: Fields = { ...(via ?? {}), [k]: v };
-    if (!v) delete next[k];
+    if (v === "" || v === undefined || v === false) delete next[k];
     props.onChange(next);
   };
+  const inChat = via?.answer === "in_chat";
+  const shown = shownFields(via?.show);
   const choose = (a: string) => props.onChange(a ? { app: a, credential: text(via?.credential) || undefined, to: text(via?.to) || undefined } : undefined);
   const hint = MESSENGERS.find(([id]) => id === app)?.[2] ?? "";
   return (
@@ -79,11 +91,57 @@ export function AskVia(props: { via: unknown; approval: boolean; onChange: (v: F
               <input aria-label="Button" value={text(via?.button)} placeholder="Answer" onChange={(e) => set("button", e.target.value)} />
             </label>
           )}
+          {props.approval && CALL_BACK.includes(app) && (
+            <div className="ff-pair">
+              <label className="ff-line">
+                <span>Answered</span>
+                <select aria-label="Answered" value={inChat ? "in_chat" : "page"} onChange={(e) => set("answer", e.target.value === "in_chat" ? "in_chat" : undefined)}>
+                  <option value="page">on its page (each button opens it)</option>
+                  <option value="in_chat">in the chat (a press is the answer)</option>
+                </select>
+              </label>
+              {inChat && (
+                <label className="check">
+                  <input type="checkbox" aria-label="Change button" checked={via?.change === true} onChange={(e) => set("change", e.target.checked)} /> A Change button
+                </label>
+              )}
+            </div>
+          )}
+          {props.approval && (
+            <label className="ff-line">
+              <span>Files sent with it</span>
+              <input
+                aria-label="Files"
+                value={text(via?.files)}
+                placeholder="none - or {{ steps.render.file }}: the picture or video it is about"
+                onChange={(e) => set("files", e.target.value.trim() || undefined)}
+              />
+            </label>
+          )}
+          {props.approval &&
+            (shown === undefined ? (
+              <p className="hint">The fields its message shows have labels or formats: they are set in the workflow file.</p>
+            ) : (
+              <label className="ff-line">
+                <span>Fields the message shows</span>
+                <input
+                  aria-label="Fields shown"
+                  value={shown}
+                  placeholder="none - or total, delivery (of the run's value)"
+                  onChange={(e) => {
+                    const names = e.target.value.split(",").map((f) => f.trim()).filter(Boolean);
+                    set("show", names.length ? names : undefined);
+                  }}
+                />
+              </label>
+            ))}
           <p className="hint">
             {props.approval
-              ? "The message has a button for each choice. Each opens the approval's page with that choice made: one more press sends it, so a link preview answers nothing."
+              ? inChat
+                ? "The message has a button for each choice, pressed in the chat: the press is the answer. Only the person whose message started the run may press, unless the approvers say."
+                : "The message has a button for each choice. Each opens the approval's page with that choice made: one more press sends it, so a link preview answers nothing."
               : "The message has a button that opens the form's page."}{" "}
-            Anyone who has the message can answer: send it to the people who decide. What the messenger answered is <code>.sent</code>.
+            {inChat ? "" : "Anyone who has the message can answer: send it to the people who decide. "}What the messenger answered is <code>.sent</code>.
           </p>
         </>
       )}

@@ -1,0 +1,233 @@
+format: 2
+name: An invoice numbered, stored and sent once, from your app's webhook
+description: >-
+  Your app sends the data for an invoice, and the invoice must come out right every time: a number that is unique and
+  unbroken (a spreadsheet cannot promise that when two arrive at once), a PDF kept in Google Drive under that number,
+  and one e-mail to the customer with the PDF attached - even when the app calls again because it did not hear back,
+  or a step fails halfway. Each call must carry its own idempotency key, as the Idempotency-Key header or an
+  idempotency_key field. The invoice is recorded in the data table invoices, by that key, the moment the request is
+  checked; a call with a key already there is a repeat: a finished invoice is answered with what the first call got,
+  one still being made with 409 and Retry-After (the answer an Idempotency-Key header calls for while the first
+  request is still going on), and the same key with other data with 422. Only then is the invoice given its number,
+  from the one row of the data table invoice_counter, added to one run at a time - never given back or taken again.
+  Each stage is kept as the invoice's status - accepted, numbered, pdf_stored, sent - so a run that fails leaves its
+  invoice where it stopped, visible on the Tables page and in the workflow's CatchErr; Run again goes on from the
+  failed step with the same number. The PDF is looked for in Drive by its name before it is saved, and the e-mail is
+  sent with the invoice number as Resend's idempotency key, so a step tried again saves one PDF and sends one e-mail.
+  The app is answered with the number, the status and the PDF's Drive link. A Google Sheet row per invoice, for
+  reading only, is a step switched off until you turn it on. Nothing is sent to a model. Needs: a webhook credential
+  of the header kind called invoice-hook (the header and value your app sends), a Google Drive credential called
+  google-drive and a Resend credential called resend (with a domain it has confirmed); google-sheets only for the
+  sheet. Make two data tables once on the Tables page: invoices (idempotency_key, number, status, fingerprint,
+  customer, email, currency, drive_link and email_id as text, total as a number, received_at and sent_at as
+  datetimes), and invoice_counter (name as text, last as a number) with one row: name invoices, last 0 - or the last
+  number you gave.
+category: Finance
+trigger:
+  webhook: { credential: invoice-hook }
+# What a test runs on: the invoice data your app sends.
+sample:
+  idempotency_key: order-A-1042
+  customer:
+    name: Greenleaf Cafe
+    email: accounts@greenleaf-cafe.example
+    address: "12 Mill Lane, Bristol BS1 4DJ"
+  currency: EUR
+  due_days: 14
+  lines:
+    - { description: "Terracotta pot, 20 cm", quantity: 12, unit_price: 6.5 }
+    - { description: "Saucer, 20 cm", quantity: 12, unit_price: 1.9 }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the number's prefix, who it comes from (on a domain Resend has confirmed), your
+      # business's name, and the Drive folder for the PDFs (its id, the end of its address).
+      prefix: '{{ "INV-" }}'
+      from: '{{ "Accounts <accounts@pots.example>" }}'
+      seller: '{{ "Pots & Co, 4 Kiln Yard, Bath BA1 2AB" }}'
+      folder_id: '{{ "1Inv0ic3F0ld3rId" }}'
+  - name: request
+    set:
+      key: "{{ Trim(Coalesce(trigger.headers.'idempotency-key', Text(value.idempotency_key), '')) }}"
+      # The same key with other data is refused: the fingerprint is of what was asked for.
+      fingerprint: "{{ sha256(JSON({customer: value.customer, currency: value.currency, due_days: value.due_days, lines: value.lines})) }}"
+      problems: >-
+        {{ Filter([
+        If(IsBlank(value.customer.name), "customer.name is missing", ""),
+        If(Not(IsMatch(Coalesce(value.customer.email, ""), "^[^@\s]+@[^@\s]+\.[^@\s]+$")), "customer.email is not an e-mail address", ""),
+        If(Not(IsMatch(Coalesce(value.currency, ""), "^[A-Za-z]{3}$")), "currency is not a three-letter code", ""),
+        If(CountRows(Coalesce(value.lines, [])) = 0, "lines is empty", ""),
+        If(CountIf(Coalesce(value.lines, []) As l, Or(IsBlank(l.description), Not(l.quantity > 0), Not(l.unit_price >= 0))) > 0,
+          "each line needs a description, a quantity above 0 and a unit_price", "")
+        ] As p, Not(IsBlank(p))) }}
+  - name: no_key
+    if:
+      when: "{{ IsBlank(steps.request.key) }}"
+      then:
+        - name: asked_for_key
+          respond: { status: 400, body: { error: "send an idempotency key: the Idempotency-Key header or an idempotency_key field" } }
+        - stop: {}
+  - name: not_valid
+    if:
+      when: "{{ Not(IsEmpty(steps.request.problems)) }}"
+      then:
+        - name: told_why
+          respond: { status: 422, body: { error: "the invoice data is not complete", problems: "{{ steps.request.problems }}" } }
+        - stop: {}
+  # The invoice's row, taken by the key one run at a time: only the run that added it makes the invoice.
+  - name: record
+    table:
+      name: invoices
+      action: upsert
+      key: idempotency_key
+      row: { idempotency_key: "{{ steps.request.key }}" }
+  - name: repeat
+    if:
+      when: "{{ steps.record.updated > 0 }}"
+      then:
+        - name: earlier
+          table: { name: invoices, action: get, where: { idempotency_key: "{{ steps.request.key }}" }, limit: 1 }
+        - name: answered_before
+          if:
+            when: "{{ First(steps.earlier).fingerprint <> steps.request.fingerprint }}"
+            then:
+              - name: other_data
+                respond: { status: 422, body: { error: "this idempotency key was used for another invoice" } }
+            else:
+              - name: same_answer
+                if:
+                  when: '{{ First(steps.earlier).status = "sent" }}'
+                  then:
+                    - name: finished
+                      respond:
+                        status: 200
+                        body: { number: "{{ First(steps.earlier).number }}", status: sent, pdf: "{{ First(steps.earlier).drive_link }}" }
+                  else:
+                    - name: still_going
+                      respond:
+                        status: 409
+                        headers: { retry-after: "30" }
+                        body:
+                          error: "this invoice is still being made: ask again later"
+                          number: "{{ First(steps.earlier).number }}"
+                          status: "{{ First(steps.earlier).status }}"
+        - stop: {}
+  - name: accepted
+    table:
+      name: invoices
+      action: update
+      where: { idempotency_key: "{{ steps.request.key }}" }
+      set:
+        status: accepted
+        fingerprint: "{{ steps.request.fingerprint }}"
+        customer: "{{ value.customer.name }}"
+        email: "{{ value.customer.email }}"
+        currency: "{{ Upper(value.currency) }}"
+        total: "{{ Round(Sum(value.lines, quantity * unit_price), 2) }}"
+        received_at: "{{ Now() }}"
+  # The number: the counter's one row, added to one run at a time. Taken once; a run run again keeps it.
+  - name: counter
+    table:
+      name: invoice_counter
+      action: update
+      where: { name: invoices }
+      set: { last: "{{ row.last + 1 }}" }
+  - name: numbered
+    set:
+      n: >-
+        {{ If(Not(IsBlank(steps.counter.test)), 1, If(steps.counter.count = 1, First(steps.counter.rows).last,
+        Error("the data table invoice_counter needs one row: name invoices, last 0"))) }}
+  - name: invoice
+    set:
+      number: '{{ steps.settings.prefix & Text(steps.numbered.n, "000000") }}'
+      issued: '{{ Text(Today(), "yyyy-MM-dd") }}'
+      due: '{{ Text(DateAdd(Today(), Coalesce(value.due_days, 14), "Days"), "yyyy-MM-dd") }}'
+      total: "{{ Round(Sum(value.lines, quantity * unit_price), 2) }}"
+  - name: kept_number
+    table:
+      name: invoices
+      action: update
+      where: { idempotency_key: "{{ steps.request.key }}" }
+      set: { number: "{{ steps.invoice.number }}", status: numbered }
+  - name: pdf
+    convert:
+      format: pdf
+      name: '{{ steps.invoice.number & ".pdf" }}'
+      text: >-
+        {{ "# Invoice " & steps.invoice.number & "\n\n" & steps.settings.seller & "\n\n**Bill to:** " & value.customer.name
+        & "  \n" & Coalesce(value.customer.address, "") & "\n\nIssued " & steps.invoice.issued & " - due " & steps.invoice.due
+        & "\n\n| Item | Quantity | Unit price | Amount |\n|---|---:|---:|---:|\n" & Concat(value.lines, "| " & description
+        & " | " & quantity & " | " & Text(unit_price, "#,##0.00") & " | " & Text(quantity * unit_price, "#,##0.00") & " |", "\n")
+        & "\n\n**Total: " & Text(steps.invoice.total, "#,##0.00") & " " & Upper(value.currency) & "**" }}
+  # Saved once: a PDF already in the folder under this number is the one kept.
+  - name: in_drive
+    google_drive:
+      action: find_files
+      credential: google-drive
+      q: >-
+        {{ "name = '" & steps.invoice.number & ".pdf' and '" & steps.settings.folder_id & "' in parents and trashed = false" }}
+    retry: { attempts: 3, wait: 20s }
+  - name: store
+    if:
+      when: '{{ IsEmpty(Filter(Coalesce(steps.in_drive, []) As f, f.name = steps.invoice.number & ".pdf")) }}'
+      then:
+        - name: upload
+          google_drive:
+            action: upload_file
+            credential: google-drive
+            file: "{{ steps.pdf }}"
+            name: '{{ steps.invoice.number & ".pdf" }}'
+            folder_id: "{{ steps.settings.folder_id }}"
+          retry: { attempts: 3, wait: 20s }
+  - name: drive
+    set:
+      link: >-
+        {{ Coalesce(steps.upload.webViewLink, First(Filter(Coalesce(steps.in_drive, []) As f,
+        f.name = steps.invoice.number & ".pdf")).webViewLink) }}
+  - name: stored
+    table:
+      name: invoices
+      action: update
+      where: { idempotency_key: "{{ steps.request.key }}" }
+      set:
+        status: pdf_stored
+        drive_link: "{{ steps.drive.link }}"
+  - name: attachment
+    extract_file: { file: "{{ steps.pdf }}", format: base64 }
+  - name: email
+    resend:
+      action: create_email
+      credential: resend
+      # The same for every try of this invoice: Resend sends it once.
+      idempotency_key: '{{ "invoice-" & steps.invoice.number }}'
+      from: "{{ steps.settings.from }}"
+      to: "{{ value.customer.email }}"
+      subject: '{{ "Invoice " & steps.invoice.number }}'
+      text: >-
+        {{ "Hello " & value.customer.name & "," & Char(10) & Char(10) & "Please find attached invoice " & steps.invoice.number
+        & " for " & Text(steps.invoice.total, "#,##0.00") & " " & Upper(value.currency) & ", due " & steps.invoice.due & "." }}
+      attachments: '{{ [{filename: steps.invoice.number & ".pdf", content: steps.attachment.base64}] }}'
+    retry: { attempts: 3, wait: 30s }
+  - name: sent
+    table:
+      name: invoices
+      action: update
+      where: { idempotency_key: "{{ steps.request.key }}" }
+      set: { status: sent, email_id: "{{ steps.email.id }}", sent_at: "{{ Now() }}" }
+  # A row per invoice in a sheet, for reading only: the data table is the record. Turn it on to use it.
+  - name: sheet_view
+    off: true
+    google_sheets:
+      action: add_row
+      credential: google-sheets
+      spreadsheet_id: "1Inv0ic3V13wSh33tId"
+      sheet: Invoices
+      values: '{{ [steps.invoice.number, steps.invoice.issued, value.customer.name, steps.invoice.total, Upper(value.currency), "sent"] }}'
+  - name: answer
+    respond:
+      status: 201
+      within: 2m
+      body:
+        number: "{{ steps.invoice.number }}"
+        status: sent
+        pdf: "{{ steps.drive.link }}"

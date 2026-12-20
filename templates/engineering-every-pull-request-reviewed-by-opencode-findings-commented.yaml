@@ -1,0 +1,120 @@
+format: 2
+name: Every pull request reviewed by OpenCode, the findings commented on it
+description: >-
+  When a pull request is opened or marked ready, OpenCode fetches it in the repository's folder on your own server
+  and reviews what it changes against the branch it goes to: bugs, cases the change misses, and code with no test.
+  The findings come back as a list - how serious, the file and line, what is wrong - and are posted as one comment on
+  the pull request, the serious ones first; with a high finding the pull request is also labelled needs-changes. It
+  only reads: it is told to change and push nothing. Email addresses and keys in the pull request's text are masked
+  before OpenCode's model reads it. Point the repository's webhook (Pull requests, as JSON) at this workflow's
+  address with its token. Needs: an OpenCode credential called opencode (opencode serve on a machine with the
+  repository cloned and git able to fetch), and a GitHub credential called github.
+category: Engineering
+trigger:
+  # Left empty here: each workflow made from the template is given a token of its own (add it to the address).
+  webhook: { token: "" }
+# What a test runs on: GitHub's event for a pull request opened.
+sample:
+  action: opened
+  number: 214
+  pull_request:
+    title: Round prices once, at checkout
+    body: Prices were rounded in two places, so some totals were a cent off. Thanks to dana@example.com for the report.
+    html_url: https://github.com/your-company/shop/pull/214
+    draft: false
+    head: { ref: round-once, sha: 4b6d8c0e2f4a6b8d0c2e4f6a8b0d2c4e9f2c1e7a }
+    base: { ref: main }
+    user: { login: ana-dev }
+  repository:
+    name: shop
+    full_name: your-company/shop
+    owner: { login: your-company }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the repository's folder on the OpenCode server, and the label a serious finding adds.
+      folder: '{{ "/srv/repos/shop" }}'
+      label: '{{ "needs-changes" }}'
+  - where: '{{ And(Or(value.action = "opened", value.action = "ready_for_review"), value.pull_request.draft = false) }}'
+  - name: about
+    guard:
+      text: '{{ pull_request.title & Char(10) & Left(Coalesce(pull_request.body, ""), 4000) }}'
+      mask: all
+  - name: session
+    opencode:
+      action: create_session
+      credential: opencode
+      title: "Review of pull request #{{ value.number }}"
+      directory: "{{ steps.settings.folder }}"
+    retry: { attempts: 3, wait: 20s }
+  - name: task
+    opencode:
+      action: send_message
+      credential: opencode
+      session_id: "{{ steps.session.id }}"
+      text: >-
+        {{ "Review pull request #" & value.number & " of " & repository.full_name & ". Only read: change no file, commit and push nothing." & Char(10) &
+        "1. Run: git fetch origin " & pull_request.base.ref & " pull/" & value.number & "/head" & Char(10) &
+        "2. Read the change: git diff origin/" & pull_request.base.ref & "...FETCH_HEAD - and the code around it where you need to." & Char(10) &
+        "3. Look for bugs, cases the change misses, and changed code that no test covers. Leave style alone." & Char(10) &
+        "Finish with the findings as JSON in one code block and nothing after it: a list, each " &
+        "{""severity"": ""high"" or ""medium"" or ""low"", ""file"": ""path"", ""line"": 41, ""finding"": ""one or two sentences""}. " &
+        "An empty list when you find nothing." & Char(10) & Char(10) & "What its author says about it:" & Char(10) & steps.about.text }}
+    retry: { attempts: 1 }
+  - name: finished
+    repeat:
+      steps:
+        - name: waited
+          opencode: { action: wait_for_session, credential: opencode, session_id: "{{ steps.session.id }}" }
+          retry: { attempts: 3, wait: 20s }
+      until: "{{ steps.waited.idle }}"
+      max: 4
+  - where: "{{ steps.finished.met }}"
+  - name: said
+    opencode: { action: list_messages, credential: opencode, session_id: "{{ steps.session.id }}", type: assistant, order: desc, limit: 1 }
+    retry: { attempts: 3, wait: 20s }
+  # The JSON list out of the reply; a reply with none is kept as words.
+  - name: review
+    javascript: |
+      const parts = ((steps.said || [])[0] || {}).content || [];
+      const words = parts.filter((p) => p.type === "text").map((p) => p.text).join("\n");
+      let findings = null;
+      const block = words.match(/```(?:json)?\s*(\[[\s\S]*?\])\s*```/) || words.match(/(\[\s*(?:\{[\s\S]*\})?\s*\])\s*$/);
+      if (block) { try { findings = JSON.parse(block[1]); } catch (e) { findings = null; } }
+      const rank = { high: 0, medium: 1, low: 2 };
+      const list = (Array.isArray(findings) ? findings : [])
+        .filter((f) => f && f.finding)
+        .map((f) => ({ severity: rank[f.severity] === undefined ? "low" : f.severity, file: String(f.file || ""), line: f.line || null, finding: String(f.finding).slice(0, 600) }))
+        .sort((a, b) => rank[a.severity] - rank[b.severity]);
+      return { read: Array.isArray(findings), findings: list, words: words.slice(0, 3000) };
+  - name: counted
+    set:
+      high: '{{ CountIf(steps.review.findings, severity = "high") }}'
+      all: "{{ CountRows(steps.review.findings) }}"
+  - name: comment
+    github:
+      action: comment_on_issue
+      credential: github
+      owner: "{{ repository.owner.login }}"
+      repo: "{{ repository.name }}"
+      number: "{{ value.number }}"
+      body: >-
+        {{ If(Not(steps.review.read), "OpenCode's review:" & Char(10) & Char(10) & steps.review.words,
+        If(steps.counted.all = 0, "OpenCode reviewed this change and found nothing to raise.",
+        "OpenCode's review: " & steps.counted.all & " finding(s), " & steps.counted.high & " high." & Char(10) & Char(10) &
+        Concat(steps.review.findings As f, "- **" & f.severity & "** " & f.file & If(IsBlank(f.line), "", ":" & f.line) & " - " & f.finding, Char(10)))) &
+        Char(10) & Char(10) & "A review by an AI agent: check each finding before acting on it." }}
+    retry: { attempts: 3, wait: 20s }
+  - name: flag
+    if:
+      when: "{{ steps.counted.high > 0 }}"
+      then:
+        - name: label
+          github:
+            action: add_labels
+            credential: github
+            owner: "{{ repository.owner.login }}"
+            repo: "{{ repository.name }}"
+            number: "{{ value.number }}"
+            labels: ["{{ steps.settings.label }}"]
+          retry: { attempts: 3, wait: 20s }

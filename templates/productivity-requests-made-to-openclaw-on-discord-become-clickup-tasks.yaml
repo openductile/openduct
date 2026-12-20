@@ -1,0 +1,71 @@
+format: 2
+name: Requests made to OpenClaw on Discord become ClickUp tasks
+description: >-
+  When someone on your Discord server asks your OpenClaw agent for something it should not do alone - order
+  something, change an account, promise a date - the agent hands the request to this workflow instead of acting. A
+  ClickUp task is made with the request as its name and text, who asked and in which channel, and a due date two
+  days on; then the agent is told, in the same conversation, to let the requester know a person has it and by when.
+  The caller is answered with the task's link. In OpenClaw, give the agent a webhook tool that posts {"request",
+  "requester", "channel", "conversation"} to this workflow's address with its token, and tell it in its
+  instructions when to use it. Needs: a ClickUp credential called clickup, and an OpenClaw credential called
+  openclaw (your Gateway, with its Chat Completions endpoint on).
+category: Productivity
+trigger:
+  # Left empty here: each workflow made from the template is given a token of its own.
+  webhook: { token: "" }
+# What a test runs on: what OpenClaw's webhook tool sends.
+sample:
+  request: Please order 40 more of the blue enamel mugs from the supplier before the winter market.
+  requester: mira_k
+  channel: "#shop-floor"
+  conversation: discord-shop-floor-mira
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the ClickUp list tasks go to (the number in the list's link), how many days a
+      # request is given, and the OpenClaw agent that answers on Discord.
+      list_id: "{{ 901234567 }}"
+      days: "{{ 2 }}"
+      agent: '{{ "default" }}'
+  - where: '{{ Len(Trim(Coalesce(value.request, ""))) > 5 }}'
+  # The day it is due, as a date and as ClickUp takes it (milliseconds).
+  - name: due
+    set:
+      date: '{{ format_time(add_time(now(), 2, "days"), "%Y-%m-%d") }}'
+      at_ms: '{{ to_unix(add_time(now(), steps.settings.days, "days")) * 1000 }}'
+  - name: task
+    clickup:
+      action: create_task
+      credential: clickup
+      list_id: "{{ steps.settings.list_id }}"
+      name: '{{ If(Len(Trim(value.request)) > 90, Left(Trim(value.request), 87) & "...", Trim(value.request)) }}'
+      markdown_content: >-
+        {{ "Asked of the OpenClaw agent on Discord by **" & Coalesce(value.requester, "someone") & "**" &
+        If(IsBlank(value.channel), "", " in " & value.channel) & ", and handed to a person." & Char(10) & Char(10) &
+        "> " & Substitute(Trim(value.request), Char(10), Char(10) & "> ") & Char(10) & Char(10) & "Due " & steps.due.date & "." }}
+      due_date: "{{ steps.due.at_ms }}"
+      tags: [openclaw, discord]
+    retry: { attempts: 3, wait: 20s }
+  # The agent tells the requester, in the conversation the request came from.
+  - name: told
+    if:
+      when: "{{ Not(IsBlank(value.conversation)) }}"
+      then:
+        - name: tell
+          openclaw:
+            action: ask_agent
+            credential: openclaw
+            agent: "{{ steps.settings.agent }}"
+            conversation: "{{ value.conversation }}"
+            message: >-
+              {{ "The request you handed over is now a task for a person, due " & steps.due.date &
+              ". Tell the requester so in one short sentence, and do nothing else about the request yourself." }}
+          retry: { attempts: 2, wait: 20s }
+          on_error: continue
+  - name: reply
+    respond:
+      status: 200
+      body:
+        task: "{{ steps.task.id }}"
+        link: "{{ steps.task.url }}"
+        due: "{{ steps.due.date }}"

@@ -439,7 +439,7 @@ struct Write {
 }
 
 #[derive(Debug)]
-pub struct BacnetSink {
+pub(crate) struct BacnetSink {
     target: Target,
     wait: Duration,
     writes: Vec<Write>,

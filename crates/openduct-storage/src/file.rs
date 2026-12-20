@@ -50,8 +50,31 @@ pub(crate) mod tier;
 use segments::segment_name;
 use segments::{FilePartition, Frame, read_frame};
 
-const FORMAT_VERSION: u32 = 1;
+/// The version of the store's own files (`meta.json`'s `format`): a store of another version is not opened. A
+/// restore reads it from a backup before writing anything, and refuses a log this release cannot open.
+pub const FORMAT_VERSION: u32 = 1;
 const FRAME_HEADER: usize = 8;
+
+/// The batches of a segment file as the store wrote them - its first `len` bytes, frame by frame, each frame's
+/// checksum checked - handed to `each` in order: what a backup counts a checkpoint's records from, each file read up
+/// to the length it had when the checkpoint was taken (what the backup's archive holds of it).
+pub fn segment_batches(
+    reader: &mut impl std::io::Read,
+    len: u64,
+    mut each: impl FnMut(Bytes) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut left = len;
+    loop {
+        match read_frame(reader, left) {
+            Frame::Ok { batch, len } => {
+                left = left.saturating_sub(len);
+                each(batch)?;
+            }
+            Frame::End => return Ok(()),
+            Frame::Damaged { why, .. } => return Err(format!("a segment does not read: {why}")),
+        }
+    }
+}
 /// The largest batch a segment may hold - the same bound as the largest request the broker accepts.
 pub const MAX_BATCH_BYTES: usize = 100 * 1024 * 1024;
 
@@ -739,5 +762,7 @@ impl Store for FileStore {
 
 #[cfg(test)]
 mod forget_tests;
+#[cfg(test)]
+mod recovery_tests;
 #[cfg(test)]
 pub(crate) mod tests;

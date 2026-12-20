@@ -28,7 +28,7 @@ pub(super) enum Mode {
 }
 
 #[derive(Debug)]
-pub struct SnowflakeSink {
+pub(crate) struct SnowflakeSink {
     pub(super) shown: String,
     pub(super) session: Session,
     pub(super) table: String,

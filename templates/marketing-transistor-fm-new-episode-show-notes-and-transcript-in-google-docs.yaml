@@ -1,0 +1,116 @@
+format: 2
+name: Show notes and a transcript for each new podcast episode on Transistor.fm, in Google Docs
+description: >-
+  When a new episode is published on Transistor.fm, its audio is transcribed, and an AI agent writes the show notes
+  from the transcript: a summary, the moments worth jumping to with their times, and the links and names mentioned.
+  A long episode is read in numbered parts of 8,000 letters - part 2 of 7 - so nothing is cut off and each part's
+  notes keep their place; the parts are then put together into one set of notes. A Google Doc named after the
+  episode holds the show notes with the full transcript under them, ready to paste into the episode's page. The
+  transcript's email addresses and phone numbers are masked before the model that writes the notes reads it. Needs:
+  a Transistor.fm credential called transistor_fm, a Google Docs credential called google_docs, and an AI credential
+  called model whose service can transcribe audio (an episode must fit the size it takes).
+category: Marketing
+trigger:
+  schedule: { every: 1h }
+# What a test runs on: the time the schedule was due.
+sample:
+  scheduled_at: "2026-12-18T10:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the show's id on Transistor.fm, and the model that transcribes.
+      show_id: '{{ "41922" }}'
+      listen_model: '{{ "whisper-1" }}'
+  - name: episodes
+    transistor_fm:
+      action: list_episodes
+      credential: transistor_fm
+      show_id: "{{ steps.settings.show_id }}"
+      status: published
+    retry: { attempts: 3, wait: 30s }
+  - name: fresh
+    only_new:
+      items: "{{ If(IsTable(steps.episodes), steps.episodes, []) }}"
+      key: "{{ item.id }}"
+  # Two an hour at most: transcribing takes a while.
+  - name: each
+    for_each:
+      items: '{{ FirstN(Filter(If(IsTable(steps.fresh), steps.fresh, []), Not(IsBlank(attributes.media_url))), 2) }}'
+      steps:
+        - name: episode
+          set:
+            id: "{{ item.id }}"
+            title: '{{ Coalesce(item.attributes.title, "Episode " & item.id) }}'
+            link: '{{ Coalesce(item.attributes.share_url, "") }}'
+        - name: audio
+          http:
+            url: "{{ item.attributes.media_url }}"
+            response: file
+            timeout: 5m
+            fail_on_status: true
+            # What a test reads instead of the recording.
+            sample: "audio file"
+          retry: { attempts: 3, wait: 1m }
+        - name: heard
+          transcribe:
+            credential: model
+            file: "{{ steps.audio.body }}"
+            model: "{{ steps.settings.listen_model }}"
+            timestamps: segments
+          retry: { attempts: 2, wait: 1m }
+        # The transcript, each thing said on a line with its time.
+        - name: said
+          set:
+            transcript: >-
+              {{ If(CountRows(Coalesce(steps.heard.segments, [])) = 0, Coalesce(steps.heard.text, ""),
+              Concat(steps.heard.segments As s, "[" & Text(RoundDown(s.start / 60, 0)) & ":" & Text(Mod(RoundDown(s.start, 0), 60), "00") & "] " & Trim(s.text), Char(10))) }}
+        # A long episode goes to the model in numbered parts.
+        - name: parts
+          set:
+            list: >-
+              {{ With({ transcript: steps.said.transcript },
+              map(sequence(ceil(length(transcript) / 8000)), n -> {part: n, of: ceil(length(transcript) / 8000), text: substring(transcript, (n - 1) * 8000, 8000)})) }}
+        - name: notes
+          for_each:
+            items: "{{ steps.parts.list }}"
+            steps:
+              - name: part_notes
+                ai:
+                  credential: model
+                  system: >-
+                    You are given one numbered part of a podcast episode's transcript, each line starting with its
+                    time. Note what this part covers: the points made, each with the time it starts, and any link,
+                    book, product or person's work that is mentioned. Short lines. Only what is said.
+                  prompt: '{{ "Part " & item.part & " of " & item.of & " of the episode " & steps.episode.title & Char(10) & Char(10) & item.text }}'
+                  temperature: 0
+                  max_tokens: 700
+                retry: { attempts: 2, wait: 20s }
+        - name: show_notes
+          ai:
+            credential: model
+            system: >-
+              You write a podcast episode's show notes from notes on its numbered parts, in order. Write: a summary
+              of three or four sentences; then "In this episode" - six to ten moments, each a line starting with
+              its time as [12:40]; then "Mentioned" - the links, books and work named, a line each, or leave the
+              heading out when there are none. Plain text. Only what the notes say.
+            prompt: >-
+              {{ "Episode: " & steps.episode.title & Char(10) & Char(10) &
+              Concat(ForAll(Sequence(CountRows(steps.notes)) As n, "Part " & n & " of " & CountRows(steps.notes) & ":" & Char(10) & Coalesce(Index(steps.notes, n).part_notes.text, "")), Value, Char(10) & Char(10)) }}
+            temperature: 0.3
+            max_tokens: 1200
+          retry: { attempts: 2, wait: 20s }
+        - name: doc
+          google_docs:
+            action: make_document
+            credential: google_docs
+            title: '{{ "Show notes - " & steps.episode.title }}'
+          retry: { attempts: 3, wait: 30s }
+        - name: filled
+          google_docs:
+            action: add_text
+            credential: google_docs
+            document: "{{ steps.doc.id }}"
+            text: >-
+              {{ steps.episode.title & Char(10) & steps.episode.link & Char(10) & Char(10) & "SHOW NOTES" & Char(10) & Char(10) &
+              Coalesce(steps.show_notes.text, "") & Char(10) & Char(10) & "TRANSCRIPT" & Char(10) & Char(10) & steps.said.transcript & Char(10) }}
+          retry: { attempts: 3, wait: 30s }

@@ -1,7 +1,8 @@
 // Copyright 2026 Ductile AI, Inc
 // SPDX-License-Identifier: Apache-2.0
 
-// A workflow laid out as a diagram, top to bottom: what starts it, then its steps in order. An "if" step's two
+// A workflow laid out as a diagram, top to bottom: what starts it - its triggers side by side, when it has several,
+// joined before its first step - then its steps in order. An "if" step's two
 // branches, and a "switch" step's cases and default, stand side by side and join again; a "for_each" step's own
 // steps sit in a box under it. Every arrow knows where a step added on it goes.
 
@@ -11,6 +12,7 @@ import type { ListPath, Part as Which, StepPath } from "./paths";
 import { keyOf } from "./paths";
 import { ROUTING, aiBranches } from "./aiBranches"; // more AI steps
 import { parallelBranches } from "./parallelBranches"; // steps that go at the same time
+import { triggersOf } from "../triggers"; // several triggers
 
 /** The kinds of step whose branches stand side by side and join again. */
 const SPLITS = ["if", "switch", "parallel", ...ROUTING];
@@ -45,8 +47,10 @@ export type LaidNode = {
   /** The step's place, for a step (and the list an empty branch belongs to). */
   at?: StepPath;
   step?: Step;
-  /** For an empty branch: which one; for a loop's box, what kind of loop. */
+  /** For an empty branch: which one; for a loop's box, what kind of loop; for one of several triggers, its name. */
   label?: string;
+  /** For a trigger: where it is among the workflow's triggers. */
+  index?: number;
 };
 
 export type LaidEdge = {
@@ -89,12 +93,22 @@ export function branchesOf(step: Step): Branch[] {
   return [];
 }
 
-/** Steps that hold a list of steps run again and again in a box: a loop's, for each item; a repeat's, until good. */
-const LOOPS = ["for_each", "repeat"];
+/**
+ * Steps that hold a list of steps run again and again in a box: a loop's, for each item; a repeat's, until good;
+ * rounds of changes', until approved.
+ */
+const LOOPS = ["for_each", "repeat", "rounds"];
 
 function loopOf(step: Step): Step[] {
-  return ((step.for_each ?? step.repeat ?? {}) as { steps?: Step[] }).steps ?? [];
+  return ((step.for_each ?? step.repeat ?? step.rounds ?? {}) as { steps?: Step[] }).steps ?? [];
 }
+
+/** What a loop's box, a pass through it, and its way back are called. */
+const LOOP_WORDS: Record<string, [string, string, string]> = {
+  for_each: ["for each", "each", "next item"],
+  repeat: ["repeat until good", "try", "until good"],
+  rounds: ["rounds of changes", "round", "a change asked"],
+};
 
 function measureList(steps: Step[]): Part {
   if (steps.length === 0) return { width: EMPTY_W, height: SMALL };
@@ -201,9 +215,9 @@ class Builder {
       const width = Math.max(NODE_W, inner.width + PAD * 2);
       const boxTop = y + NODE_H + GAP_Y / 2;
       const boxHeight = PAD + LOOP_NAMED + inner.height + GAP_Y + SMALL + PAD;
-      const repeats = kind === "repeat";
-      this.node({ id: `box:${keyOf(at)}`, kind: "loop-box", x: cx - width / 2, y: boxTop, width, height: boxHeight, label: repeats ? "repeat until good" : "for each" });
-      const end = this.list(steps, [...base, "steps"], cx, boxTop + PAD + LOOP_NAMED, id, repeats ? "try" : "each");
+      const [box, pass, back] = LOOP_WORDS[kind] ?? ["for each", "each", "next item"];
+      this.node({ id: `box:${keyOf(at)}`, kind: "loop-box", x: cx - width / 2, y: boxTop, width, height: boxHeight, label: box });
+      const end = this.list(steps, [...base, "steps"], cx, boxTop + PAD + LOOP_NAMED, id, pass);
       const again = this.node({
         id: `join:${keyOf(at)}`,
         kind: "join",
@@ -213,7 +227,7 @@ class Builder {
         height: SMALL,
       });
       this.edge(end, again, { list: [...base, "steps"], index: steps.length });
-      this.edge(again, id, undefined, repeats ? "until good" : "next item", true, width / 2 + AROUND);
+      this.edge(again, id, undefined, back, true, width / 2 + AROUND);
       return again;
     }
     return id;
@@ -239,13 +253,27 @@ export function readingOrder(steps: Step[], list: ListPath = []): StepPath[] {
 export function layout(definition: Definition): Laid {
   const steps = definition.steps ?? [];
   const main = measureList(steps);
-  const width = Math.max(NODE_W, main.width);
+  const triggers = triggersOf(definition);
+  // Several triggers stand side by side over the steps, each joined to them: a run starts from one.
+  const row = triggers.length * NODE_W + (triggers.length - 1) * GAP_X;
+  const width = Math.max(NODE_W, main.width, row);
   const cx = width / 2;
   const b = new Builder();
-  b.node({ id: "trigger", kind: "trigger", x: cx - NODE_W / 2, y: 0, width: NODE_W, height: NODE_H });
-  const top = NODE_H + GAP_Y;
-  let last = "trigger";
-  if (steps.length > 0) last = b.list(steps, [], cx, top, "trigger");
+  let first = "trigger";
+  let top = NODE_H + GAP_Y;
+  if (triggers.length === 1) b.node({ id: "trigger", kind: "trigger", x: cx - NODE_W / 2, y: 0, width: NODE_W, height: NODE_H, index: 0 });
+  else {
+    first = "join:triggers";
+    b.node({ id: first, kind: "join", x: cx - SMALL / 2, y: NODE_H + GAP_Y, width: SMALL, height: SMALL });
+    triggers.forEach((t, index) => {
+      const id = `trigger:${index}`;
+      b.node({ id, kind: "trigger", x: cx - row / 2 + index * (NODE_W + GAP_X), y: 0, width: NODE_W, height: NODE_H, label: t.name, index });
+      b.edge(id, first);
+    });
+    top += SMALL + GAP_Y;
+  }
+  let last = first;
+  if (steps.length > 0) last = b.list(steps, [], cx, top, first);
   const endY = steps.length > 0 ? top + main.height + GAP_Y : top;
   b.node({ id: "end", kind: "end", x: cx - 36, y: endY, width: 72, height: 24 });
   b.edge(last, "end", { list: [], index: steps.length });

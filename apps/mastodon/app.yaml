@@ -1,0 +1,305 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Mastodon: written by hand from Mastodon's documentation (https://github.com/mastodon/documentation, content/en, at
+# 1fc0e56c of 2026-12-02, shown at https://docs.joinmastodon.org), read 2026-12-13: the pages "statuses API methods"
+# (POST /api/v1/statuses with its Idempotency-Key header, kept an hour, and scheduled_at; DELETE
+# /api/v1/statuses/:id; POST /api/v1/statuses/:id/reblog and /favourite), "media API methods" (POST /api/v2/media,
+# answered 200 when processed and 202 with a null url while it is; GET /api/v1/media/:id, 206 while processing),
+# "timelines API methods" (GET /api/v1/timelines/home), "accounts API methods" (GET
+# /api/v1/accounts/verify_credentials and /api/v1/accounts/:id/statuses), "search API methods" (GET /api/v2/search), "notifications API methods" (GET
+# /api/v1/notifications, types[]), "OAuth API methods" (GET /oauth/authorize, POST /oauth/token; PKCE from 4.3.0),
+# "OAuth Scopes" (granular scopes), "OAuth Tokens" (tokens do not expire), "Guidelines and best practices" (paging by
+# max_id, since_id and min_id, and the Link header; ids are opaque text; answers newest first), "Getting started with
+# the API" (query, form and JSON bodies understood alike), "Rate limits" (300 requests in 5 minutes an account; POST
+# /api/v1/media and deletes 30 times in 30 minutes) and the entities Status, MediaAttachment, Notification and Error
+# ({error, error_description}). The names on an account's settings pages (Preferences, Development, New
+# application, Client key, Client secret, Your access token) are those of Mastodon's own interface
+# (https://github.com/mastodon/mastodon, config/navigation.rb, config/locales/en.yml and doorkeeper.en.yml, read
+# 2026-12-13). Any Mastodon server: its address is the credential's. Labels and descriptions are written for
+# OpenDuct.
+format: 2
+app: mastodon
+name: Mastodon
+category: social
+description: "Posts on any Mastodon server: written as yourself (with pictures or a video, a content warning, a visibility, a reply) or scheduled, deleted, boosted and favourited; your home timeline, an account's posts, your notifications and a search read; and a run for each new mention or notification."
+docs: https://docs.joinmastodon.org/methods/statuses/
+base_url_field: server
+sign_in:
+  - id: mastodon
+    label: An access token
+    fields:
+      - { name: server, label: "Your server's address, such as https://mastodon.social" }
+      - { name: token, label: "Your access token (Preferences → Development → your application)", secret: true }
+    headers: { Authorization: "Bearer {{ credential.token }}" }
+  - id: mastodon_oauth
+    label: Connect at your server
+    fields:
+      - { name: server, label: "Your server's address, such as https://mastodon.social" }
+      - { name: client_id, label: "Client key (Preferences → Development → your application)" }
+      - { name: client_secret, label: Client secret, secret: true }
+    oauth2:
+      authorize: "{{ credential.server }}/oauth/authorize"
+      token: "{{ credential.server }}/oauth/token"
+      scopes: [read:accounts, read:notifications, read:search, read:statuses, write:favourites, write:media, write:statuses]
+    headers: { Authorization: "Bearer {{ credential.access_token }}" }
+# Mastodon says what was wrong as {"error": "..."}; a refused sign-in adds error_description.
+error: >-
+  status >= 400 && type(value) == map && has(value.error) && type(value.error) == string
+  ? (has(value.error_description) && type(value.error_description) == string ? value.error_description : value.error)
+  : null
+check: get_my_account
+default_action: post
+actions:
+  post:
+    label: Post
+    description: >-
+      A post (a status) as yourself: its text, pictures or a video uploaded before (Upload a picture or video), who
+      sees it (public, unlisted, private for followers only, or direct for those mentioned), a content warning shown
+      before it, a reply to a post. Each try of the step carries the same Idempotency-Key, which Mastodon keeps for an
+      hour, so a step tried again posts once.
+    write: true
+    method: POST
+    path: /api/v1/statuses
+    inputs:
+      - { name: text, label: "What it says (may be empty when it has pictures or a video)" }
+      - { name: media_ids, label: "Pictures or a video: their ids from Upload a picture or video, separated by commas" }
+      - { name: visibility, label: "Who sees it: public, unlisted, private (followers only) or direct (your account's default when empty)" }
+      - { name: content_warning, label: "A content warning, shown before the post" }
+      - { name: sensitive, label: "Its pictures or video marked sensitive", kind: boolean }
+      - { name: reply_to_id, label: "A reply to this post (its id)" }
+      - { name: language, label: "Its language, such as en or de" }
+    send:
+      status: "{{ input.text }}"
+      media_ids: '{{ If(IsBlank(input.media_ids), Blank(), ForAll(Split(input.media_ids, ",") As m, TrimEnds(m))) }}'
+      visibility: "{{ input.visibility }}"
+      spoiler_text: "{{ input.content_warning }}"
+      sensitive: "{{ If(input.sensitive = true, true, Blank()) }}"
+      in_reply_to_id: "{{ input.reply_to_id }}"
+      language: "{{ input.language }}"
+    result: &status >-
+      {'id': value.id, 'url': has(value.url) ? value.url : null, 'created_at': value.created_at,
+       'content': has(value.content) ? value.content : '', 'visibility': has(value.visibility) ? value.visibility : '',
+       'content_warning': has(value.spoiler_text) ? value.spoiler_text : '',
+       'reply_to_id': has(value.in_reply_to_id) ? value.in_reply_to_id : null,
+       'account': has(value.account) && type(value.account) == map && has(value.account.acct) ? value.account.acct : '',
+       'replies': has(value.replies_count) ? value.replies_count : 0,
+       'boosts': has(value.reblogs_count) ? value.reblogs_count : 0,
+       'favourites': has(value.favourites_count) ? value.favourites_count : 0,
+       'boost_of': has(value.reblog) && type(value.reblog) == map ? value.reblog.id : null}
+    output: &status_out { id: text, url: text, created_at: text, content: text, visibility: text, content_warning: text, reply_to_id: text, account: text, replies: number, boosts: number, favourites: number, boost_of: text }
+  schedule_post:
+    label: Schedule a post
+    description: >-
+      A post written now and published by your server at a time at least 5 minutes ahead: its text, pictures or a
+      video uploaded before, who sees it, a content warning, a language. Gives the scheduled post's id and time.
+    write: true
+    method: POST
+    path: /api/v1/statuses
+    inputs:
+      - { name: at, label: "When it is published, such as 2026-12-20T15:00:00Z (at least 5 minutes ahead)", required: true }
+      - { name: text, label: "What it says (may be empty when it has pictures or a video)" }
+      - { name: media_ids, label: "Pictures or a video: their ids from Upload a picture or video, separated by commas" }
+      - { name: visibility, label: "Who sees it: public, unlisted, private (followers only) or direct" }
+      - { name: content_warning, label: "A content warning, shown before the post" }
+      - { name: language, label: "Its language, such as en or de" }
+    send:
+      status: "{{ input.text }}"
+      media_ids: '{{ If(IsBlank(input.media_ids), Blank(), ForAll(Split(input.media_ids, ",") As m, TrimEnds(m))) }}'
+      visibility: "{{ input.visibility }}"
+      spoiler_text: "{{ input.content_warning }}"
+      language: "{{ input.language }}"
+      scheduled_at: "{{ input.at }}"
+    result: "{'id': value.id, 'scheduled_at': value.scheduled_at}"
+    output: { id: text, scheduled_at: text }
+  upload_media:
+    label: Upload a picture or video
+    description: >-
+      A run's picture, video or sound uploaded to your server, with a description for those who cannot see it, and
+      waited on until the server has processed it (every 5 seconds, up to 5 minutes): its id is then given to Post.
+    write: true
+    method: POST
+    path: /api/v2/media
+    body: multipart
+    inputs:
+      - { name: file, label: "The picture, video or sound (a run's file, from an earlier step)", required: true, kind: record }
+      - { name: description, label: "What it shows, for those who cannot see it" }
+      - { name: focus, label: "Its focal point: two numbers from -1.0 to 1.0, x,y, such as -0.42,0.69" }
+    send:
+      file: "{{ input.file }}"
+      description: "{{ input.description }}"
+      focus: "{{ input.focus }}"
+    then:
+      - method: GET
+        path: "/api/v1/media/{{ input.previous.id }}"
+        # 206 while the server is still processing it; then the attachment, with its url.
+        result: "status == 206 || type(value) != map ? {'url': null} : value"
+        until: "has(value.url) && value.url != null"
+        every: 5
+        tries: 60
+    result: "{'id': value.id, 'type': value.type, 'url': value.url, 'preview_url': has(value.preview_url) ? value.preview_url : null, 'description': has(value.description) ? value.description : null}"
+    output: { id: text, type: text, url: text, preview_url: text, description: text }
+  delete_post:
+    label: Delete a post
+    description: "One of your own posts, by its id; its pictures or video deleted at once if asked (kept about a day otherwise, to post again). Mastodon allows 30 deletes in 30 minutes."
+    write: true
+    method: DELETE
+    path: "/api/v1/statuses/{{ input.id }}"
+    query: { delete_media: '{{ If(input.delete_media = true, "true", Blank()) }}' }
+    inputs:
+      - { name: id, label: "The post's id", required: true }
+      - { name: delete_media, label: "Delete its pictures or video at once", kind: boolean }
+    result: "{'deleted': true, 'id': value.id}"
+    output: { deleted: boolean, id: text }
+  boost:
+    label: Boost a post
+    description: "A post shared on your profile (a boost), seen by all or by your followers only. Gives the boost's own id and the post's."
+    write: true
+    method: POST
+    path: "/api/v1/statuses/{{ input.id }}/reblog"
+    inputs:
+      - { name: id, label: "The post's id", required: true }
+      - { name: visibility, label: "Who sees the boost: public (the default), unlisted or private" }
+    send: { visibility: "{{ input.visibility }}" }
+    result: *status
+    output: *status_out
+  favourite:
+    label: Favourite a post
+    description: "A post marked as a favourite, by its id. A post already favourited stays so."
+    write: true
+    method: POST
+    path: "/api/v1/statuses/{{ input.id }}/favourite"
+    inputs:
+      - { name: id, label: "The post's id", required: true }
+    body: none
+    result: "{'id': value.id, 'favourited': has(value.favourited) ? value.favourited : true, 'favourites': has(value.favourites_count) ? value.favourites_count : 0}"
+    output: { id: text, favourited: boolean, favourites: number }
+  get_my_account:
+    label: Get your account
+    description: "The account the credential signs in as: its id, name, handle, followers, follows and posts."
+    method: GET
+    path: /api/v1/accounts/verify_credentials
+    result: "{'id': value.id, 'username': value.username, 'acct': value.acct, 'display_name': has(value.display_name) ? value.display_name : '', 'url': has(value.url) ? value.url : null, 'followers': has(value.followers_count) ? value.followers_count : 0, 'following': has(value.following_count) ? value.following_count : 0, 'posts': has(value.statuses_count) ? value.statuses_count : 0}"
+    output: { id: text, username: text, acct: text, display_name: text, url: text, followers: number, following: number, posts: number }
+  home_timeline:
+    label: List your home timeline
+    description: "Posts from the accounts and hashtags you follow, newest first (up to 40 a page, as many pages as asked): each with its text (HTML), link, who wrote it, its counts, and the post it boosts."
+    method: GET
+    path: /api/v1/timelines/home
+    query:
+      limit: '{{ If(IsBlank(input.limit), "40", Text(Min(40, Value(input.limit)))) }}'
+      exclude_replies: '{{ If(input.exclude_replies = true, "true", Blank()) }}'
+      exclude_reblogs: '{{ If(input.exclude_boosts = true, "true", Blank()) }}'
+    inputs:
+      - { name: limit, label: "How many a page (40 when empty; up to 40)", kind: number }
+      - { name: exclude_replies, label: Leave out replies, kind: boolean }
+      - { name: exclude_boosts, label: Leave out boosts, kind: boolean }
+    items: &statuses >-
+      value.map(s, {'id': s.id, 'url': has(s.url) ? s.url : null, 'created_at': s.created_at,
+        'content': has(s.content) ? s.content : '', 'visibility': has(s.visibility) ? s.visibility : '',
+        'content_warning': has(s.spoiler_text) ? s.spoiler_text : '',
+        'reply_to_id': has(s.in_reply_to_id) ? s.in_reply_to_id : null,
+        'account': has(s.account) && type(s.account) == map && has(s.account.acct) ? s.account.acct : '',
+        'replies': has(s.replies_count) ? s.replies_count : 0, 'boosts': has(s.reblogs_count) ? s.reblogs_count : 0,
+        'favourites': has(s.favourites_count) ? s.favourites_count : 0,
+        'boost_of': has(s.reblog) && type(s.reblog) == map ? s.reblog.id : null})
+    # The Link header's next page, asked of the credential's server: its max_id.
+    next: &older "has(links.next) && links.next.contains('max_id=') ? {'max_id': links.next.split('max_id=')[1].split('&')[0]} : null"
+    max_pages: 5
+    output: *status_out
+  account_posts:
+    label: List an account's posts
+    description: "An account's posts by its id (Get your account gives yours), newest first (up to 40 a page): replies, boosts or posts without pictures left out if asked, or those with a hashtag only."
+    method: GET
+    path: "/api/v1/accounts/{{ input.account_id }}/statuses"
+    query:
+      limit: '{{ If(IsBlank(input.limit), "40", Text(Min(40, Value(input.limit)))) }}'
+      only_media: '{{ If(input.only_media = true, "true", Blank()) }}'
+      exclude_replies: '{{ If(input.exclude_replies = true, "true", Blank()) }}'
+      exclude_reblogs: '{{ If(input.exclude_boosts = true, "true", Blank()) }}'
+      tagged: "{{ input.hashtag }}"
+    inputs:
+      - { name: account_id, label: "The account's id", required: true }
+      - { name: limit, label: "How many a page (40 when empty; up to 40)", kind: number }
+      - { name: only_media, label: Only posts with pictures or a video, kind: boolean }
+      - { name: exclude_replies, label: Leave out replies, kind: boolean }
+      - { name: exclude_boosts, label: Leave out boosts, kind: boolean }
+      - { name: hashtag, label: "Only posts with this hashtag (without #)" }
+    items: *statuses
+    next: *older
+    max_pages: 5
+    output: *status_out
+  search:
+    label: Search
+    description: "Accounts, posts and hashtags matching words (posts only where the server has full-text search), or a post or account by its address; of one kind if asked, up to 40 of each."
+    method: GET
+    path: /api/v2/search
+    query:
+      q: "{{ input.query }}"
+      type: "{{ input.type }}"
+      resolve: '{{ If(input.resolve = true, "true", Blank()) }}'
+      limit: '{{ If(IsBlank(input.limit), Blank(), Text(Min(40, Value(input.limit)))) }}'
+    inputs:
+      - { name: query, label: "What to search for: words, a hashtag, an account (name@server) or an address", required: true }
+      - { name: type, label: "Only one kind: accounts, statuses or hashtags" }
+      - { name: resolve, label: "Look up an account or post on another server when it is not known here", kind: boolean }
+      - { name: limit, label: "How many of each (20 when empty; up to 40)", kind: number }
+    result: >-
+      {'accounts': value.accounts.map(a, {'id': a.id, 'acct': a.acct, 'display_name': has(a.display_name) ? a.display_name : '', 'url': has(a.url) ? a.url : null}),
+       'posts': value.statuses.map(s, {'id': s.id, 'url': has(s.url) ? s.url : null, 'created_at': s.created_at, 'content': has(s.content) ? s.content : '',
+         'account': has(s.account) && type(s.account) == map && has(s.account.acct) ? s.account.acct : ''}),
+       'hashtags': value.hashtags.map(h, h.name)}
+    output: { accounts: list, posts: list, hashtags: list }
+  list_notifications:
+    label: List your notifications
+    description: "Your notifications, newest first (up to 80 a page): mentions, boosts, favourites, follows and more, of the kinds asked; each with who, when, and the post it is about."
+    method: GET
+    path: /api/v1/notifications
+    query:
+      limit: '{{ If(IsBlank(input.limit), "80", Text(Min(80, Value(input.limit)))) }}'
+      "types[]": '{{ If(IsBlank(input.types), Blank(), ForAll(Split(input.types, ",") As t, TrimEnds(t))) }}'
+    inputs:
+      - { name: types, label: "Only these kinds, separated by commas: mention, status, reblog, follow, follow_request, favourite, poll, update" }
+      - { name: limit, label: "How many a page (80 when empty; up to 80)", kind: number }
+    items: &notifications >-
+      value.map(n, {'id': n.id, 'type': n.type, 'created_at': n.created_at,
+        'account': has(n.account) && type(n.account) == map ? n.account.acct : '',
+        'post_id': has(n.status) && type(n.status) == map ? n.status.id : null,
+        'post_url': has(n.status) && type(n.status) == map && has(n.status.url) ? n.status.url : null,
+        'content': has(n.status) && type(n.status) == map && has(n.status.content) ? n.status.content : '',
+        'visibility': has(n.status) && type(n.status) == map && has(n.status.visibility) ? n.status.visibility : ''})
+    next: *older
+    max_pages: 3
+    output: &notification_out { id: text, type: text, created_at: text, account: text, post_id: text, post_url: text, content: text, visibility: text }
+triggers:
+  new_mention:
+    label: A new mention
+    description: "Each new post that mentions you - a reply among them - asked every 5 minutes, with who wrote it, its text (HTML) and its id, to reply to."
+    poll:
+      method: GET
+      path: /api/v1/notifications
+      query:
+        "types[]": mention
+        limit: "80"
+        since_id: "{{ input.cursor }}"
+      items: *notifications
+      id: item.id
+      newest_first: true
+      cursor: "size(items) > 0 ? items[size(items) - 1].id : null"
+      every: 5m
+  new_notification:
+    label: A new notification
+    description: "Each new notification of the kinds given - a mention, a boost, a favourite, a follow - asked every 5 minutes, with who, when and the post it is about."
+    inputs:
+      - { name: types, label: "Which kinds, separated by commas: mention, status, reblog, follow, follow_request, favourite, poll, update (all when empty)" }
+    poll:
+      method: GET
+      path: /api/v1/notifications
+      query:
+        "types[]": '{{ If(IsBlank(input.types), Blank(), ForAll(Split(input.types, ",") As t, TrimEnds(t))) }}'
+        limit: "80"
+        since_id: "{{ input.cursor }}"
+      items: *notifications
+      id: item.id
+      newest_first: true
+      cursor: "size(items) > 0 ? items[size(items) - 1].id : null"
+      every: 5m

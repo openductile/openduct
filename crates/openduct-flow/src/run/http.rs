@@ -23,16 +23,28 @@ use crate::model::{Body, Http};
 pub(crate) const IDEMPOTENCY_KEY: &str = "Idempotency-Key";
 
 /// `key` added to a request that changes something (a POST or a PATCH; the others are the same done twice), unless
-/// it names one of its own.
-pub(crate) fn with_key(request: &mut HttpRequest, key: &str) {
-    let changes = matches!(request.method.as_str(), "POST" | "PATCH");
+/// it names one of its own: in `header`, the one its service takes a key in, else `Idempotency-Key`.
+pub(crate) fn with_key(request: &mut HttpRequest, key: &str, header: Option<&str>) {
+    let header = header.unwrap_or(IDEMPOTENCY_KEY);
+    let changes = ["POST", "PATCH"]
+        .iter()
+        .any(|m| m.eq_ignore_ascii_case(&request.method));
     let named = request
         .headers
         .iter()
-        .any(|(n, _)| n.eq_ignore_ascii_case(IDEMPOTENCY_KEY));
+        .any(|(n, _)| n.eq_ignore_ascii_case(header));
     if changes && !named {
-        request.headers.push((IDEMPOTENCY_KEY.to_owned(), key.to_owned()));
+        request.headers.push((header.to_owned(), key.to_owned()));
     }
+}
+
+/// The app whose credential a step names, when its service honours a key on every request: its header.
+pub(super) fn key_header_of(credential: &crate::apps::Credential) -> Option<&'static str> {
+    let (app, _) = crate::app_files::by_credential(&credential.kind)?;
+    app.idempotency
+        .as_ref()
+        .filter(|k| k.covers_all())
+        .map(|k| k.header.as_str())
 }
 
 impl Run<'_> {
@@ -100,9 +112,14 @@ impl Run<'_> {
         if let Some(pages) = &http.pages {
             return self.pages(name, http, pages, built, env).await;
         }
-        // The same key each time this step of this run is tried: a service that takes one does a repeat once.
+        // The same key each time this step of this run is tried: a service that takes one does a repeat once. An
+        // app's credential: in the header its service takes it in.
         if let Some(key) = self.key_for(name) {
-            with_key(&mut built, &key);
+            let app = http
+                .credential
+                .as_ref()
+                .and_then(|c| self.effects.credential(c).ok());
+            with_key(&mut built, &key, app.as_ref().and_then(key_header_of));
         }
         self.pace(name, http).await;
         let answer = self.signed_send(http, built, env).await?;

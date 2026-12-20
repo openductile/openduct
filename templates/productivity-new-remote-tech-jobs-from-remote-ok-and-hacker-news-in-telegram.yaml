@@ -1,0 +1,268 @@
+format: 2
+name: New remote tech jobs from Remote OK and Hacker News, in Telegram
+description: >-
+  Every hour the newest jobs on Remote OK (read through its public API) and this month's "Ask HN: Who is hiring?"
+  thread on Hacker News (each post in it is a job) are read and checked against your words - a language, a role, a
+  tool - and the words you never want; a job that states a yearly salary in US dollars below your minimum is left
+  out. Only the jobs not sent before come to your Telegram chat (or a Slack channel): each one's title, company or
+  first line, place and salary where given, and its link. A source that cannot be read that hour is named at the end
+  of the message and the other one is still read; when neither can be read, the run fails and says why. Settings
+  left empty stop the run at once, saying which. Remote OK asks that its jobs are shown with their link and its name,
+  as each message does. Needs: a Telegram bot credential called telegram - or, with a Slack channel set, a Slack
+  credential called slack. Remote OK and Hacker News need none.
+category: Productivity
+trigger:
+  schedule: { every: 1h }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: "2026-12-11T13:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own.
+      # A job is sent when its title or text has any of these words (capitals and accents do not matter).
+      keywords: '{{ ["rust", "golang", "data engineer"] }}'
+      # A job with any of these words is left out.
+      leave_out: '{{ ["US only", "security clearance"] }}'
+      # Yearly, in US dollars: a job whose salary in dollars tops out below this is left out; 0 for any.
+      min_salary_usd: "{{ 100000 }}"
+      # true leaves out the jobs that state no salary in dollars too (many state none, some another currency).
+      salary_stated_only: "{{ false }}"
+      # Where to look: true to read it, false to leave it out.
+      remote_ok: "{{ true }}"
+      hacker_news: "{{ true }}"
+      # On Hacker News, only the posts whose first line says REMOTE.
+      hacker_news_remote_only: "{{ true }}"
+      # Where the jobs go: a Telegram chat (its id, or @channelname) - or, when a Slack channel is given, that channel.
+      telegram_chat: '{{ "@your_job_alerts" }}'
+      slack_channel: '{{ "" }}'
+  - name: check
+    javascript: |
+      // What the settings still need, in plain words; nothing when all is there.
+      const s = steps.settings;
+      const words = (v) => (Array.isArray(v) ? v : [v]).map((w) => String(w ?? "").trim()).filter(Boolean);
+      const missing = [];
+      if (!words(s.keywords).length) missing.push("keywords (at least one word to look for)");
+      if (s.remote_ok !== true && s.hacker_news !== true) missing.push("remote_ok or hacker_news (at least one set to true)");
+      if (typeof s.min_salary_usd !== "number" || s.min_salary_usd < 0) missing.push("min_salary_usd (a number; 0 for any)");
+      if (!words(s.telegram_chat).length && !words(s.slack_channel).length) missing.push("telegram_chat or slack_channel (where the jobs go)");
+      return { missing: missing.join("; ") };
+  - name: settings_filled_in
+    if:
+      when: "{{ Not(IsBlank(steps.check.missing)) }}"
+      then:
+        - name: settings_missing
+          stop: { error: '{{ "Fill in the settings step first: " & steps.check.missing }}' }
+  - name: remote_ok_on
+    if:
+      when: "{{ steps.settings.remote_ok }}"
+      then:
+        # The newest jobs, from Remote OK's public API: one request an hour.
+        - name: remote_ok
+          http:
+            url: https://remoteok.com/api
+            timeout: 30s
+            # What a test run is given in its place: made-up jobs in the API's shape.
+            sample:
+              - { legal: "API Terms of Service: please link back to the URL on Remote OK and mention Remote OK as a source." }
+              - { id: "900001", epoch: 1796990400, date: "2026-12-11T12:00:00+00:00", company: "Harbour Lane Software (a made-up example)", position: "Senior Rust Engineer", tags: [rust, backend], location: "Worldwide", salary_min: 120000, salary_max: 150000, description: "<p>Build our sync engine in Rust.</p>", url: "https://jobs.example/remote-jobs/900001" }
+              - { id: "900002", epoch: 1796986800, date: "2026-12-11T11:00:00+00:00", company: "Maple Row Data (a made-up example)", position: "Data Engineer", tags: [python, sql], location: "Europe", salary_min: 0, salary_max: 0, description: "<p>Pipelines in Python and SQL.</p>", url: "https://jobs.example/remote-jobs/900002" }
+              - { id: "900003", epoch: 1796983200, date: "2026-12-11T10:00:00+00:00", company: "Quay Street Apps (a made-up example)", position: "Go Developer", tags: [golang], location: "US Only", salary_min: 0, salary_max: 0, description: "<p>APIs in Go.</p>", url: "https://jobs.example/remote-jobs/900003" }
+          retry: { attempts: 2, wait: 30s }
+          on_error: continue
+  - name: hacker_news_on
+    if:
+      when: "{{ steps.settings.hacker_news }}"
+      then:
+        # The newest "Who is hiring?" thread: the account whoishiring opens one each month.
+        - name: hn_threads
+          hacker_news:
+            action: search
+            query: "Ask HN: Who is hiring"
+            tags: "story,author_whoishiring"
+            newest_first: true
+            hits_per_page: 5
+          retry: { attempts: 2, wait: 30s }
+          on_error: continue
+        - name: hn_thread
+          javascript: |
+            // The newest of them that is the hiring thread (the same account opens other threads too).
+            const hits = Array.isArray(steps.hn_threads) ? steps.hn_threads : [];
+            const t = hits.find((h) => /^Ask HN: Who is hiring\?/i.test(String(h.title || "")));
+            return { id: t ? String(t.objectID) : "", title: t ? String(t.title) : "" };
+        - name: hn_found
+          if:
+            when: "{{ Not(IsBlank(steps.hn_thread.id)) }}"
+            then:
+              # The thread with its posts: each post at its top level is one job.
+              - name: hn_posts
+                hacker_news: { action: get_story_with_comments, id: "{{ steps.hn_thread.id }}" }
+                retry: { attempts: 2, wait: 30s }
+                on_error: continue
+  - name: jobs
+    javascript: |
+      // Every job read, in one shape, kept when it has one of the words, none of the words left out, and a salary that
+      // is high enough or not stated; the newest first. And which source could not be read.
+      const s = steps.settings;
+      const list = (v) => (Array.isArray(v) ? v : [v]).map((w) => String(w ?? "").trim()).filter(Boolean);
+      const fold = (t) => String(t ?? "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+      const escape = (t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const has = (text, word) => new RegExp("(^|[^a-z0-9])" + escape(fold(word)) + "($|[^a-z0-9])").test(text);
+      const keywords = list(s.keywords);
+      const leaveOut = list(s.leave_out);
+      const plain = (html) => String(html ?? "")
+        .replace(/<p>|<br\s*\/?>|<\/p>|<\/li>/gi, "\n").replace(/<[^>]+>/g, " ")
+        .replace(/&#x2F;/g, "/").replace(/&#x27;|&#39;/g, "'").replace(/&quot;/g, "\"")
+        .replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&nbsp;/g, " ").replace(/&amp;/g, "&");
+      const money = (n) => "$" + String(Math.round(n)).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+      // The highest yearly amount in US dollars a text states: $150k, $150,000, USD 150-180k, $75/hour (2,080 hours).
+      const dollars = (text) => {
+        let top = 0;
+        const amount = /(?:\$|USD\s?)\s?(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)\s*([kK])?(?:\s*(?:-|–|to)\s*\$?(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)\s*([kK])?)?(\s*(?:\/|per\s*)\s*(?:h|hr|hour)\b)?/g;
+        for (const m of String(text).matchAll(amount)) {
+          const k = Boolean(m[2] || m[4]);
+          for (const n of [m[1], m[3]]) {
+            if (!n) continue;
+            let v = Number(n.replace(/,/g, ""));
+            if (k && v < 1000) v *= 1000;
+            if (m[5]) v *= 2080;
+            if (v >= 10000 && v <= 2000000 && v > top) top = v;
+          }
+        }
+        return top;
+      };
+      // Why a source could not be read, in a few words: "answered 503", "timed out".
+      const short = (e) => {
+        const said = String(e || "").replace(/<[^>]*>?/g, " ").replace(/\s+/g, " ").trim();
+        const status = said.match(/answered \d{3}/);
+        return status ? status[0] : said.slice(0, 120);
+      };
+      const failed = [];
+      const read = [];
+      const found = [];
+      if (s.remote_ok === true) {
+        const r = steps.remote_ok;
+        const body = r && Array.isArray(r.body) ? r.body : null;
+        if (!body) {
+          failed.push("Remote OK (" + short((r && r.error) || "no list of jobs in its answer") + ")");
+        } else {
+          read.push("Remote OK");
+          for (const j of body) {
+            if (!j || !j.id || !j.position) continue;
+            const top = Math.max(Number(j.salary_max) || 0, Number(j.salary_min) || 0);
+            const low = Number(j.salary_min) || 0;
+            const pay = top ? (low && low !== top ? money(low) + "-" + money(top) : money(top)) : "";
+            found.push({
+              key: "remoteok:" + j.id,
+              source: "Remote OK",
+              title: String(j.position).trim() + " - " + String(j.company || "").trim(),
+              detail: ["Remote OK", String(j.location || "").trim(), pay].filter(Boolean).join(" · "),
+              link: String(j.url || "https://remoteok.com/remote-jobs/" + j.id),
+              // Its tags are left out: many jobs carry a long list of them that says little about the job.
+              text: [j.position, j.company, j.location, plain(j.description)].join("\n"),
+              usd: top,
+              at: Number(j.epoch) ? new Date(Number(j.epoch) * 1000).toISOString() : String(j.date || ""),
+            });
+          }
+        }
+      }
+      if (s.hacker_news === true) {
+        const posts = steps.hn_posts;
+        if (!steps.hn_thread || !steps.hn_thread.id) {
+          const why = steps.hn_threads && steps.hn_threads.error ? steps.hn_threads.error : "no Who is hiring thread found";
+          failed.push("Hacker News (" + short(why) + ")");
+        } else if (!posts || !Array.isArray(posts.children)) {
+          failed.push("Hacker News (" + short((posts && posts.error) || "the thread could not be read") + ")");
+        } else {
+          read.push("Hacker News");
+          for (const c of posts.children) {
+            if (!c || !c.id || !c.text) continue;
+            const text = plain(c.text).trim();
+            const first = (text.split("\n").map((l) => l.replace(/\s+/g, " ").trim()).find(Boolean) || "");
+            // A post offering oneself for work, now and then put in this thread, is not a job.
+            if (/^seeking work\b/i.test(first)) continue;
+            if (s.hacker_news_remote_only === true && !/\bremote\b/i.test(first)) continue;
+            const usd = dollars(text);
+            found.push({
+              key: "hn:" + c.id,
+              source: "Hacker News",
+              title: first.length > 200 ? first.slice(0, 197) + "..." : first,
+              detail: ["Hacker News", usd ? "up to " + money(usd) + " a year" : ""].filter(Boolean).join(" · "),
+              link: "https://news.ycombinator.com/item?id=" + c.id,
+              text: text,
+              usd: usd,
+              at: String(c.created_at || ""),
+            });
+          }
+        }
+      }
+      const kept = found.filter((j) => {
+        const t = fold(j.text);
+        if (!keywords.some((w) => has(t, w))) return false;
+        if (leaveOut.some((w) => has(t, w))) return false;
+        if (!j.usd) return s.salary_stated_only !== true;
+        return j.usd >= s.min_salary_usd;
+      });
+      kept.sort((a, b) => (a.at < b.at ? 1 : a.at > b.at ? -1 : 0));
+      console.log(kept.length + " of " + found.length + " jobs match; read: " + (read.join(", ") || "none"));
+      return {
+        jobs: kept.map(({ text, ...j }) => j),
+        failed: failed.join("; "),
+        none_read: read.length === 0,
+      };
+  - name: all_sources_failed
+    if:
+      when: "{{ steps.jobs.none_read }}"
+      then:
+        - name: nothing_read
+          stop: { error: '{{ "No source could be read this time: " & steps.jobs.failed }}' }
+  # Each job once: one sent on an earlier run is passed over.
+  - name: fresh
+    only_new:
+      items: "{{ steps.jobs.jobs }}"
+      key: "{{ item.key }}"
+      remember: 5000
+      # forget_after: 30d - here once only_new has it, so a job is forgotten a month after it was sent.
+  - name: any_new
+    where: "{{ CountRows(steps.fresh) > 0 }}"
+  - name: message
+    javascript: |
+      // One short entry a job, in messages of at most 3,500 characters (Telegram takes 4,096).
+      const jobs = steps.fresh || [];
+      const words = (Array.isArray(steps.settings.keywords) ? steps.settings.keywords : [steps.settings.keywords]).join(", ");
+      const entries = jobs.map((j) => [j.title, j.detail, j.link].filter(Boolean).join("\n"));
+      const head = jobs.length + (jobs.length === 1 ? " new job" : " new jobs") + " for " + words;
+      const foot = (steps.jobs.failed ? "Not read this time: " + steps.jobs.failed + "\n" : "") +
+        "From Remote OK (remoteok.com) and Hacker News (news.ycombinator.com).";
+      const parts = [];
+      let part = head;
+      for (const e of entries) {
+        if (part.length + e.length + 2 > 3500) { parts.push(part); part = ""; }
+        part = part ? part + "\n\n" + e : e;
+      }
+      part = part + "\n\n" + foot;
+      parts.push(part);
+      return { parts };
+  - name: deliver
+    for_each:
+      items: "{{ steps.message.parts }}"
+      steps:
+        - name: where_to
+          if:
+            when: "{{ Not(IsBlank(steps.settings.slack_channel)) }}"
+            then:
+              - name: to_slack
+                slack:
+                  action: send
+                  credential: slack
+                  channel: "{{ steps.settings.slack_channel }}"
+                  text: "{{ item }}"
+                retry: { attempts: 3, wait: 15s }
+            else:
+              - name: to_telegram
+                telegram:
+                  action: send
+                  credential: telegram
+                  chat_id: "{{ steps.settings.telegram_chat }}"
+                  text: "{{ item }}"
+                retry: { attempts: 3, wait: 15s }

@@ -1,0 +1,140 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+#
+# OCR.space: written by hand from its API page, https://ocr.space/OCRAPI (read 2026-12-13): POST /parse/image with
+# the key in an apikey header, and the file as a form's part (multipart/form-data) or its address in a form; the
+# answer's ParsedResults (one for a picture, one for each page of a PDF), exit codes and error words. The PRO plans'
+# own addresses come in their welcome e-mail (https://ocr.space/faq, read 2026-12-13), so a PRO key's credential
+# holds its server.
+format: 2
+app: ocr_space
+name: OCR.space
+category: documents
+description: Text read from pictures and scanned PDFs - receipts, invoices, letters, forms - by the OCR.space service.
+docs: https://ocr.space/OCRAPI
+hosts: [api.ocr.space, "*.ocr.space"]
+base_url: https://api.ocr.space
+sign_in:
+  - id: ocr_space
+    label: A free API key (files up to 1 MB)
+    fields:
+      - { name: api_key, label: "The API key (sent by e-mail on registering at ocr.space/ocrapi)", secret: true }
+    headers: { apikey: "{{ credential.api_key }}" }
+  - id: ocr_space_pro
+    label: A PRO API key (files up to 5 MB)
+    base_url: &pro 'https://{{ Substitute(Substitute(Substitute(Trim(credential.server), "https://", ""), "http://", ""), "/parse/image", "") }}'
+    fields:
+      - { name: api_key, label: "The PRO API key (from the welcome e-mail)", secret: true }
+      - &server { name: server, label: "One of the two PRO addresses in the welcome e-mail, such as apipro1.ocr.space" }
+    headers: { apikey: "{{ credential.api_key }}" }
+  - id: ocr_space_pro_pdf
+    label: A PRO PDF API key (larger files and long PDFs)
+    base_url: *pro
+    fields:
+      - { name: api_key, label: "The PRO PDF API key (from the welcome e-mail)", secret: true }
+      - *server
+    headers: { apikey: "{{ credential.api_key }}" }
+# OCR.space answers a file it could not read with 200: IsErroredOnProcessing, an OCRExitCode of 3 (every page failed)
+# or 4 (a fatal error), and its words in ErrorMessage - or, when only the pages say, in each page's.
+error: >-
+  type(value) != map ? null
+  : (has(value.IsErroredOnProcessing) && value.IsErroredOnProcessing == true)
+    || (has(value.OCRExitCode) && value.OCRExitCode != null && int(value.OCRExitCode) >= 3)
+  ? (has(value.ErrorMessage) && value.ErrorMessage != null && size(value.ErrorMessage) > 0
+      ? (type(value.ErrorMessage) == list ? value.ErrorMessage.join(' ') : string(value.ErrorMessage))
+      : (has(value.ParsedResults) && type(value.ParsedResults) == list
+          && value.ParsedResults.exists(p, p.ErrorMessage != null && size(p.ErrorMessage) > 0)
+        ? value.ParsedResults.map(p, p.ErrorMessage != null && size(p.ErrorMessage) > 0,
+            type(p.ErrorMessage) == list ? p.ErrorMessage.join(' ') : string(p.ErrorMessage)).join(' ')
+        : 'the file could not be read (exit code ' + string(value.OCRExitCode) + ')'))
+  : null
+default_action: read_file
+actions:
+  read_file:
+    label: Read the text of a picture or PDF
+    description: >-
+      A run's picture or PDF - a receipt photo, a scanned invoice, a letter - sent to OCR.space, which reads its
+      text. Gives the whole text, each page's text (and where each word is, if asked), whether every page was read,
+      and how long it took. A file larger than the plan takes is refused before it is sent.
+    method: POST
+    path: /parse/image
+    body: multipart
+    timeout: 120
+    inputs:
+      - { name: file, label: "The picture or PDF (a run's file, from an earlier step)", required: true, kind: record }
+      - &language { name: language, label: "Its language as a three-letter code, such as eng, ger or chs (empty: told by the service)" }
+      - &engine { name: engine, label: "The OCR engine: 1, 2 or 3 (2 when empty; 3 reads handwriting and tables best, more slowly)", kind: number }
+      - &rotate { name: auto_rotate, label: "Turn the picture the right way up first", kind: boolean }
+      - &table { name: table, label: "Keep the text line by line, as on a receipt, an invoice or a table", kind: boolean }
+      - &scale { name: scale, label: "Enlarge it first, for a low-resolution scan", kind: boolean }
+      - &words { name: word_positions, label: "Also say where each word is on the page", kind: boolean }
+      - &type { name: file_type, label: "Its type - PDF, PNG, JPG, GIF, TIF or BMP - when the file's own type is wrong" }
+    send:
+      file: "{{ input.file }}"
+      language: "{{ input.language }}"
+      OCREngine: "{{ input.engine }}"
+      detectOrientation: "{{ input.auto_rotate }}"
+      isTable: "{{ input.table }}"
+      scale: "{{ input.scale }}"
+      isOverlayRequired: "{{ input.word_positions }}"
+      filetype: "{{ If(IsBlank(input.file_type), Blank(), Upper(Trim(input.file_type))) }}"
+    by:
+      ocr_space:
+        refuse: >-
+          type(input.file) == map && input.file.size > 1048576
+            ? 'the file is ' + string(round(input.file.size / 1048576.0, 1)) + ' MB: the free plan takes 1 MB at most'
+            : null
+      ocr_space_pro:
+        refuse: >-
+          type(input.file) == map && input.file.size > 5242880
+            ? 'the file is ' + string(round(input.file.size / 1048576.0, 1)) + ' MB: the PRO plan takes 5 MB at most'
+            : null
+    result: &read >-
+      {'text': value.ParsedResults.map(p, p.ParsedText != null, p.ParsedText.replace('\r\n', '\n')).join('\n'),
+       'pages': value.ParsedResults.map(p, {
+         'text': p.ParsedText == null ? null : p.ParsedText.replace('\r\n', '\n'),
+         'error': p.ErrorMessage == null || size(p.ErrorMessage) == 0 ? null
+           : (type(p.ErrorMessage) == list ? p.ErrorMessage.join(' ') : string(p.ErrorMessage)),
+         'orientation': has(p.TextOrientation) && p.TextOrientation != null && string(p.TextOrientation) != ''
+           ? int(p.TextOrientation) : null,
+         'lines': has(p.TextOverlay) && p.TextOverlay != null && p.TextOverlay.HasOverlay == true
+           ? p.TextOverlay.Lines.map(l, {
+               'text': l.Words.map(w, w.WordText).join(' '),
+               'top': l.MinTop,
+               'height': l.MaxHeight,
+               'words': l.Words.map(w, {'text': w.WordText, 'left': w.Left, 'top': w.Top, 'width': w.Width, 'height': w.Height})})
+           : null}),
+       'all_read': has(value.OCRExitCode) && value.OCRExitCode != null && int(value.OCRExitCode) == 1,
+       'milliseconds': has(value.ProcessingTimeInMilliseconds) && value.ProcessingTimeInMilliseconds != null
+         ? int(double(value.ProcessingTimeInMilliseconds)) : null}
+    output: &said { text: text, pages: list, all_read: boolean, milliseconds: number }
+  read_url:
+    label: Read the text of a picture or PDF at an address
+    description: >-
+      A picture or PDF that OCR.space fetches itself from its web address, read as Read the text of a picture or PDF
+      reads a run's file. The address must give the file with its own type (image/png, application/pdf), or the
+      type must be said.
+    method: POST
+    path: /parse/image
+    body: form
+    timeout: 120
+    inputs:
+      - { name: url, label: "The picture's or PDF's web address", required: true }
+      - *language
+      - *engine
+      - *rotate
+      - *table
+      - *scale
+      - *words
+      - *type
+    send:
+      url: "{{ input.url }}"
+      language: "{{ input.language }}"
+      OCREngine: "{{ input.engine }}"
+      detectOrientation: "{{ input.auto_rotate }}"
+      isTable: "{{ input.table }}"
+      scale: "{{ input.scale }}"
+      isOverlayRequired: "{{ input.word_positions }}"
+      filetype: "{{ If(IsBlank(input.file_type), Blank(), Upper(Trim(input.file_type))) }}"
+    result: *read
+    output: *said

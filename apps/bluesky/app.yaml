@@ -8,12 +8,17 @@
 # a session made with a handle and an app password (accessJwt as a bearer token, did), a post record ($type, text up to
 # 300 graphemes, createdAt, langs, reply with root and parent strong references {uri, cid}), the public AppView at
 # public.api.bsky.app (no sign-in), and XRPC refusals {error, message}. createSession is limited to 30 a 5 minutes and
-# 300 a day for an account. Labels and descriptions are our own words.
+# 300 a day for an account. Links and cards: the page "Links, mentions, and rich text" of the same documentation and
+# the lexicons app.bsky.richtext.facet (a facet's index is byteStart and byteEnd in the text's UTF-8 bytes, the start
+# included and the end not; its feature app.bsky.richtext.facet#link has the uri; facets never overlap),
+# app.bsky.embed.external (external: uri, title and description required, thumb an image blob of at most 1,000,000
+# bytes) and com.atproto.repo.uploadBlob (the bytes as the body, their type as Content-Type, answered {blob}; a blob
+# no record names is deleted after a while), read 2026-12-19. Labels and descriptions are our own words.
 format: 2
 app: bluesky
 name: Bluesky
 category: social
-description: "Posts on Bluesky: written as yourself (a reply too, for a thread), deleted, and an account's posts and profile read with their likes, reposts and replies."
+description: "Posts on Bluesky: written as yourself with links that can be clicked and a link card (a reply too, for a thread), deleted, and an account's posts and profile read with their likes, reposts and replies."
 docs: https://docs.bsky.app
 hosts: [bsky.social, public.api.bsky.app]
 base_url: https://bsky.social/xrpc
@@ -33,7 +38,9 @@ actions:
     label: Post
     description: >-
       A post as yourself (up to 300 characters; longer text is cut), in a language if given; or a reply to a post,
-      by its uri and cid - with the thread's first post as its root, to continue a thread.
+      by its uri and cid - with the thread's first post as its root, to continue a thread. Each web address in the
+      text is made a link that can be clicked. With a card's address, the post shows a link card under the text:
+      Bluesky reads nothing from the page, so the card's title, description and picture are what is given here.
     write: true
     method: POST
     path: /com.atproto.server.createSession
@@ -46,6 +53,11 @@ actions:
       - { name: root_uri, label: "The thread's first post: its uri (the post replied to when empty)" }
       - { name: root_cid, label: "...and its cid" }
       - { name: at, label: "When it was written (now when empty), such as 2026-12-04T09:00:00Z" }
+      - { name: links, label: "Make the web addresses in the text links (yes when empty)", kind: boolean }
+      - { name: card_url, label: "A link card under the text: the address it opens" }
+      - { name: card_title, label: "The card's title (the address when empty)" }
+      - { name: card_description, label: "The card's description" }
+      - { name: card_image, label: "The card's picture: what Upload a picture gave", kind: record }
     then:
       - method: POST
         path: /com.atproto.repo.createRecord
@@ -58,6 +70,19 @@ actions:
             text: "{{ Left(input.text, 300) }}"
             createdAt: '{{ format_time(If(IsBlank(input.at), Now(), parse_time(input.at)), "%Y-%m-%dT%H:%M:%S.000Z") }}'
             langs: "{{ If(IsBlank(input.language), Blank(), [input.language]) }}"
+            # Where each address is, in the text's UTF-8 bytes; one the cut at 300 goes through is left as text.
+            facets: >-
+              {{ If(input.links = false, Blank(),
+              If(CountRows(Filter(links_in(input.text) As l, l.start + l.length <= 301)) = 0, Blank(),
+              ForAll(Filter(links_in(input.text) As l, l.start + l.length <= 301) As l,
+              { index: { byteStart: l.byte_start, byteEnd: l.byte_end },
+                features: [{ '$type': "app.bsky.richtext.facet#link", uri: l.url }] }))) }}
+            embed: >-
+              {{ If(IsBlank(input.card_url), Blank(),
+              { '$type': "app.bsky.embed.external",
+                external: { uri: input.card_url, title: If(IsBlank(input.card_title), input.card_url, input.card_title),
+                  description: If(IsBlank(input.card_description), "", input.card_description),
+                  thumb: input.card_image } }) }}
             reply: >-
               {{ If(Or(IsBlank(input.reply_to_uri), IsBlank(input.reply_to_cid)), Blank(),
               { root: { uri: Coalesce(input.root_uri, input.reply_to_uri), cid: Coalesce(input.root_cid, input.reply_to_cid) },
@@ -66,6 +91,28 @@ actions:
           {'uri': value.uri, 'cid': value.cid,
            'link': 'https://bsky.app/profile/' + value.uri.split('/')[2] + '/post/' + value.uri.split('/')[4]}
     output: { uri: text, cid: text, link: text }
+  upload_image:
+    label: Upload a picture
+    description: >-
+      A picture (a run's file, up to 1 MB) put on your Bluesky account, for a post's link card: give what this
+      answers to Post as its card's picture, in the same run. Bluesky deletes a picture no post uses.
+    write: true
+    method: POST
+    path: /com.atproto.server.createSession
+    send: *session
+    inputs:
+      - { name: file, label: "The picture (a run's file, from an earlier step): JPEG, PNG or WebP, at most 1 MB", kind: record, required: true }
+    refuse: >-
+      has(input.file.size) && input.file.size != null && int(input.file.size) > 1000000
+      ? 'the picture is more than 1,000,000 bytes, the most Bluesky takes for a card: make it smaller first' : null
+    then:
+      - method: POST
+        path: /com.atproto.repo.uploadBlob
+        headers: *token
+        body: raw
+        send: "{{ input.file }}"
+        result: value.blob
+    output: { ref: record, mimeType: text, size: number }
   delete_post:
     label: Delete a post
     description: One of your own posts, by its uri.

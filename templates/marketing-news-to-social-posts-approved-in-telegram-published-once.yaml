@@ -1,0 +1,231 @@
+format: 2
+name: News to social posts, approved in Telegram, published once
+description: >-
+  A topic account needs a post a few times a day about the news it follows, written for each platform, checked by a
+  person, and never posted twice - and a post that "failed" with a timeout is often already on the profile. Every
+  three hours this reads your news feed and leaves out the stories it has looked at before. A model picks the one
+  story that fits your topic best - not an advert, not clickbait, not something already posted - or none, and the
+  run ends there. It then writes a post for each platform from the story's own text: short for X and Bluesky, longer
+  for Facebook and LinkedIn with a hook and the source's name, never a fact, figure or quote the story does not hold.
+  A draft that says what an earlier post said in other words is caught by meaning (its embedding compared with the
+  posts already approved, in PostgreSQL with pgvector) and set aside. The drafts go to your Telegram chat with Approve
+  and Reject buttons, and nothing is published without Approve. Each platform you chose then gets its post, a few
+  seconds apart, by "News to social posts: publish one platform's post" - one failing never stops the others - and
+  each one's outcome is kept in the data table social_posts: pending, sent (with the post's id and link) or unknown.
+  An error is kept as unknown, not failed: a timeout or a dropped connection says nothing of whether the post went
+  out, and the publishing steps are never tried again on their own, because X, Facebook and Bluesky take no
+  idempotency key. One report per run goes to the chat with each platform's result and, for each unknown one, two
+  buttons - "It's on the profile" (marked sent, nothing sent) and "Not there - send" - and "Send what is not
+  confirmed", answered by "News to social posts: the report's buttons in Telegram". The model reads only the public
+  stories' titles, summaries and links, and the titles of earlier stories; no person's data. Needs: an AI credential
+  called model (with an embedding model) and one called second-model as its fallback; a Telegram credential called
+  telegram (a bot in your chat); a PostgreSQL credential called social-db with pgvector; the credentials of the
+  platforms you post to. Make once: the data tables social_stories (story_key, title, link and status as text, at a
+  datetime) and social_posts (draft_id, platform, text, title, link_to_story, image, status, post_id, link and error
+  as text, at a datetime), and in PostgreSQL: CREATE EXTENSION IF NOT EXISTS vector; CREATE TABLE social_published
+  (draft_id text PRIMARY KEY, text text NOT NULL, embedding vector(1536) NOT NULL, approved_at timestamptz NOT NULL
+  DEFAULT now()) - 1536 is your embedding model's dimensions. Before it goes live, choose the publishing workflow in
+  the Run a workflow step.
+category: Marketing
+trigger:
+  schedule: { every: 3h }
+sample: {}
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the feed, what the account is about, the Telegram chat that approves (its id), the
+      # platforms to post to (x, facebook, bluesky, linkedin, telegram, instagram - Instagram only for a story with a
+      # picture), and how close in meaning (0 to 1) a draft may be to an earlier post.
+      feed: '{{ "https://www.cleanenergywire.org/rss.xml" }}'
+      topic: '{{ "heat pumps, home insulation and clean heating in Europe" }}'
+      chat: '{{ "-1001234567890" }}'
+      platforms: '{{ ["x", "facebook", "bluesky", "linkedin", "telegram"] }}'
+      too_close: 0.9
+  - name: feed
+    web: { action: feed, url: "{{ steps.settings.feed }}", max_items: 30 }
+    retry: { attempts: 3, wait: 1m }
+  - name: looked_at
+    table: { name: social_stories, action: get, where: "{{ true }}", sort: -at, limit: 2000 }
+  - name: fresh
+    set:
+      stories: >-
+        {{ FirstN(ForAll(Filter(Coalesce(steps.feed.items, []) As i, And(Not(IsBlank(i.link)),
+        IsEmpty(Filter(Coalesce(steps.looked_at, []) As s, s.story_key = Left(sha256(i.link), 16))))) As i,
+        { key: Left(sha256(i.link), 16), title: Trim(Coalesce(i.title, "")), link: i.link,
+          summary: Left(Trim(RegexReplace(Coalesce(i.summary, i.content, ""), "\s+", " ")), 1500),
+          image: If(StartsWith(Coalesce(i.enclosure.type, ""), "image/"), i.enclosure.url, "") }), 15) }}
+      posted_before: >-
+        {{ ForAll(FirstN(Filter(Coalesce(steps.looked_at, []) As s, s.status = "approved"), 30) As s, s.title) }}
+  - name: anything_new
+    where: "{{ Not(IsEmpty(steps.fresh.stories)) }}"
+  # Each story looked at is noted, so the next run does not ask about it again.
+  - name: noted
+    table:
+      name: social_stories
+      action: insert
+      rows: '{{ ForAll(steps.fresh.stories As s, {story_key: s.key, title: s.title, link: s.link, status: "looked at", at: Now()}) }}'
+  - name: pick
+    ai:
+      credential: model
+      fallback: [second-model]
+      system: >-
+        You choose news stories for a social media account. Choose at most one story, and only one that is real news
+        on the account's topic. Never choose an advert, a sponsored post, a press release that only sells, clickbait,
+        or a story that repeats one already posted. Choosing none is a good answer.
+      prompt: >-
+        {{ "The account's topic: " & steps.settings.topic & Char(10) & Char(10) & "Already posted:" & Char(10) &
+        Concat(steps.fresh.posted_before, "- " & Value, Char(10)) & Char(10) & Char(10) & "New stories:" & Char(10) &
+        Concat(Sequence(CountRows(steps.fresh.stories)) As n, n & ". " & Index(steps.fresh.stories, n).title & " - " &
+        Index(steps.fresh.stories, n).summary, Char(10)) }}
+      schema:
+        type: object
+        properties:
+          story: { type: integer, minimum: 0, description: "the chosen story's number, or 0 for none" }
+          why: { type: string }
+        required: [story, why]
+    retry: { attempts: 2, wait: 30s }
+  - name: chosen
+    where: "{{ And(steps.pick.json.story >= 1, steps.pick.json.story <= CountRows(steps.fresh.stories)) }}"
+  - name: story
+    set:
+      key: "{{ Index(steps.fresh.stories, steps.pick.json.story).key }}"
+      title: "{{ Index(steps.fresh.stories, steps.pick.json.story).title }}"
+      link: "{{ Index(steps.fresh.stories, steps.pick.json.story).link }}"
+      summary: "{{ Index(steps.fresh.stories, steps.pick.json.story).summary }}"
+      image: "{{ Index(steps.fresh.stories, steps.pick.json.story).image }}"
+      source: "{{ Coalesce(steps.feed.title, '') }}"
+  - name: drafts
+    ai:
+      credential: model
+      fallback: [second-model]
+      max_tokens: 2000
+      system: >-
+        You write social media posts about one news story. Use only facts in the story text you are given. Never add a
+        number, a date, a name, a quote or a claim that is not in it; when in doubt, leave it out. No hashtags but at
+        most two at the end. Do not add the link: it is added for you.
+      prompt: >-
+        {{ "Source: " & steps.story.source & Char(10) & "Title: " & steps.story.title & Char(10) & "Story: " &
+        steps.story.summary & Char(10) & Char(10) & "Write: x - at most 240 characters, one plain sentence or two;
+        bluesky - at most 250 characters; facebook - 3 to 5 sentences that open with a hook and name the source;
+        linkedin - 4 to 6 sentences for professionals, naming the source; telegram - 2 to 4 sentences; instagram - 3 to
+        5 sentences for a caption." }}
+      schema:
+        type: object
+        properties:
+          x: { type: string, maxLength: 240 }
+          bluesky: { type: string, maxLength: 250 }
+          facebook: { type: string, maxLength: 1500 }
+          linkedin: { type: string, maxLength: 2000 }
+          telegram: { type: string, maxLength: 1500 }
+          instagram: { type: string, maxLength: 2000 }
+        required: [x, bluesky, facebook, linkedin, telegram, instagram]
+    retry: { attempts: 2, wait: 30s }
+  - name: meaning
+    embed:
+      credential: model
+      input: "{{ steps.drafts.json.facebook }}"
+    retry: { attempts: 3, wait: 15s }
+  - name: closest
+    postgres:
+      credential: social-db
+      read_only: true
+      sql: >-
+        SELECT draft_id, (1 - (embedding <=> :embedding::vector))::real AS similarity FROM social_published
+        ORDER BY embedding <=> :embedding::vector LIMIT 1
+      params: { embedding: "{{ JSON(steps.meaning.embedding) }}" }
+    retry: { attempts: 3, wait: 10s }
+  - name: said_before
+    if:
+      when: "{{ Coalesce(First(Coalesce(steps.closest.rows, [])).similarity, 0) >= steps.settings.too_close }}"
+      then:
+        - name: noted_repeat
+          table: { name: social_stories, action: update, where: { story_key: "{{ steps.story.key }}" }, set: { status: repeat } }
+        - stop: {}
+  - name: platforms
+    set:
+      chosen: >-
+        {{ Filter(steps.settings.platforms As p, Or(p <> "instagram", Not(IsBlank(steps.story.image)))) }}
+  - name: pending
+    table:
+      name: social_posts
+      action: insert
+      rows: >-
+        {{ ForAll(steps.platforms.chosen As p, {draft_id: steps.story.key, platform: p, status: "pending",
+        text: Switch(p, "x", steps.drafts.json.x, "bluesky", steps.drafts.json.bluesky, "facebook", steps.drafts.json.facebook,
+        "linkedin", steps.drafts.json.linkedin, "telegram", steps.drafts.json.telegram, steps.drafts.json.instagram),
+        title: steps.story.title, link_to_story: steps.story.link, image: steps.story.image, at: Now()}) }}
+  - name: decide
+    approval:
+      title: '{{ "Post this? " & steps.story.title }}'
+      description: >-
+        {{ steps.story.link & Char(10) & Char(10) & Concat(steps.platforms.chosen, Upper(Value) & ": " &
+        Switch(Value, "x", steps.drafts.json.x, "bluesky", steps.drafts.json.bluesky, "facebook", steps.drafts.json.facebook,
+        "linkedin", steps.drafts.json.linkedin, "telegram", steps.drafts.json.telegram, steps.drafts.json.instagram),
+        Char(10) & Char(10)) }}
+      via: { app: telegram, credential: telegram, to: "{{ steps.settings.chat }}" }
+      timeout: 1d
+      on_timeout: continue
+  - name: approved
+    if:
+      when: "{{ Not(steps.decide.approved) }}"
+      then:
+        - name: noted_no
+          table: { name: social_stories, action: update, where: { story_key: "{{ steps.story.key }}" }, set: { status: "{{ steps.decide.decision }}" } }
+        - name: posts_off
+          table: { name: social_posts, action: update, where: { draft_id: "{{ steps.story.key }}" }, set: { status: "not approved" } }
+        - stop: {}
+  - name: noted_yes
+    table: { name: social_stories, action: update, where: { story_key: "{{ steps.story.key }}" }, set: { status: approved } }
+  - name: remembered
+    postgres:
+      credential: social-db
+      sql: >-
+        INSERT INTO social_published (draft_id, text, embedding) VALUES (:draft_id, :text, :embedding::vector)
+        ON CONFLICT (draft_id) DO NOTHING
+      params:
+        draft_id: "{{ steps.story.key }}"
+        text: "{{ steps.drafts.json.facebook }}"
+        embedding: "{{ JSON(steps.meaning.embedding) }}"
+    retry: { attempts: 3, wait: 10s }
+  # One platform at a time, a few seconds apart; one that fails does not stop the others.
+  - name: published
+    for_each:
+      items: "{{ steps.platforms.chosen }}"
+      at_once: 1
+      steps:
+        - name: post
+          run_workflow:
+            workflow: marketing-news-to-social-posts-publish-one-platform
+            input: >-
+              {{ { draft_id: steps.story.key, platform: item, link: steps.story.link, title: steps.story.title,
+              image: steps.story.image, text: Switch(item, "x", steps.drafts.json.x, "bluesky", steps.drafts.json.bluesky,
+              "facebook", steps.drafts.json.facebook, "linkedin", steps.drafts.json.linkedin, "telegram",
+              steps.drafts.json.telegram, steps.drafts.json.instagram) } }}
+          on_error: continue
+        - name: gap
+          wait: 5s
+  - name: outcomes
+    table: { name: social_posts, action: get, where: { draft_id: "{{ steps.story.key }}" } }
+  - name: report
+    set:
+      # From the table when it has the rows; from the steps' own answers in a test run, which writes no table.
+      rows: >-
+        {{ If(IsEmpty(Coalesce(steps.outcomes, [])), ForAll(steps.published As p, {platform: p.post.result.platform,
+        status: Coalesce(p.post.result.status, "unknown"), link: p.post.result.link, error: Coalesce(p.post.result.error, p.post.error)}),
+        steps.outcomes) }}
+  - name: told
+    telegram:
+      action: send
+      credential: telegram
+      chat_id: "{{ steps.settings.chat }}"
+      text: >-
+        {{ "Published: " & steps.story.title & Char(10) & Char(10) & Concat(steps.report.rows, Upper(platform) & ": " &
+        Switch(status, "sent", "sent " & link, "unknown", "unknown - check the profile (" & Left(Coalesce(error, "no answer"), 120) & ")", status),
+        Char(10)) }}
+      buttons: >-
+        {{ With({ open: Filter(steps.report.rows As r, r.status <> "sent") },
+        If(IsEmpty(open), Blank(), Flatten([
+        ForAll(open As r, [{text: Upper(r.platform) & ": it's on the profile", callback_data: "on|" & steps.story.key & "|" & r.platform},
+          {text: "Not there - send", callback_data: "send|" & steps.story.key & "|" & r.platform}]),
+        [[{text: "Send what is not confirmed", callback_data: "retry|" & steps.story.key}]]]))) }}
+    retry: { attempts: 3, wait: 20s }

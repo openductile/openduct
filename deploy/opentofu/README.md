@@ -11,7 +11,8 @@
 
 Each `*-vm` module starts Debian 12 and installs the released program on it with
 [the same script](vm-install.sh.tftpl): the release downloaded and its checksum checked, a user of its own, a systemd
-service (`openduct start`, data in `/var/lib/openduct`, stopped with SIGTERM). Nothing else is installed.
+service (`openduct start`, everything it keeps in `/opt/openduct/workspace`, stopped with SIGTERM; a machine set up
+by an earlier release keeps `/var/lib/openduct`). Nothing else is installed.
 
 ```sh
 cd deploy/opentofu/aws-vm

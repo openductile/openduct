@@ -84,10 +84,15 @@ pub fn take(history: &str, run: &str) -> Option<Json> {
     Some(whole)
 }
 
+/// What a run's history says when a link's token was taken out of it ([`crate::files::share::hide`]): the run whole
+/// is held here too, for whoever waits for its answer.
+pub const LINKS_HIDDEN: &str = "links_hidden";
+
 /// `kept`, a run as `history` kept it, for one who waits for it: the whole run when the history kept its outline in
-/// Keep nothing and this node holds it; else as it was kept.
+/// Keep nothing, or kept it with a link's token taken out, and this node holds it; else as it was kept.
 pub fn whole(history: &str, kept: Json) -> Json {
-    if !crate::runs::outline::kept_nothing(&kept) {
+    let hidden = kept.get(LINKS_HIDDEN).and_then(Json::as_bool) == Some(true);
+    if !crate::runs::outline::kept_nothing(&kept) && !hidden {
         return kept;
     }
     let Some(run) = kept.get("run").and_then(Json::as_str) else {
@@ -136,6 +141,25 @@ mod tests {
         let kept = json!({ "run": "2-1", "kept": "steps" });
         assert_eq!(whole(history, kept.clone()), kept);
         assert!(take(history, "2-1").is_some());
+    }
+
+    #[test]
+    fn a_run_kept_with_a_link_s_token_hidden_is_given_whole_to_the_one_who_waits() {
+        let history = "__openduct.flow.held-link.runs";
+        let token = format!("odl_{}", "x".repeat(43));
+        let url = |t: &str| format!("https://f.example/links/{t}/a.png");
+        hold(
+            history,
+            "4-1",
+            json!({ "run": "4-1", "steps": [{ "result": { "url": url(&token) } }] }),
+        );
+        let kept =
+            json!({ "run": "4-1", "links_hidden": true, "steps": [{ "result": { "url": url("odl_•••") } }] });
+        assert_eq!(
+            whole(history, kept.clone())["steps"][0]["result"]["url"],
+            url(&token)
+        );
+        assert_eq!(whole(history, kept.clone()), kept, "given once");
     }
 
     #[test]

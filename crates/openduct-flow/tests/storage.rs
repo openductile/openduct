@@ -627,3 +627,84 @@ fn what_a_workflow_says_is_checked_before_it_runs() {
             .contains("from 10s")
     );
 }
+
+/// A backup's place in S3: a large file sent in parts and read back a range at a time, a small one in one request,
+/// listed and deleted; every request signed.
+#[test]
+fn whole_files_are_kept_in_s3_in_parts_and_read_back_in_ranges() {
+    use openduct_flow::storage::off_site::{Kind, OffSite};
+    let (endpoint, state) = storage_support::s3();
+    let fields: BTreeMap<String, String> = [
+        ("access_key", storage_support::ACCESS),
+        ("secret_key", storage_support::SECRET),
+        ("endpoint", endpoint.as_str()),
+        ("bucket", "orders"),
+        ("prefix", "backups/nightly"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_owned(), v.to_owned()))
+    .collect();
+    let dir = Scratch(std::env::temp_dir().join(format!("openduct-s3-off-site-{}", std::process::id())));
+    let _ = std::fs::remove_dir_all(dir.path());
+    std::fs::create_dir_all(dir.path()).unwrap();
+    let big: Vec<u8> = (0..12_000_000u32).map(|i| (i % 253) as u8).collect();
+    std::fs::write(dir.path().join("big"), &big).unwrap();
+    std::fs::write(dir.path().join("small"), b"small").unwrap();
+    let place = OffSite::new(Kind::S3, fields)
+        .unwrap()
+        .with_part_bytes(5 * 1024 * 1024);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        place
+            .put(&dir.path().join("big"), "openduct-backup-1.tar.gz")
+            .await
+            .unwrap();
+        place
+            .put(&dir.path().join("small"), "openduct-backup-2.tar.gz")
+            .await
+            .unwrap();
+        {
+            let s = state.lock().unwrap();
+            assert_eq!(s.objects["backups/nightly/openduct-backup-1.tar.gz"].0, big);
+            assert_eq!(s.objects["backups/nightly/openduct-backup-2.tar.gz"].0, b"small");
+            assert_eq!(s.refused_signatures, 0);
+            let parts = s.requests.iter().filter(|r| r.starts_with("PUT")).count();
+            assert_eq!(parts, 4, "three parts and one whole: {:?}", s.requests);
+        }
+        let mut listed = place.list().await.unwrap();
+        listed.sort();
+        assert_eq!(
+            listed,
+            [
+                ("openduct-backup-1.tar.gz".to_owned(), 12_000_000),
+                ("openduct-backup-2.tar.gz".to_owned(), 5)
+            ]
+        );
+        let back = dir.path().join("back");
+        assert_eq!(
+            place.get("openduct-backup-1.tar.gz", &back).await.unwrap(),
+            12_000_000
+        );
+        assert_eq!(std::fs::read(&back).unwrap(), big);
+        place.delete("openduct-backup-1.tar.gz").await.unwrap();
+        assert_eq!(place.list().await.unwrap().len(), 1);
+    });
+}
+
+/// A folder of a test's own, taken away when it ends.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}

@@ -380,3 +380,45 @@ fn a_models_listing_reads_as_ids_and_names_whichever_shape_it_comes_in() {
                 .contains(&("authorization".to_owned(), "Bearer k".to_owned()))
     );
 }
+
+#[test]
+fn an_embedding_is_asked_for_at_the_length_the_step_says() {
+    let credential = Credential {
+        kind: "ai".to_owned(),
+        fields: [
+            ("base_url", "https://api.example.com/v1"),
+            ("api", "chat_completions"),
+            ("embedding_model", "text-embedding-3-small"),
+        ]
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect(),
+    };
+    let plain = body_of(embed_request(&credential, &fields_of(&[("input", json!("a note"))])).unwrap());
+    assert_eq!(
+        plain,
+        json!({ "model": "text-embedding-3-small", "input": "a note" })
+    );
+    // A number, or a formula's text giving one.
+    for given in [json!(512), json!("512"), json!(" 512 ")] {
+        let asked = fields_of(&[("input", json!("a note")), ("dimensions", given)]);
+        assert_eq!(
+            body_of(embed_request(&credential, &asked).unwrap())["dimensions"],
+            json!(512)
+        );
+    }
+    let blank = fields_of(&[("input", json!("a note")), ("dimensions", json!(""))]);
+    assert!(
+        body_of(embed_request(&credential, &blank).unwrap())
+            .get("dimensions")
+            .is_none()
+    );
+    for wrong in [json!(0), json!(5000), json!("half"), json!(1.5)] {
+        let asked = fields_of(&[("input", json!("a note")), ("dimensions", wrong.clone())]);
+        let e = embed_request(&credential, &asked).unwrap_err();
+        assert!(
+            e.contains("dimensions: a whole number from 1 to 4096"),
+            "{wrong}: {e}"
+        );
+    }
+}

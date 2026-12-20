@@ -29,7 +29,7 @@ actions:
     method: POST
     path: "/{{ credential.api_version }}/{{ credential.phone_number_id }}/messages"
     inputs:
-      - { name: to, label: The number it goes to, required: true, description: "With its country code, digits only" }
+      - { name: to, label: The number it goes to, required: true, description: "With its country code, digits only", recipient: phone }
       - { name: text, label: The message, required: true }
     send:
       messaging_product: whatsapp
@@ -48,7 +48,7 @@ actions:
     method: POST
     path: "/{{ credential.api_version }}/{{ credential.phone_number_id }}/messages"
     inputs:
-      - { name: to, label: The number it goes to, required: true, description: "With its country code, digits only" }
+      - { name: to, label: The number it goes to, required: true, description: "With its country code, digits only", recipient: phone }
       - { name: template, label: "The template's name", required: true }
       - { name: language, label: "Its language, such as en_US", required: true }
       - { name: values, label: "The body's placeholders, in order (as a list)", kind: list }
@@ -80,7 +80,7 @@ actions:
     method: POST
     path: "/{{ credential.api_version }}/{{ credential.phone_number_id }}/messages"
     inputs:
-      - { name: to, label: The number it goes to, required: true, description: "With its country code, digits only" }
+      - { name: to, label: The number it goes to, required: true, description: "With its country code, digits only", recipient: phone }
       - { name: kind, label: "image, document, video or audio", required: true }
       - { name: link, label: "Its address (https://...)" }
       - { name: media_id, label: "Or the id of media uploaded to WhatsApp" }
@@ -94,6 +94,22 @@ actions:
       caption: If(input.kind <> "audio", input.caption, Blank()),
       filename: If(input.kind = "document", input.filename, Blank()) }) & "}"))) }}
     output: { messaging_product: text, contacts: list, messages: list }
+  upload_media:
+    label: Upload a run's file
+    description: >-
+      A run's picture, video, sound or document uploaded to WhatsApp, for send_media to send by its id (kept there for
+      30 days). WhatsApp takes pictures of up to 5 MB, videos and sounds of up to 16 MB, documents of up to 100 MB.
+    write: true
+    method: POST
+    path: "/{{ credential.api_version }}/{{ credential.phone_number_id }}/media"
+    body: multipart
+    inputs:
+      - { name: file, label: "The file (a run's, from an earlier step)", required: true, kind: record }
+    send:
+      messaging_product: whatsapp
+      type: "{{ input.file.type }}"
+      file: "{{ input.file }}"
+    output: { id: text }
   send_buttons:
     label: Send a message with reply buttons
     description: A message with up to three buttons; a person's choice comes back as a new message with its id.
@@ -101,7 +117,7 @@ actions:
     method: POST
     path: "/{{ credential.api_version }}/{{ credential.phone_number_id }}/messages"
     inputs:
-      - { name: to, label: The number it goes to, required: true, description: "With its country code, digits only" }
+      - { name: to, label: The number it goes to, required: true, description: "With its country code, digits only", recipient: phone }
       - { name: text, label: "The message (up to 1024 characters)", required: true }
       - { name: buttons, label: "The buttons: titles (up to 20 characters), or {id, title} records", required: true, kind: list }
       - { name: footer, label: "A footer (up to 60 characters)" }
@@ -126,7 +142,7 @@ actions:
     method: POST
     path: "/{{ credential.api_version }}/{{ credential.phone_number_id }}/messages"
     inputs:
-      - { name: to, label: The number it goes to, required: true, description: "With its country code, digits only" }
+      - { name: to, label: The number it goes to, required: true, description: "With its country code, digits only", recipient: phone }
       - { name: text, label: "The message (up to 4096 characters)", required: true }
       - { name: button, label: "The button's text (up to 20 characters)", required: true }
       - { name: sections, label: "The sections: each a title and rows of id, title and description", required: true, kind: list }
@@ -163,6 +179,9 @@ triggers:
     description: >-
       Each message sent to the number, as Meta sends it, signed with the app's secret. Each message runs by itself,
       with who sent it.
+    # One sender's messages run one after another, and may be gathered into one run (a trigger's gather).
+    key: value.from
+    text: "has(value.message.text) ? value.message.text.body : ''"
     webhook:
       confirm: { token: "query['hub.verify_token']", field: verify_token, answer: "query['hub.challenge']" }
       signature: { header: x-hub-signature-256, prefix: "sha256=" }

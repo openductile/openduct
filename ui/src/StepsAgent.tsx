@@ -14,6 +14,7 @@ import { WorkflowPicker } from "./StepsMore";
 import { MemoryStoreFields } from "./memoryStores"; // vector stores
 import { EmbedFields } from "./StepsRetrieval"; // memory by meaning
 import { GuardFields } from "./StepsGuard"; // guards
+import { TableToolBody, freshTableTool, isTableTool, namesOf, tableToolWrites } from "./StepsAgentTable"; // a data table as a tool
 import type { StepRun } from "./api";
 
 type Fields = Record<string, unknown>;
@@ -29,6 +30,7 @@ const TOOL_KINDS: { kind: string; label: string; body: () => unknown }[] = [
   { kind: "agent", label: "Another agent", body: () => ({ credential: "", instructions: "" }) },
   { kind: "browse", label: "A browser", body: () => ({ start: "" }) }, // browser
   { kind: "a2a_agent", label: "An agent elsewhere (A2A)", body: () => ({ url: "" }) },
+  { kind: "table", label: "A data table", body: freshTableTool },
 ];
 const NOT_KIND = ["name", "description", "parameters", "handoff"];
 
@@ -50,7 +52,8 @@ export function toolKind(tool: Tool): string {
   return Object.keys(tool).find((k) => !NOT_KIND.includes(k)) ?? "http";
 }
 
-function kindLabel(kind: string): string {
+function kindLabel(kind: string, tool: Tool): string {
+  if (kind === "table" && !isTableTool(tool)) return "A table step";
   return TOOL_KINDS.find((k) => k.kind === kind)?.label ?? catalogApp(kind)?.name ?? kind;
 }
 
@@ -64,6 +67,7 @@ function freshTool(kind: string, taken: string[]): Tool {
   while (taken.includes(`tool_${n}`)) n++;
   const app = catalogApp(kind);
   const body = app ? { credential: "", ...(app.default_action ? {} : { action: app.actions[0]?.name }) } : TOOL_KINDS.find((k) => k.kind === kind)?.body();
+  if (kind === "table") return { name: `tool_${n}`, description: "", table: freshTableTool() };
   const parameters =
     kind === "http"
       ? { type: "object", properties: { id: { type: "string", description: "The item's id" } }, required: ["id"] }
@@ -89,13 +93,16 @@ export function AgentBody({ fields, set, setBody }: { fields: Fields; set: Put; 
   const names = tools.map((t) => String(t.name ?? ""));
   // The tools, which may run and which ask a person first, in one change: every tool may run unless some may not.
   // An MCP server's tools are known when the run starts: names in allow and approve that are not a step's are kept
-  // for them.
+  // for them. A data table's tool is named by its own name or an action's; a person is asked first only before a
+  // write.
   const writeTools = (next: Tool[], nextAllow: string[] | null = allow, nextKits: unknown[] = kits, nextApprove: string[] = approve) => {
     const served = hasServer(nextKits);
-    const kept = nextAllow?.filter((n) => served || next.some((t) => t.name === n)) ?? null;
-    const asked = nextApprove.filter((n) => served || next.some((t) => t.name === n));
+    const kept = nextAllow?.filter((n) => served || next.some((t) => namesOf(t).includes(n))) ?? null;
+    const asked = nextApprove.filter((n) => served || next.some((t) => namesOf(t).includes(n) && (!isTableTool(t) || tableToolWrites(t))));
     const body: Fields = { ...fields, tools: [...next, ...nextKits] };
-    if (kept && (served || kept.length < next.length)) body.allow = kept;
+    // Every tool may run - a data table's each action - when allow leaves none out: then it is not written.
+    const everyOne = kept !== null && next.every((t) => kept.includes(String(t.name ?? "")) || (isTableTool(t) && namesOf(t).slice(1).every((n) => kept.includes(n))));
+    if (kept && (served || !everyOne)) body.allow = kept;
     else delete body.allow;
     if (asked.length > 0) body.approve = approveSet ? { ...approveSet, tools: asked } : asked;
     else delete body.approve;
@@ -112,7 +119,7 @@ export function AgentBody({ fields, set, setBody }: { fields: Fields; set: Put; 
     setBody({ ...fields, approve: Object.keys(rest).length > 1 ? rest : approve });
   };
   const guard = fields.guard && typeof fields.guard === "object" ? (fields.guard as Fields) : null; // guards
-  const mayRun = (name: string) => allow === null || allow.includes(name);
+  const mayRun = (tool: Tool) => allow === null || namesOf(tool).some((n) => allow.includes(n));
   const setMayRun = (name: string, on: boolean) => {
     const now = allow ?? names;
     writeTools(tools, on ? [...new Set([...now, name])] : now.filter((n) => n !== name));
@@ -158,7 +165,7 @@ export function AgentBody({ fields, set, setBody }: { fields: Fields; set: Put; 
           <ToolCard
             key={i}
             tool={tool}
-            mayRun={mayRun(String(tool.name ?? ""))}
+            mayRun={mayRun(tool)}
             onMayRun={(on) => setMayRun(String(tool.name ?? ""), on)}
             asksFirst={approve.includes(String(tool.name ?? ""))}
             onAsksFirst={(on) => setAsksFirst(String(tool.name ?? ""), on)}
@@ -367,11 +374,14 @@ function ToolCard(props: {
 }) {
   const { tool } = props;
   const kind = toolKind(tool);
-  // A command's or a server's calls are approved by a person already; a browser says what it approves itself.
-  const approves = !["command", "ssh", "browse"].includes(kind);
+  // A data table the model uses itself: its arguments are made from the table's columns, and it is not tried again.
+  const tableTool = kind === "table" && isTableTool(tool);
+  // A command's or a server's calls are approved by a person already; a browser says what it approves itself; a data
+  // table that only reads changes nothing.
+  const approves = !["command", "ssh", "browse"].includes(kind) && (!tableTool || tableToolWrites(tool));
   // An agent's tool may be handed the conversation; an A2A agent's arguments are its own (the message).
   const handsOff = kind === "agent" || kind === "a2a_agent";
-  const ownArguments = kind === "browse" || kind === "a2a_agent";
+  const ownArguments = kind === "browse" || kind === "a2a_agent" || tableTool;
   const retry = (tool.retry && typeof tool.retry === "object" ? tool.retry : {}) as { attempts?: number; wait?: string };
   const body = tool[kind];
   const fields = (body && typeof body === "object" ? body : {}) as Fields;
@@ -392,7 +402,7 @@ function ToolCard(props: {
           value={String(tool.name ?? "")}
           onChange={(e) => props.onChange({ ...tool, name: e.target.value.replace(/[^A-Za-z0-9_-]/g, "_") })}
         />
-        <span className="kind-chip">{kindLabel(kind)}</span>
+        <span className="kind-chip">{kindLabel(kind, tool)}</span>
         <label className="check">
           <input type="checkbox" checked={props.mayRun} onChange={(e) => props.onMayRun(e.target.checked)} />
           may run
@@ -400,7 +410,7 @@ function ToolCard(props: {
         {approves && (
           <label className="check" title="Each call waits for a person to approve it: the run waits on an approval page, or - where it cannot wait - asks in the studio">
             <input type="checkbox" checked={props.asksFirst} onChange={(e) => props.onAsksFirst(e.target.checked)} />
-            asks a person first
+            {tableTool ? "asks a person before each change" : "asks a person first"}
           </label>
         )}
         <button className="icon-button remove" title="Remove the tool" aria-label="Remove the tool" onClick={props.onRemove}>
@@ -422,6 +432,7 @@ function ToolCard(props: {
         </div>
       )}
       {kind === "browse" && <BrowseToolBody fields={fields} setField={setField} />} {/* browser */}
+      {tableTool && <TableToolBody fields={fields} setBody={setBody} />}
       {kind === "run_workflow" && <WorkflowPicker label="Workflow" value={String(fields.workflow ?? "")} onChange={(v) => setField("workflow", v)} />}
       {(kind === "javascript" || kind === "python") && (
         <Area label="Code" hint={kind === "javascript" ? "given args; return the result" : "given args; set result"} value={typeof body === "string" ? body : String(fields.code ?? "")} onChange={setBody} />

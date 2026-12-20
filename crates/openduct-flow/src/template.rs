@@ -123,6 +123,33 @@ impl Template {
             .collect()
     }
 
+    /// The field paths its expressions read (see [`openduct_expr::Expression::paths`]).
+    pub fn paths(&self) -> Vec<openduct_expr::PathRead> {
+        self.parts
+            .iter()
+            .flat_map(|p| match p {
+                Part::Text(_) => Vec::new(),
+                Part::Value(e) => e.paths(),
+            })
+            .collect()
+    }
+
+    /// The text it starts with, before any `{{ }}`: an address's fixed part (the send guard reads its host).
+    pub fn leading_text(&self) -> Option<&str> {
+        match self.parts.first() {
+            Some(Part::Text(t)) => Some(t),
+            _ => None,
+        }
+    }
+
+    /// The formula it is, as written, when it is one `{{ }}` alone.
+    pub fn formula(&self) -> Option<&str> {
+        match self.parts.as_slice() {
+            [Part::Value(only)] => Some(only.source()),
+            _ => None,
+        }
+    }
+
     /// Its value: the value of its `{{ }}` when it is one alone, else the text it makes.
     pub fn value(&self, env: &Env<'_>) -> Result<Value, String> {
         if let [Part::Value(only)] = self.parts.as_slice() {

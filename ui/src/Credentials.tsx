@@ -16,6 +16,8 @@ import { CredentialWindow, type Editing } from "./CredentialWindow";
 import { CredentialRename } from "./CredentialRename";
 import { saidBack } from "./signInWindow";
 import { usePages } from "./Pager";
+import { ProductionMark } from "./TestingSafely"; // testing safely: production accounts
+import { ShareWindow, SharedWith } from "./CredentialSharing"; // credential sharing
 
 export { tilesFound } from "./CredentialWindow";
 
@@ -27,8 +29,9 @@ export function keyAge(c: CredentialSummary): string {
   return c.first_seen ? `age not known, first seen ${day(c.first_seen)}` : "age not known";
 }
 
-export function Credentials(props: { canEdit: boolean; hash?: string }) {
+export function Credentials(props: { canEdit: boolean; hash?: string; workspace?: string }) {
   const [list, setList] = useState<CredentialSummary[] | null>(null);
+  const [sharing, setSharing] = useState<CredentialSummary | null>(null);
   const [kinds, setKinds] = useState<CredentialKind[]>([]);
   // The address a person's app at a vendor lists, to send them back here after signing in (or why there is none).
   const [comeBack, setComeBack] = useState<{ address?: string | null; needs?: string | null }>({});
@@ -132,7 +135,7 @@ export function Credentials(props: { canEdit: boolean; hash?: string }) {
               return (
                 <tr key={c.name}>
                   <td>
-                    <code>{c.name}</code>
+                    <code>{c.name}</code> <ProductionMark credential={c} canEdit={props.canEdit} onChanged={load} setTrouble={setTrouble} /> <SharedWith credential={c} />
                   </td>
                   <td>
                     <span className={`kind-chip family-${look.family}`}>
@@ -151,13 +154,17 @@ export function Credentials(props: { canEdit: boolean; hash?: string }) {
                     <UsedBy all={uses} kind="credential" name={c.name} />
                   </td>
                   <td className="actions">
-                    {props.canEdit && (
+                    {props.canEdit && !c.shared_from && (!c.personal || c.mine) && (
                       <>
                         {c.kind === "oauth2" && (
                           <button className="quiet" title="For a credential whose token comes from a person's sign-in" onClick={() => signIn(c.name)}>
                             Sign in
                           </button>
                         )}
+                        <button className="quiet" onClick={() => setSharing(c)}>
+                          <Sym name="person" />
+                          Share
+                        </button>
                         <button className="quiet" onClick={() => setEditing({ name: c.name, kind: c.kind, fresh: false })}>
                           <Sym name="pencil" />
                           Change
@@ -189,6 +196,17 @@ export function Credentials(props: { canEdit: boolean; hash?: string }) {
             load();
           }}
           onClose={() => setRenaming("")}
+        />
+      )}
+      {sharing && (
+        <ShareWindow
+          credential={sharing}
+          workspace={props.workspace ?? ""}
+          onDone={() => {
+            setSharing(null);
+            load();
+          }}
+          onCancel={() => setSharing(null)}
         />
       )}
       {editing && (

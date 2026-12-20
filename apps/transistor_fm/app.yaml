@@ -1,0 +1,226 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# Transistor.fm: written by hand from Transistor's API reference (https://developers.transistor.fm/, read
+# 2026-12-19): the x-api-key header, https://api.transistor.fm/v1, JSON:API answers ({data: {id, type, attributes,
+# relationships}}), pages by pagination[page] and pagination[per] with meta {currentPage, totalPages, totalCount},
+# and the Shows, Episodes and Analytics resources. The reference says bodies may be JSON or a form and names an
+# episode's fields episode[title], episode[show_id], ...: the app sends them as JSON, {episode: {title, ...}}. It
+# shows no refusal's body, only that standard HTTP statuses are used (429 over 10 requests in 10 seconds), so the
+# app names no error expression. Labels and descriptions are our own words.
+format: 2
+app: transistor_fm
+name: Transistor.fm
+category: media
+description: "Podcasts hosted at Transistor.fm: the shows and their episodes, a new episode drafted, changed and published, and the downloads of a show or an episode day by day."
+docs: https://developers.transistor.fm/
+hosts: [api.transistor.fm]
+base_url: https://api.transistor.fm/v1
+sign_in:
+  - id: transistor_fm
+    label: "An API key"
+    fields:
+      - { name: api_key, label: "The API key (Transistor's dashboard: Your Account)", secret: true }
+    headers:
+      x-api-key: "{{ credential.api_key }}"
+check: list_shows
+default_action: list_shows
+actions:
+  list_shows:
+    label: List shows
+    description: "The account's podcasts, each with its id and, in attributes, its title, slug, description, feed address, language and categories; searched by words, or only the private ones."
+    method: GET
+    path: /shows
+    inputs:
+      - { name: query, label: "Words to search for" }
+      - { name: private, label: "Only private shows", kind: boolean }
+    query:
+      query: "{{ input.query }}"
+      private: "{{ input.private }}"
+      "pagination[page]": "1"
+    items: value.data
+    next: "value.meta.currentPage < value.meta.totalPages ? {'pagination[page]': string(value.meta.currentPage + 1)} : null"
+    max_pages: 20
+    output: { id: text, type: text, attributes: record, relationships: record }
+  get_show:
+    label: Look up a show
+    description: "One podcast by its id or its slug: its title, description, feed address, categories, language and the addresses it is listed at."
+    method: GET
+    path: "/shows/{{ input.id }}"
+    inputs:
+      - { name: id, label: "The show's id or slug", required: true }
+    result: value.data
+    output: { id: text, type: text, attributes: record, relationships: record }
+  list_episodes:
+    label: List episodes
+    description: "Episodes, the newest published first unless you say: a show's, those of one status, or those matching words; each with its id and, in attributes, its title, number, season, status, published_at, duration, summary and media address."
+    method: GET
+    path: /episodes
+    inputs:
+      - { name: show_id, label: "The show's id or slug (from List shows)" }
+      - { name: status, label: "Only this status: draft, scheduled or published" }
+      - { name: query, label: "Words to search for" }
+      - { name: order, label: "desc (the newest first, when empty) or asc" }
+    query:
+      show_id: "{{ input.show_id }}"
+      status: "{{ input.status }}"
+      query: "{{ input.query }}"
+      order: "{{ input.order }}"
+      "pagination[page]": "1"
+    items: value.data
+    next: "value.meta.currentPage < value.meta.totalPages ? {'pagination[page]': string(value.meta.currentPage + 1)} : null"
+    max_pages: 20
+    output: { id: text, type: text, attributes: record, relationships: record }
+  get_episode:
+    label: Look up an episode
+    description: "One episode by its id: its title, number, season, status, published_at, duration, summary, description, media and share addresses and transcripts."
+    method: GET
+    path: "/episodes/{{ input.id }}"
+    inputs:
+      - { name: id, label: "The episode's id", required: true }
+    result: value.data
+    output: { id: text, type: text, attributes: record, relationships: record }
+  create_episode:
+    label: Draft an episode
+    description: "A new episode of a show, with its title, summary, audio address and numbers. It is made as a draft: Publish an episode puts it out."
+    write: true
+    method: POST
+    path: /episodes
+    inputs:
+      - { name: show_id, label: "The show's id or slug", required: true }
+      - { name: title, label: "The episode's title" }
+      - { name: summary, label: "A short summary" }
+      - { name: description, label: "The longer description (may hold HTML)" }
+      - { name: audio_url, label: "The audio file's address" }
+      - { name: transcript_text, label: "The transcript, as text" }
+      - { name: author, label: "The author" }
+      - { name: keywords, label: "Keywords, separated by commas" }
+      - { name: image_url, label: "The episode's artwork, by its address" }
+      - { name: season, label: "Season number", kind: number }
+      - { name: number, label: "Episode number", kind: number }
+      - { name: increment_number, label: "Give it the season's next number", kind: boolean }
+      - { name: type, label: "full, trailer or bonus" }
+      - { name: explicit, label: "It has explicit content", kind: boolean }
+      - { name: alternate_url, label: "The episode's own page, when not Transistor's" }
+      - { name: youtube_url, label: "The episode on YouTube" }
+      - { name: email_notifications, label: "E-mail notifications for this episode, on or off", kind: boolean }
+    send:
+      episode:
+        show_id: "{{ input.show_id }}"
+        title: "{{ input.title }}"
+        summary: "{{ input.summary }}"
+        description: "{{ input.description }}"
+        audio_url: "{{ input.audio_url }}"
+        transcript_text: "{{ input.transcript_text }}"
+        author: "{{ input.author }}"
+        keywords: "{{ input.keywords }}"
+        image_url: "{{ input.image_url }}"
+        season: "{{ input.season }}"
+        number: "{{ input.number }}"
+        increment_number: "{{ input.increment_number }}"
+        type: "{{ input.type }}"
+        explicit: "{{ input.explicit }}"
+        alternate_url: "{{ input.alternate_url }}"
+        youtube_url: "{{ input.youtube_url }}"
+        email_notifications: "{{ input.email_notifications }}"
+    result: value.data
+    output: { id: text, type: text, attributes: record, relationships: record }
+  update_episode:
+    label: Change an episode
+    description: "An episode's title, summary, description, audio, numbers and the rest changed; what is left empty stays as it is. Its status is changed by Publish an episode."
+    write: true
+    method: PATCH
+    path: "/episodes/{{ input.id }}"
+    inputs:
+      - { name: id, label: "The episode's id", required: true }
+      - { name: title, label: "The episode's title" }
+      - { name: summary, label: "A short summary" }
+      - { name: description, label: "The longer description (may hold HTML)" }
+      - { name: audio_url, label: "The audio file's address" }
+      - { name: transcript_text, label: "The transcript, as text" }
+      - { name: author, label: "The author" }
+      - { name: keywords, label: "Keywords, separated by commas" }
+      - { name: image_url, label: "The episode's artwork, by its address" }
+      - { name: season, label: "Season number", kind: number }
+      - { name: number, label: "Episode number", kind: number }
+      - { name: type, label: "full, trailer or bonus" }
+      - { name: explicit, label: "It has explicit content", kind: boolean }
+      - { name: alternate_url, label: "The episode's own page, when not Transistor's" }
+      - { name: youtube_url, label: "The episode on YouTube" }
+      - { name: email_notifications, label: "E-mail notifications for this episode, on or off", kind: boolean }
+    send:
+      episode:
+        title: "{{ input.title }}"
+        summary: "{{ input.summary }}"
+        description: "{{ input.description }}"
+        audio_url: "{{ input.audio_url }}"
+        transcript_text: "{{ input.transcript_text }}"
+        author: "{{ input.author }}"
+        keywords: "{{ input.keywords }}"
+        image_url: "{{ input.image_url }}"
+        season: "{{ input.season }}"
+        number: "{{ input.number }}"
+        type: "{{ input.type }}"
+        explicit: "{{ input.explicit }}"
+        alternate_url: "{{ input.alternate_url }}"
+        youtube_url: "{{ input.youtube_url }}"
+        email_notifications: "{{ input.email_notifications }}"
+    result: value.data
+    output: { id: text, type: text, attributes: record, relationships: record }
+  publish_episode:
+    label: Publish an episode
+    description: "An episode published now, scheduled for a time, or taken back to a draft."
+    write: true
+    method: PATCH
+    path: "/episodes/{{ input.id }}/publish"
+    inputs:
+      - { name: id, label: "The episode's id", required: true }
+      - { name: status, label: "published, scheduled or draft", required: true }
+      - { name: published_at, label: "When it is (or was) published, in the podcast's time zone" }
+    send:
+      episode:
+        status: "{{ input.status }}"
+        published_at: "{{ input.published_at }}"
+    result: value.data
+    output: { id: text, type: text, attributes: record, relationships: record }
+  get_analytics:
+    label: A show's downloads by day
+    description: "A show's downloads for each day between two dates (the last 14 days when empty): attributes.downloads is a list of {date, downloads}."
+    method: GET
+    path: "/analytics/{{ input.show_id }}"
+    inputs:
+      - { name: show_id, label: "The show's id or slug", required: true }
+      - { name: start_date, label: "From this day, as dd-mm-yyyy (01-12-2026); needed with an end date" }
+      - { name: end_date, label: "To this day, as dd-mm-yyyy; needed with a start date" }
+    query:
+      start_date: "{{ input.start_date }}"
+      end_date: "{{ input.end_date }}"
+    result: value.data
+    output: { id: text, type: text, attributes: record, relationships: record }
+  get_episodes_analytics:
+    label: A show's downloads by episode
+    description: "The downloads of each of a show's episodes for each day between two dates (the last 7 days when empty): attributes.episodes is a list of {id, title, published_at, downloads}."
+    method: GET
+    path: "/analytics/{{ input.show_id }}/episodes"
+    inputs:
+      - { name: show_id, label: "The show's id or slug", required: true }
+      - { name: start_date, label: "From this day, as dd-mm-yyyy (01-12-2026); needed with an end date" }
+      - { name: end_date, label: "To this day, as dd-mm-yyyy; needed with a start date" }
+    query:
+      start_date: "{{ input.start_date }}"
+      end_date: "{{ input.end_date }}"
+    result: value.data
+    output: { id: text, type: text, attributes: record, relationships: record }
+  get_episode_analytics:
+    label: An episode's downloads by day
+    description: "One episode's downloads for each day between two dates (the last 14 days when empty): attributes.downloads is a list of {date, downloads}."
+    method: GET
+    path: "/analytics/episodes/{{ input.id }}"
+    inputs:
+      - { name: id, label: "The episode's id", required: true }
+      - { name: start_date, label: "From this day, as dd-mm-yyyy (01-12-2026); needed with an end date" }
+      - { name: end_date, label: "To this day, as dd-mm-yyyy; needed with a start date" }
+    query:
+      start_date: "{{ input.start_date }}"
+      end_date: "{{ input.end_date }}"
+    result: value.data
+    output: { id: text, type: text, attributes: record, relationships: record }

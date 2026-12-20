@@ -2,6 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # Resend: made by `openduct app from-openapi` from https://github.com/resend/resend-openapi/blob/90a7e8ecf9ae/resend.yaml (MIT licence) (Resend 1.5.1, OpenAPI 3.1).
 # Checked as made. Change what you like, then run `openduct app check` and `openduct app test` again.
+# email_event: written by hand from Resend's webhooks pages, read 2026-12-14 (https://resend.com/docs/dashboard/webhooks/introduction
+# and /verify-webhooks-requests): each event a {type, created_at, data} posted with svix-id, svix-timestamp and
+# svix-signature headers, signed as Standard Webhooks sign (a whsec_ secret).
 format: 2
 app: resend
 name: Resend
@@ -13,8 +16,15 @@ base_url: "https://api.resend.com"
 sign_in:
   - id: resend
     label: "An access token"
-    fields: [{ name: token, label: "The access token (or API key) it sends as a bearer token", secret: true }]
+    fields:
+      - { name: token, label: "The access token (or API key) it sends as a bearer token", secret: true }
+      - { name: webhook_secret, label: "A webhook's signing secret (whsec_...), for email events", secret: true, optional: true }
     headers: { Authorization: "Bearer {{ credential.token }}" }
+# The service sends an email or a batch of the same key once (a key is kept 24 hours).
+idempotency_key:
+  header: Idempotency-Key
+  docs: https://resend.com/docs/dashboard/emails/idempotency-keys
+  actions: [create_email, batch_email]
 actions:
   list_inboxes:
     label: "Retrieve a list of inboxes"
@@ -129,16 +139,17 @@ actions:
   create_email:
     label: "Send an email"
     write: true
+    sends: email
     method: POST
     path: "/emails"
     inputs:
       - name: idempotency_key
         label: "A unique identifier for the request to ensure emails are only sent once"
       - { name: from, label: "Sender email address", required: true }
-      - { name: to, label: "Recipient email address", required: true }
+      - { name: to, label: "Recipient email address", required: true, recipient: email }
       - { name: subject, label: "Email subject", required: true }
-      - { name: bcc, label: "Bcc recipient email address" }
-      - { name: cc, label: "Cc recipient email address" }
+      - { name: bcc, label: "Bcc recipient email address", recipient: email }
+      - { name: cc, label: "Cc recipient email address", recipient: email }
       - { name: reply_to, label: "Reply-to email address" }
       - { name: html, label: "The HTML version of the message" }
       - { name: text, label: "The plain text version of the message" }
@@ -208,7 +219,7 @@ actions:
     method: POST
     path: "/contacts"
     inputs:
-      - { name: email, label: "Email address of the contact", required: true }
+      - { name: email, label: "Email address of the contact", required: true, recipient: email }
       - { name: first_name, label: "First name of the contact" }
       - { name: last_name, label: "Last name of the contact" }
       - { name: unsubscribed, label: "The Contact's global subscription status", kind: boolean }
@@ -234,9 +245,10 @@ actions:
     inputs:
       - { name: name, label: "Name of the broadcast" }
       - name: segment_id
+        recipient: chat
         label: "Unique identifier of the segment this broadcast will be sent to"
         required: true
-      - { name: audience_id, label: "Use segment_id instead" }
+      - { name: audience_id, label: "Use segment_id instead", recipient: chat }
       - { name: from, label: "The email address of the sender", required: true }
       - { name: subject, label: "The subject line of the email", required: true }
       - { name: reply_to, label: "The email addresses to which replies should be sent", kind: list }
@@ -415,7 +427,7 @@ actions:
     path: "/contacts/{{ input.id }}"
     inputs:
       - { name: id, label: "The Contact ID or email address", required: true }
-      - { name: email, label: "Email address of the contact" }
+      - { name: email, label: "Email address of the contact", recipient: email }
       - { name: first_name, label: "First name of the contact" }
       - { name: last_name, label: "Last name of the contact" }
       - { name: unsubscribed, label: "The Contact's global subscription status", kind: boolean }
@@ -498,3 +510,43 @@ actions:
     path: "/contacts/{{ input.id }}"
     inputs: [{ name: id, label: "The Contact ID or email address", required: true }]
     output: { object: text, id: text, deleted: boolean }
+triggers:
+  email_event:
+    label: An email sent, delivered, bounced, complained about, delayed, opened or clicked
+    description: >-
+      Each event of the emails sent through Resend, as a webhook made in Resend posts it, in one shape: event (sent,
+      delivered, delayed, bounced, soft_bounced, complained, opened, clicked or other), to, message_id, provider,
+      reason, at; and Resend's own as record. Signed, and checked with the webhook's signing secret.
+    inputs:
+      - { name: events, label: "Only these, separated by commas: email.sent, email.delivered, email.bounced, email.complained, email.delivery_delayed, email.opened, email.clicked", description: "all of them when empty" }
+    webhook:
+      signature:
+        header: svix-signature
+        time_header: svix-timestamp
+        signed: "{header.svix-id}.{time}.{body}"
+        encoding: base64
+        prefix: "v1,"
+        separator: " "
+        secret_encoding: base64
+        secret_prefix: whsec_
+      secret: webhook_secret
+      id: "value.type + ':' + ('email_id' in value.data ? value.data.email_id : '') + ':' + value.created_at"
+      only: "input.events == null || input.events == '' || input.events.contains(value.type)"
+      event: >-
+        {'event': value.type == 'email.sent' ? 'sent'
+          : value.type == 'email.delivered' ? 'delivered'
+          : value.type == 'email.delivery_delayed' ? 'delayed'
+          : value.type == 'email.complained' ? 'complained'
+          : value.type == 'email.opened' ? 'opened'
+          : value.type == 'email.clicked' ? 'clicked'
+          : value.type == 'email.bounced' ? ('bounce' in value.data && 'type' in value.data.bounce && value.data.bounce.type == 'Transient' ? 'soft_bounced' : 'bounced')
+          : 'other',
+         'to': 'to' in value.data ? value.data.to : [],
+         'message_id': 'email_id' in value.data ? value.data.email_id : '',
+         'provider': 'resend',
+         'reason': 'bounce' in value.data && 'message' in value.data.bounce ? value.data.bounce.message : '',
+         'at': value.created_at,
+         'record': value}
+      setup: >-
+        In Resend, Webhooks → Add Endpoint: the workflow's address as the endpoint, the events to send; then copy the
+        endpoint's signing secret (whsec_...) into the credential's webhook signing secret.

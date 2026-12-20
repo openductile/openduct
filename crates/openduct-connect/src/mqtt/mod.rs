@@ -426,7 +426,7 @@ fn valid_filter(filter: &str) -> bool {
 // ------------------------------------------------------------------------------------------------------ sink
 
 #[derive(Debug)]
-pub struct MqttSink {
+pub(crate) struct MqttSink {
     options: Options,
     endpoint: Endpoint,
     topic: String,

@@ -106,6 +106,34 @@ pub(crate) struct User {
     pub updated: u64,
     #[serde(default)]
     pub deleted: Option<u64>,
+    /// The people at identity providers this account is: who signs in as it through each (see `sign_in`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<Link>,
+    /// Two-factor sign-in, once on (two_factor.rs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub two_factor: Option<Box<crate::two_factor::TwoFactor>>,
+    /// A secret made to turn it on, waiting for its first code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub two_factor_pending: Option<Box<crate::two_factor::Pending>>,
+}
+
+/// An account signed in to through an identity provider: the provider, and who the person is there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Link {
+    /// The provider's id, as the sign-in file names it.
+    pub provider: String,
+    /// Who the person is at the provider, as it never changes: OpenID Connect's issuer and subject, Entra ID's
+    /// tenant and object id, SAML's NameID, a directory entry's GUID.
+    pub subject: String,
+    /// Whether the account is the installation's admin because the provider's groups said so: taken back when they
+    /// no longer do.
+    #[serde(default)]
+    pub admin: bool,
+    /// SAML: the name and the session the provider gave at the last sign-in, for signing out there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -120,6 +148,9 @@ pub(crate) struct Workspace {
     /// Where the workspace's important alerts go: its own messenger accounts, each named by a credential.
     #[serde(default)]
     pub alerts: Vec<AlertChannel>,
+    /// Whether only sessions signed in with a second factor may open it (two_factor.rs).
+    #[serde(default)]
+    pub two_factor_required: bool,
 }
 
 /// One place a workspace's alerts go: a messenger step's kind, the credential it sends with, and where in it
@@ -178,6 +209,9 @@ pub(crate) struct Member {
     pub by: String,
     #[serde(default)]
     pub deleted: Option<u64>,
+    /// A custom role of the workspace's (roles.rs), by id; `role` is then the built-in role it amounts to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_role: Option<String>,
 }
 
 pub(crate) fn member_key(workspace: &str, user: &str) -> String {
@@ -210,6 +244,18 @@ pub(crate) struct CredentialRecord {
     /// a false one.
     #[serde(default)]
     pub first_seen: Option<u64>,
+    /// Marked a production account: a development or test workspace refuses to run a step with it (the send guard).
+    #[serde(default)]
+    pub production: bool,
+    /// credential sharing: a personal credential's owner (a user id); `None` for one of the workspace's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    /// credential sharing: who besides its owner may use a personal credential in a workflow, by user id.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub people: Vec<String>,
+    /// credential sharing: the other workspaces whose workflows may use it, by id.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workspaces: Vec<String>,
 }
 
 impl CredentialRecord {
@@ -230,6 +276,10 @@ impl CredentialRecord {
             created: Some(at),
             changed: None,
             first_seen: None,
+            production: false,
+            owner: None,
+            people: Vec::new(),
+            workspaces: Vec::new(),
         }
     }
 }
@@ -292,7 +342,7 @@ pub(crate) fn definition_key(workspace: &str, hash: &str) -> String {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct TriggerRecord {
     pub schema: u32,
-    /// The workflow's id: a workflow has one trigger.
+    /// The workflow's id: a workflow has one trigger record.
     pub workflow: String,
     pub workspace: String,
     /// `webhook`, `schedule`, `topic` or `manual`.
@@ -309,8 +359,24 @@ pub(crate) struct TriggerRecord {
     /// For a topic: its name.
     #[serde(default)]
     pub topic: Option<String>,
+    /// For a workflow with several triggers: each one's, by its name (the fields above are its first's).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub several: Vec<NamedTriggerRecord>,
     pub active: bool,
     pub updated: u64,
+}
+
+/// One of a workflow's several triggers, in its trigger record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct NamedTriggerRecord {
+    pub name: String,
+    pub kind: String,
+    #[serde(default)]
+    pub hook: Option<String>,
+    #[serde(default)]
+    pub every_ms: Option<u64>,
+    #[serde(default)]
+    pub topic: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -416,6 +482,15 @@ pub(crate) struct Model {
     /// Each workspace's embedding: the sites that frame it; and the one-time codes taken.
     pub embed_sites: Table<crate::embed::Sites>,
     pub embed_codes: Table<crate::embed::Used>,
+    /// Each workspace's e-mail ledger (keys sent once) and suppression list.
+    pub sends: Table<openduct_flow::sending::Entry>,
+    pub suppressed: Table<openduct_flow::sending::Suppressed>,
+    /// Workspaces' custom roles (roles.rs).
+    pub roles: Table<crate::roles::CustomRole>,
+    /// log streaming: the installation's destinations.
+    pub log_streams: Table<crate::log_streams::Destination>,
+    /// policies: the installation's, and workspaces'.
+    pub policies: Table<crate::policies::Policy>,
 }
 
 impl Model {
@@ -442,6 +517,11 @@ impl Model {
             version_names: Table::open(broker, crate::versions::VERSION_NAMES).await?, // named versions
             embed_sites: Table::open(broker, crate::embed::EMBED_SITES).await?,        // embedding
             embed_codes: Table::open(broker, crate::embed::EMBED_CODES).await?,
+            sends: Table::open(broker, crate::sends::SENDS).await?, // e-mail sent once
+            suppressed: Table::open(broker, crate::sends::SUPPRESSED).await?,
+            roles: Table::open(broker, crate::roles::ROLES).await?, // custom roles
+            log_streams: Table::open(broker, crate::log_streams::LOG_STREAMS).await?, // log streaming
+            policies: Table::open(broker, crate::policies::POLICIES).await?, // policies
         })
     }
 

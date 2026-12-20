@@ -7,7 +7,7 @@ behaviour waits until every broker can handle it.
 ## One broker at a time
 
 1. Stop one broker (SIGTERM: it hands over the partitions it leads, then finishes what is in flight).
-2. Start it again with the new release, same data directory, same settings.
+2. Start it again with the new release, same workspace or data directory, same settings.
 3. Wait until `openduct health --ready` exits 0 on it - it has joined the cluster and caught up - then the next
    broker. `openduct cluster status` shows it holding and leading its share again once its partitions are handed
    back.
@@ -16,7 +16,8 @@ While brokers of two releases run side by side, they speak the newest protocol b
 own protocol between brokers and the one of the release before it. Two releases apart do not talk - upgrade
 through each release in turn.
 
-A single node is upgraded the same way. To have nothing start during it, hold new runs first and wait until nothing
+A single node is upgraded the same way; back it up first (`openduct backup`, [backup and restore](backup.md)), so
+the release before can be put back with what it kept. To have nothing start during it, hold new runs first and wait until nothing
 is running; what comes in meanwhile is kept and runs once runs are released (see
 [holding runs](studio/installation.md#an-upgrade-without-losing-anything)).
 
@@ -55,3 +56,45 @@ upgraded. After that, roll forward.
 A release reads every format of the release before it; a file of a newer format is refused with "written by a
 newer OpenDuct" rather than misread. A release writes a newer format only once the cluster's feature level allows
 it, so the release before can read everything while a rollback is still possible.
+
+## Workflows that behave differently
+
+### A write that may have arrived is not tried again (Unreleased)
+
+Before, `retry: {attempts, wait}` tried a step again after any error but a credential that was missing or refused,
+a timeout included. A `POST` whose answer was lost on the way back - the post was made, the answer never came - was
+then sent again, and a service that ignores the key OpenDuct sends posted it twice.
+
+Now a step whose request changes something (`POST`, `PATCH`, or an app's action marked `write: true`) and may have
+arrived (sent whole, then no answer in time, a connection reset or closed, an answer cut off, a 500, a 502, a 504 or
+an unknown 5xx) is not tried again. It fails at once, and its error ends with *the request was sent and may have
+arrived, so it was not sent again* ([a write is never repeated blindly](studio/runs.md#a-write-is-never-repeated-blindly)).
+These are tried again as before:
+
+- a request never sent: a name that does not resolve, a connection refused, a TLS handshake that failed;
+- an answer a next try can mend, a 429 and a 503 among them;
+- a `GET`, `HEAD`, `OPTIONS`, `PUT` or `DELETE`, an app's action not marked as a write, and a model asked;
+- an app's write whose service honours the key OpenDuct sends, as its app now says: Stripe, Mollie, Chargebee,
+  PayPal's orders, PrintNode's print jobs, Resend's emails, Loops' transactional emails and events, Zendesk's new
+  tickets, and Xero's `POST`s ([apps](apps.md#a-service-that-honours-a-requests-key));
+- a step that says a repeat does no harm: `retry: {attempts: 3, wait: 10s, after_may_have_arrived: true}`.
+
+**What to check.** A step whose `POST` only reads or works something out - a search, a transcription, a
+conversion, a model asked through an HTTP step - is no longer tried again after a timeout. Where sending it twice
+does no harm, add `after_may_have_arrived: true` to its `retry`. A workflow that reads `steps.<name>.error` after
+`on_error: continue` can now read `steps.<name>.error_kind` too.
+
+**Templates.** 825 steps in 518 of the templates in `templates/` set `retry` on a request that changes something.
+Most post a message (Slack, Telegram, Teams, ntfy, Discord), create or change a record (HubSpot, Notion, Airtable,
+Jira, Shopify) or send a text (Twilio, WhatsApp). 24 of them use an action whose service honours the key and are
+tried again as before. The rest now fail at once when the post may have arrived, rather than post it twice. 72 are
+HTTP `POST`s; about half of those only read or convert (OCR, transcription, scraping, a model asked).
+
+**Run again.** Running records again from CatchErr asks first when a record's failed step may have arrived. The API
+(`POST /api/workflows/<id>/failed/run`) answers 409, and runs nothing, unless it says
+`"confirm_may_send_twice": true`.
+
+**Mixed releases.** A history, a journal or a record set aside by this release carries the new fields
+(`error_kind`, `error_status`, `may_send_twice`) and the headers `openduct-error-kind` and
+`openduct-may-send-twice`. The release before reads past them. A record set aside before the upgrade carries no
+kind: it shows as `failed`, and is run again without asking.

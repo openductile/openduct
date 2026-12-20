@@ -84,6 +84,10 @@ of the type, as reading gives them:
 | `topic` | required | The topic to publish on: `/cmd_vel`. |
 | `type` | required | Its message type: `geometry_msgs/msg/Twist`. |
 
+`limits` keeps what is written within bounds: a field's range or allowed values, and how many messages a second,
+minute or hour ([limits](../connectors.md#limits-on-what-reaches-a-device)). A message outside them goes to
+`on_error.topic`.
+
 ```yaml
 name: robot-7-moves
 from:

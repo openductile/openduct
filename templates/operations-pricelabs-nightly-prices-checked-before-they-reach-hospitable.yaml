@@ -1,0 +1,120 @@
+format: 2
+name: Check PriceLabs' nightly prices before they reach Hospitable
+description: >-
+  For hosts whose PriceLabs sends its prices to Hospitable each night. An hour before that, this workflow reads the
+  price PriceLabs recommends for every night of the coming weeks, listing by listing, and checks each against the
+  listing's own minimum and maximum price (with the margin you set). A listing whose prices are all in range is left
+  alone, and PriceLabs sends them as usual. A listing with a night priced under its minimum or over its maximum - a
+  wrong base price, a rule gone astray, a currency mix-up - has its sending switched off in PriceLabs so the bad
+  price never reaches Hospitable or the booking sites, each such night is written to a review list with the price
+  and the limits it broke, and you get one email saying which listings are held and why. Once you have put the
+  listing right, switch its sync back on in PriceLabs. Nothing is sent to a model. Needs: a PriceLabs credential
+  called pricelabs (an API key from Account Settings, API Details), a data table called prices_to_review (columns
+  listing, name, date, price, min, max, reason, found_at), and an email credential called mail. Hospitable itself
+  needs no credential: PriceLabs is what sends it the prices.
+category: Operations
+trigger:
+  # An hour before your PriceLabs sync time (PriceLabs: Account Settings).
+  schedule: { every: day, at: "01:00", timezone: Europe/Lisbon }
+# What a test runs on: an event as this trigger gives it.
+sample:
+  scheduled_at: "2026-12-20T01:00:00Z"
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the booking system as PriceLabs names it in its listings (empty to check every
+      # listing), how many nights ahead to check, how far past a limit a price may be (0.05 is 5%), whether a
+      # listing with a bad price is held back, who is told, and your time zone.
+      pms: '{{ "hospitable" }}'
+      nights: "{{ 60 }}"
+      margin: "{{ 0 }}"
+      hold: "{{ true }}"
+      tell: '{{ "host@example.com" }}'
+      timezone: '{{ "Europe/Lisbon" }}'
+  - name: days
+    set:
+      from: '{{ format_time(parse_time(scheduled_at), "%Y-%m-%d", steps.settings.timezone) }}'
+      to: '{{ format_time(add_time(parse_time(scheduled_at), steps.settings.nights, "days"), "%Y-%m-%d", steps.settings.timezone) }}'
+  - name: listings
+    pricelabs: { action: list_listings, credential: pricelabs, skip_hidden: true, only_syncing_listings: true }
+    retry: { attempts: 3, wait: 30s }
+  - name: checked
+    for_each:
+      items: >-
+        {{ filter(Coalesce(steps.listings, []), l -> And(Or(IsBlank(steps.settings.pms), lower(l.pms) = lower(steps.settings.pms)),
+        Not(IsBlank(l.min)), Not(IsBlank(l.max)))) }}
+      steps:
+        - name: prices
+          pricelabs:
+            action: list_prices
+            credential: pricelabs
+            listing_id: "{{ item.id }}"
+            pms: "{{ item.pms }}"
+            date_from: "{{ steps.days.from }}"
+            date_to: "{{ steps.days.to }}"
+          retry: { attempts: 3, wait: 30s }
+          # A listing PriceLabs cannot answer for tonight is passed over; the others are still checked.
+          on_error: continue
+        # The nights whose price is under the listing's minimum or over its maximum.
+        - name: limits
+          set:
+            min_price: "{{ item.min * (1 - steps.settings.margin) }}"
+            max_price: "{{ item.max * (1 + steps.settings.margin) }}"
+        - name: out_of_range
+          set:
+            nights: >-
+              {{ filter(Coalesce(steps.prices, []), p -> And(IsNumeric(p.price),
+              Or(p.price < steps.limits.min_price, p.price > steps.limits.max_price))) }}
+        - name: bad
+          if:
+            when: "{{ Not(IsEmpty(steps.out_of_range.nights)) }}"
+            then:
+              - name: review_list
+                table:
+                  name: prices_to_review
+                  action: insert
+                  rows: >-
+                    {{ map(steps.out_of_range.nights, p -> {listing: item.id, name: item.name, date: p.date, price: p.price,
+                    min: item.min, max: item.max, reason: if(p.price < steps.limits.min_price, "under the minimum", "over the maximum"),
+                    found_at: format_time(parse_time(scheduled_at))}) }}
+              - name: held
+                if:
+                  when: "{{ steps.settings.hold }}"
+                  then:
+                    - name: sync_off
+                      pricelabs:
+                        action: update_listing
+                        credential: pricelabs
+                        listing_id: "{{ item.id }}"
+                        pms: "{{ item.pms }}"
+                        push_enabled: "false"
+                      retry: { attempts: 3, wait: 30s }
+                      on_error: continue
+        - name: outcome
+          set:
+            listing: "{{ item.id }}"
+            name: "{{ item.name }}"
+            currency: "{{ item.currency }}"
+            read: "{{ IsBlank(steps.prices.error) }}"
+            bad: "{{ steps.out_of_range.nights }}"
+            held: "{{ And(Not(IsEmpty(steps.out_of_range.nights)), steps.settings.hold, IsBlank(steps.sync_off.error)) }}"
+  - name: found
+    set:
+      # Each listing's outcome, as the loop gave it.
+      listings: "{{ filter(map(Coalesce(steps.checked, []), c -> c.outcome), c -> Not(IsEmpty(Coalesce(c.bad, [])))) }}"
+      unread: "{{ filter(map(Coalesce(steps.checked, []), c -> c.outcome), c -> Not(c.read)) }}"
+  - where: "{{ Or(Not(IsEmpty(steps.found.listings)), Not(IsEmpty(steps.found.unread))) }}"
+  - name: tell
+    email:
+      credential: mail
+      to: "{{ steps.settings.tell }}"
+      subject: >-
+        {{ If(IsEmpty(steps.found.listings), "PriceLabs prices could not be read for " & CountRows(steps.found.unread) & " listings",
+        "Prices held back for " & CountRows(steps.found.listings) & " of " & CountRows(steps.checked) & " listings") }}
+      text: >-
+        {{ join(map(steps.found.listings, c -> c.name & " (" & c.listing & "): " & CountRows(c.bad) & " nights out of range, " &
+        if(c.held, "sending switched off in PriceLabs", "NOT held - check it now") & Char(10) &
+        join(map(FirstN(c.bad, 10), p -> "  " & p.date & ": " & p.price & " " & Coalesce(c.currency, "")), Char(10)) &
+        if(CountRows(c.bad) > 10, Char(10) & "  ... and " & (CountRows(c.bad) - 10) & " more, in the prices_to_review table", "")), Char(10) & Char(10)) &
+        If(IsEmpty(steps.found.unread), "", Char(10) & Char(10) & "Could not be read tonight: " & join(map(steps.found.unread, c -> c.name), ", ")) }}
+    retry: { attempts: 3, wait: 30s }

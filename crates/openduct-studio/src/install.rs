@@ -147,6 +147,9 @@ pub(crate) async fn set_up(model: &Model, install: &Install, token: Option<&str>
         created: now(),
         updated: now(),
         deleted: None,
+        links: Vec::new(),
+        two_factor: None,
+        two_factor_pending: None,
     };
     model.workspaces.refresh().await?;
     let none_yet = model
@@ -164,6 +167,7 @@ pub(crate) async fn set_up(model: &Model, install: &Install, token: Option<&str>
             updated: now(),
             deleted: None,
             alerts: Vec::new(),
+            two_factor_required: false,
         };
         let member = Member {
             schema: SCHEMA,
@@ -173,6 +177,7 @@ pub(crate) async fn set_up(model: &Model, install: &Install, token: Option<&str>
             added: now(),
             by: user.id.clone(),
             deleted: None,
+            custom_role: None,
         };
         model.workspaces.put(&workspace.id, &workspace).await?;
         model
@@ -277,6 +282,9 @@ pub(crate) fn passwordless(email: &str, name: &str) -> User {
         created: now(),
         updated: now(),
         deleted: None,
+        links: Vec::new(),
+        two_factor: None,
+        two_factor_pending: None,
     }
 }
 

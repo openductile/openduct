@@ -25,10 +25,19 @@ pub(super) async fn run(
     way: Way,
 ) -> Result<Json, String> {
     let named = fields.get("file").ok_or("file: the recording to transcribe")?;
-    let mut file = files
-        .read(effects, named)
-        .await
-        .map_err(|e| format!("file: {e}"))?;
+    let mut file = match named {
+        // A test run's stand-in for a recording - a sample's, where a real run downloads one - may be text: taken as a
+        // recording, so the step shows what it would send and the steps after it are tried too. A real run's is a file.
+        openduct_expr::Value::Text(t) if effects.samples() && !crate::files::is_file(named) => FileData {
+            name: "recording.wav".to_owned(),
+            media_type: "audio/wav".to_owned(),
+            bytes: std::sync::Arc::new(t.as_bytes().to_vec()),
+        },
+        _ => files
+            .read(effects, named)
+            .await
+            .map_err(|e| format!("file: {e}"))?,
+    };
     file.media_type = crate::ai_media::plain_type(&file);
     if !file.media_type.starts_with("audio/") && !file.media_type.starts_with("video/") {
         return Err(format!(

@@ -38,11 +38,14 @@ pub(super) fn all() -> Value {
             "type": "object",
             "description": "A workflow as written: its name, trigger and steps (the same as its YAML file, in \
                 JSON). See the workflow reference in the docs.",
-            "required": ["name", "trigger", "steps"],
+            "required": ["name", "steps"],
             "properties": {
                 "name": text("Its name, unique in the workspace."),
                 "format": number("2: values in {{ }} are formulas."),
-                "trigger": { "description": "What starts it: manual, webhook, a schedule, an app, a topic..." },
+                "trigger": { "description": "What starts it: manual (when there is none), webhook, a schedule, an app, a topic..." },
+                "triggers": { "type": "array", "items": { "type": "object" }, "description": "In place of trigger: \
+                    several, each with its own name (name, and one trigger's settings); a run's trigger.name says \
+                    which started it." },
                 "steps": { "type": "array", "items": { "type": "object" }, "description": "Its steps, in order." },
                 "notes": { "type": "array", "items": { "type": "object" }, "description": "Notes on the canvas." },
                 "groups": { "type": "array", "items": { "type": "object" }, "description": "Groups on the canvas." },
@@ -62,6 +65,8 @@ pub(super) fn all() -> Value {
             "definition": reference("Definition"),
             "hook": { "type": ["string", "null"], "description": "Its webhook's path, for a webhook trigger." },
             "form": { "type": ["string", "null"], "description": "Its form's path, for a form trigger." },
+            "triggers": { "type": ["array", "null"], "items": { "type": "object" }, "description": "With several \
+                triggers: each one's name, kind and address (hook, form or chat), when it has one." },
             "look": { "type": "array", "items": { "type": "string" }, "description": "What to look at before it is on." },
             "created": when("When it was made"),
             "updated": when("When it last changed"),
@@ -166,6 +171,8 @@ pub(super) fn all() -> Value {
                 "description": "`newest`: the newest item its app trigger finds now, kept nowhere.",
             },
             "input": { "description": "Or the sample input." },
+            "trigger": text("With several triggers: the one it starts from, by name (its sample, its newest item, its own \
+                trigger.name); none asked for, the first."),
             "definition": reference("Definition"),
         })),
         "PreviewBody": object("A preview.", &[], json!({
@@ -174,14 +181,40 @@ pub(super) fn all() -> Value {
                 "description": "`last`: the last input it was given; `newest`: the newest item its app trigger finds now, kept nowhere.",
             },
             "input": { "description": "Or a sample input." },
+            "trigger": text("With several triggers: the one it starts from, by name (its sample, its newest item, its own \
+                trigger.name); none asked for, the first."),
             "definition": reference("Definition"),
         })),
         "TestRun": object("A run that sent nothing.", &["run"], json!({ "run": reference("Run") })),
         "Metrics": object("How its runs went.", &["metrics"], json!({ "metrics": { "type": "object" } })),
+        "Shape": object("What is kept of the shape of each step's answer.", &["shape"], json!({ "shape": {
+            "type": "object",
+            "description": "By step: each path the workflow reads from its answer, with its kind, since when, whether \
+                it has settled and whether some run found it missing. Names and kinds, never a value.",
+        } })),
+        "AcceptShape": object("The step whose new answer is accepted; none: every step's.", &[], json!({
+            "step": text("The step's name."),
+        })),
+        "Sheet": object("A workflow's handover sheet.", &["markdown", "version"], json!({
+            "markdown": text("The sheet, as Markdown: definitions and counts, never a value from a run."),
+            "version": { "type": "integer", "description": "The version it was made from." },
+        })),
     });
     let part2 = json!({
         "Failed": object("Failed runs.", &["failed"], json!({ "failed": { "type": "array", "items": object(
-            "A failed run.", &[], json!({ "run": text("Its id."), "error": text("Why."), "event": { "description": "Its input." } })
+            "A failed run.", &[], json!({
+                "run": text("Its id."), "error": text("Why."), "event": { "description": "Its input." },
+                "error_kind": {
+                    "type": "string", "enum": ["not_sent", "answered", "may_have_arrived", "failed"],
+                    "description": "What its failed step's request came to: never sent, answered, sent and perhaps \
+                                    arrived though no answer settled it, or no request of its own.",
+                },
+                "may_send_twice": {
+                    "type": "boolean",
+                    "description": "Its failed step's request changes something and may have arrived: running it \
+                                    again may do that twice.",
+                },
+            })
         ) } })),
         "Queued": object("Failed runs queued again.", &["queued"], json!({
             "queued": number("How many."),
@@ -193,6 +226,12 @@ pub(super) fn all() -> Value {
                 "description": "failed_step: the steps that had ended are taken as the run's history kept them, and the \
                                 step that failed sends the same key; start: every step runs again, with new keys.",
             },
+            "confirm_may_send_twice": {
+                "type": "boolean", "default": false,
+                "description": "Run them again though some failed at a step whose request may have arrived (their \
+                                may_send_twice): that request may be done twice. Without it, such records are not \
+                                run again and the answer is 409.",
+            },
         })),
         "Waiting": object("Runs waiting.", &["waiting"], json!({ "waiting": { "type": "array", "items": object(
             "A run waiting.", &["run", "step", "kind"], json!({
@@ -201,6 +240,19 @@ pub(super) fn all() -> Value {
             })
         ) } })),
         "File": { "type": "string", "format": "binary", "description": "The file." },
+        "LinkList": object("File links that still work.", &["on", "links"], json!({
+            "on": { "type": "boolean", "description": "Whether the installation's admin turned file links on." },
+            "links": { "type": "array", "items": object("A file link: never its address.", &["id", "expires_at"], json!({
+                "id": text("Its id."), "workflow": text("The workflow whose run made it."), "step": text("Its step."),
+                "name": text("The file's name."), "type": text("The file's media type."), "size": number("Its bytes."),
+                "made": text("When it was made (ISO 8601)."), "expires_at": text("When it stops working (ISO 8601)."),
+                "downloads": { "type": ["integer", "null"], "description": "How many it allows; null: as many as asked for." },
+                "downloads_left": { "type": ["integer", "null"] },
+            })) },
+        })),
+        "Revoked": object("A link revoked.", &["id", "revoked"], json!({
+            "id": text("Its id."), "revoked": { "type": "boolean" },
+        })),
         "Credential": object("A credential: never its values.", &["name", "kind"], json!({
             "name": text("Its name."),
             "kind": text("Its kind, as smtp or slack_bot."),

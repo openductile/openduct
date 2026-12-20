@@ -23,7 +23,7 @@ const WORK_TIME: Duration = Duration::from_secs(60);
 const MAX_ATTACHMENTS: usize = 10;
 
 /// Work on a file's bytes, done off the run's own thread and bounded in time.
-async fn work<T: Send + 'static>(
+pub(crate) async fn work<T: Send + 'static>(
     job: impl FnOnce() -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
     match tokio::time::timeout(WORK_TIME, tokio::task::spawn_blocking(job)).await {
@@ -46,12 +46,17 @@ pub(crate) async fn file_of(
 ) -> Result<FileData, String> {
     let given = expression.evaluate(env).map_err(|e| format!("file: {e}"))?;
     match &given {
-        Value::Text(t) if !is_file(&given) => Ok(FileData {
-            name: "text".to_owned(),
-            media_type: "text/plain".to_owned(),
-            bytes: Arc::new(t.as_bytes().to_vec()),
-        }),
+        Value::Text(t) if !is_file(&given) => Ok(text_file(t)),
         _ => files.read(effects, &given).await,
+    }
+}
+
+/// Text given where a file goes, as a file of that text.
+fn text_file(text: &str) -> FileData {
+    FileData {
+        name: "text".to_owned(),
+        media_type: "text/plain".to_owned(),
+        bytes: Arc::new(text.as_bytes().to_vec()),
     }
 }
 
@@ -548,12 +553,16 @@ pub(crate) async fn attachments(
             if out.len() >= MAX_ATTACHMENTS {
                 return Err(format!("attachments: at most {MAX_ATTACHMENTS} files"));
             }
-            out.push(
-                files
+            out.push(match &item {
+                // A test run's stand-in for a file - a kept case's or a sample's - may be its text, as any other step
+                // that takes a file reads it (`file_of`); an app's upload reads no file in a test run at all. A real
+                // run's attachment is a file.
+                Value::Text(t) if effects.samples() && !is_file(&item) => text_file(t),
+                _ => files
                     .read(effects, &item)
                     .await
                     .map_err(|e| format!("attachments[{i}]: {e}"))?,
-            );
+            });
         }
     }
     Ok(out)

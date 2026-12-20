@@ -1,0 +1,95 @@
+format: 2
+name: "News to social posts: the report's buttons in Telegram"
+description: >-
+  The other half of "News to social posts, approved in Telegram, published once": what happens when someone presses a
+  button under its report. "It's on the profile" marks that platform's post sent in the data table social_posts and
+  sends nothing. "Not there - send" publishes that one post again, and "Send what is not confirmed" each post of the
+  draft that is not marked sent - one at a time, a few seconds apart, by "News to social posts: publish one platform's
+  post", which never sends a post the table holds as sent. The press is answered at once, and a message says what
+  came of it. Only the Telegram users you name may press; others are told no. Nothing is sent to a model. Needs: the
+  Telegram credential called telegram - the bot's address set to this workflow (a bot has one), with its webhook
+  secret - and the credentials the publishing workflow needs. Before it goes live, choose the publishing workflow in
+  the Run a workflow step.
+category: Marketing
+trigger:
+  telegram: { when: update, credential: telegram }
+# What a test runs on: a button press as the trigger gives it.
+sample:
+  kind: button
+  data: "send|3f9c0a7e51d24b88|facebook"
+  callback_query_id: "4382bfdwdsb323b2d9"
+  from: { id: 111222333, is_bot: false, first_name: Lena }
+  chat_id: -1001234567890
+  message_id: 7
+  text: ""
+  message: { message_id: 7, chat: { id: -1001234567890, type: group } }
+steps:
+  - name: settings
+    set:
+      # Change this to your own: the Telegram user ids allowed to press (empty: anyone in the chat).
+      allowed: "{{ [111222333] }}"
+  - name: a_press
+    where: '{{ And(value.kind = "button", IsMatch(value.data, "^(on|send|retry)\|[0-9a-f]{16}(\|[a-z]+)?$")) }}'
+  - name: press
+    set:
+      action: '{{ First(Split(value.data, "|")) }}'
+      draft_id: '{{ Index(Split(value.data, "|"), 2) }}'
+      platform: '{{ If(CountRows(Split(value.data, "|")) >= 3, Index(Split(value.data, "|"), 3), "") }}'
+      allowed: "{{ Or(IsEmpty(steps.settings.allowed), CountIf(steps.settings.allowed As a, a = value.from.id) > 0) }}"
+  - name: answered
+    telegram:
+      action: answer_button
+      credential: telegram
+      callback_query_id: "{{ value.callback_query_id }}"
+      text: '{{ If(steps.press.allowed, "On it", "Only the people this bot names may do that") }}'
+    retry: { attempts: 2, wait: 5s }
+  - name: may
+    where: "{{ steps.press.allowed }}"
+  - name: what
+    switch:
+      cases:
+        - label: on the profile
+          when: '{{ steps.press.action = "on" }}'
+          steps:
+            - name: marked
+              table:
+                name: social_posts
+                action: update
+                where: { draft_id: "{{ steps.press.draft_id }}", platform: "{{ steps.press.platform }}" }
+                set: { status: sent, error: "marked sent by a person", at: "{{ Now() }}" }
+        - label: send again
+          when: '{{ Or(steps.press.action = "send", steps.press.action = "retry") }}'
+          steps:
+            - name: not_confirmed
+              table:
+                name: social_posts
+                action: get
+                where: >-
+                  {{ And(row.draft_id = steps.press.draft_id, row.status <> "sent", row.status <> "not approved",
+                  Or(steps.press.action = "retry", row.platform = steps.press.platform)) }}
+            - name: sent_again
+              for_each:
+                items: "{{ Coalesce(steps.not_confirmed, []) }}"
+                at_once: 1
+                steps:
+                  - name: post
+                    run_workflow:
+                      workflow: marketing-news-to-social-posts-publish-one-platform
+                      input: >-
+                        {{ { draft_id: item.draft_id, platform: item.platform, text: item.text, link: item.link_to_story,
+                        title: item.title, image: item.image } }}
+                    on_error: continue
+                  - name: gap
+                    wait: 5s
+  - name: told
+    telegram:
+      action: send
+      credential: telegram
+      chat_id: "{{ value.chat_id }}"
+      text: >-
+        {{ If(steps.press.action = "on", Upper(steps.press.platform) & ": marked sent, nothing sent.",
+        If(IsEmpty(Coalesce(steps.sent_again, [])), "Nothing to send: every post of this draft is marked sent.",
+        Concat(steps.sent_again, Upper(Coalesce(post.result.platform, "a platform")) & ": " &
+        Switch(Coalesce(post.result.status, "unknown"), "sent", "sent " & post.result.link,
+        "unknown - check the profile (" & Left(Coalesce(post.result.error, post.error, "no answer"), 120) & ")"), Char(10)))) }}
+    retry: { attempts: 3, wait: 20s }

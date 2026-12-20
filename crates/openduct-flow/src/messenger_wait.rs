@@ -11,15 +11,43 @@
 //! opened by a messenger's preview answers nothing: the page it opens takes the answer with one more press.
 //!
 //! This is a reply that lets a waiting run go on - not a messenger starting a workflow.
+//!
+//! Once it is decided or expires, the question's message is changed to say so, its buttons taken away (`update:
+//! false` leaves it); before it expires, `remind:` asks again in its thread ([`remind`], [`follow`]).
+//!
+//! An approval with `answer: in_chat` is answered by the press of a button in the chat itself, with no page in
+//! between, where the messenger's buttons call back ([`in_chat`]); `show:` puts named fields in its message ([`show`]).
 
 use openduct_expr::{Env, Value};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as Json, json};
 
 use crate::run::Effects;
 use crate::template::{Format, Template};
 
+pub(crate) mod files; // the files an approval is about, sent with it
+pub(crate) mod follow; // reminders sent, and the message changed once it is decided
+pub mod in_chat; // an approval answered by a press in the chat
+pub(crate) mod remind; // reminders before it expires, working hours
+pub(crate) mod show; // named fields shown in an approval's message
+
+pub(crate) use remind::{Asked, Reminders};
+
 /// The settings `via` takes.
-const SETTINGS: &[&str] = &["app", "credential", "to", "team", "text", "subject", "button"];
+const SETTINGS: &[&str] = &[
+    "app",
+    "credential",
+    "to",
+    "team",
+    "text",
+    "subject",
+    "button",
+    "update",
+    "answer",
+    "change",
+    "show",
+    "files",
+];
 /// The longest message sent, in characters (Discord takes 2,000; the others more).
 const MAX_TEXT: usize = 1_900;
 /// The longest button label.
@@ -86,6 +114,25 @@ pub struct Via {
     subject: Option<Template>,
     /// A form's button in the message.
     button: String,
+    /// Its message changed once the question is decided or expires (`update: false` leaves it as sent).
+    pub update: bool,
+    /// Answered by a press of its buttons in the chat, with no page in between (`answer: in_chat`).
+    pub in_chat: bool,
+    /// A third button, Change: rejected, with a comment that asks for a change (`change: true`, with `in_chat`).
+    pub change: bool,
+    /// The fields of the run's value its message shows (`show`).
+    pub(crate) show: Vec<show::Show>,
+    /// The run's files sent with it (`files`): each gives a file, or a list of them.
+    pub(crate) files: Vec<Template>,
+}
+
+/// Where a question's page is, and who asks: its link, and what a file's link made for it is listed under.
+pub(crate) struct Asking<'a> {
+    pub link: &'a str,
+    pub workflow: &'a str,
+    pub step: &'a str,
+    /// When the question expires: how long a file's link lasts (7 days at most).
+    pub until_ms: i64,
 }
 
 fn text_of(v: Option<&Json>) -> Option<&str> {
@@ -151,6 +198,37 @@ pub(crate) fn read(source: &Json, at: &str, how: (&str, Format)) -> Result<Via, 
         Some(b) if !b.trim().is_empty() && b.chars().count() <= MAX_LABEL => b.to_owned(),
         Some(_) => return Err(format!("{at}.button: 1 to {MAX_LABEL} characters")),
     };
+    let update = match s.get("update") {
+        None | Some(Json::Null) => true,
+        Some(Json::Bool(b)) => *b,
+        Some(_) => {
+            return Err(format!(
+                "{at}.update: false leaves the message as sent once it is decided"
+            ));
+        }
+    };
+    let in_chat = match text_of(s.get("answer")) {
+        None | Some("page") => false,
+        Some("in_chat") if in_chat::calls_back(messenger) => true,
+        Some("in_chat") => {
+            return Err(format!(
+                "{at}.answer: in_chat is for telegram, slack, discord and whatsapp, whose buttons call back - {}'s \
+                 open the page",
+                messenger.app()
+            ));
+        }
+        Some(_) => return Err(format!("{at}.answer: in_chat, or page (the default)")),
+    };
+    let change = match s.get("change") {
+        None | Some(Json::Null | Json::Bool(false)) => false,
+        Some(Json::Bool(true)) if in_chat => true,
+        Some(Json::Bool(true)) => {
+            return Err(format!(
+                "{at}.change: a Change button answers in the chat (answer: in_chat)"
+            ));
+        }
+        Some(_) => return Err(format!("{at}.change: true adds a Change button")),
+    };
     Ok(Via {
         messenger,
         credential,
@@ -159,15 +237,95 @@ pub(crate) fn read(source: &Json, at: &str, how: (&str, Format)) -> Result<Via, 
         text: template("text")?,
         subject,
         button,
+        update,
+        in_chat,
+        change,
+        show: show::read(s.get("show"), &format!("{at}.show"), how)?,
+        files: match s.get("files") {
+            None | Some(Json::Null) => Vec::new(),
+            Some(Json::String(t)) => vec![file_template(t, &format!("{at}.files"), how)?],
+            Some(Json::Array(list)) if (1..=files::MAX_FILES).contains(&list.len()) => list
+                .iter()
+                .enumerate()
+                .map(|(i, t)| match t {
+                    Json::String(t) => file_template(t, &format!("{at}.files[{i}]"), how),
+                    _ => Err(format!("{at}.files[{i}]: a formula giving a run's file")),
+                })
+                .collect::<Result<_, _>>()?,
+            Some(_) => {
+                return Err(format!(
+                    "{at}.files: a formula giving a run's file, or a list of up to {} of them",
+                    files::MAX_FILES
+                ));
+            }
+        },
     })
 }
 
-/// A button of the message: its label, its address, and whether it says yes (`primary`) or no (`danger`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Button {
+/// A formula of `via.files`: it gives a run's file, so it is one.
+fn file_template(t: &str, at: &str, how: (&str, Format)) -> Result<Template, String> {
+    if !crate::template::is_worked_out(t) {
+        return Err(format!(
+            "{at}: a formula giving a run's file, as '{{{{ steps.render.file }}}}'"
+        ));
+    }
+    Template::read(t, how.0, how.1).map_err(|e| format!("{at}: {e}"))
+}
+
+/// A button of the message: its label, its address, and whether it says yes (`primary`) or no (`danger`) - or, for
+/// one answered in the chat, the press it calls back with instead of an address ([`in_chat`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Button {
     pub label: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub url: String,
-    pub style: &'static str,
+    pub style: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub data: String,
+}
+
+impl Button {
+    /// Slack's button: a link, or one that calls back with its press.
+    pub(crate) fn slack(&self, i: usize) -> Json {
+        let mut b = Map::new();
+        b.insert("type".to_owned(), json!("button"));
+        b.insert(
+            "text".to_owned(),
+            json!({ "type": "plain_text", "text": self.label }),
+        );
+        if self.data.is_empty() {
+            b.insert("url".to_owned(), json!(self.url));
+        } else {
+            b.insert("action_id".to_owned(), json!(format!("openduct-{i}")));
+            b.insert("value".to_owned(), json!(self.data));
+        }
+        if matches!(self.style.as_str(), "primary" | "danger") {
+            b.insert("style".to_owned(), json!(self.style));
+        }
+        Json::Object(b)
+    }
+
+    /// Telegram's button under a message (an inline keyboard's).
+    pub(crate) fn telegram(&self) -> Json {
+        if self.data.is_empty() {
+            json!({ "text": self.label, "url": self.url })
+        } else {
+            json!({ "text": self.label, "callback_data": self.data })
+        }
+    }
+
+    /// Discord's button: a link, or a bot's that calls back (green for yes, red for no, grey otherwise).
+    pub(crate) fn discord(&self) -> Json {
+        if self.data.is_empty() {
+            return json!({ "type": 2, "style": 5, "label": self.label, "url": self.url });
+        }
+        let style = match self.style.as_str() {
+            "primary" => 3,
+            "danger" => 4,
+            _ => 2,
+        };
+        json!({ "type": 2, "style": style, "label": self.label, "custom_id": self.data })
+    }
 }
 
 /// The message, worked out for the run.
@@ -182,7 +340,7 @@ pub(crate) struct Message {
     pub subject: String,
 }
 
-fn cut(text: &str, most: usize) -> String {
+pub(crate) fn cut(text: &str, most: usize) -> String {
     if text.chars().count() <= most {
         return text.to_owned();
     }
@@ -205,31 +363,49 @@ pub(crate) fn message(
             .transpose()
             .map(Option::unwrap_or_default)
     };
-    let body = match &via.text {
+    let mut body = match &via.text {
         Some(_) => render(&via.text, "text")?,
         None => form.description.clone(),
     };
+    // The fields of the run's value it shows.
+    if !via.show.is_empty() {
+        let value: Json = serde_json::from_str(&env.value.to_json()).unwrap_or(Json::Null);
+        let shown = show::lines(&via.show, &value, env)?;
+        body = if body.trim().is_empty() {
+            shown
+        } else {
+            format!("{body}\n\n{shown}")
+        };
+    }
+    // What an approval is about, on a line of its own at the end.
+    if let Some(about) = form.approval.as_ref().map(|a| &a.about).filter(|a| !a.is_empty()) {
+        body = if body.trim().is_empty() {
+            format!("About: {about}")
+        } else {
+            format!("{body}\n\nAbout: {about}")
+        };
+    }
     let choose = |choice: &str| {
         let joiner = if link.contains('?') { '&' } else { '?' };
         format!("{link}{joiner}choice={choice}")
     };
     let buttons = match &form.approval {
-        Some(a) => vec![
-            Button {
-                label: cut(&a.approve, MAX_LABEL),
-                url: choose("approve"),
-                style: "primary",
-            },
-            Button {
-                label: cut(&a.reject, MAX_LABEL),
-                url: choose("reject"),
-                style: "danger",
-            },
-        ],
+        // A button for each answer it offers - approve and reject, or its own choices.
+        Some(a) => a
+            .offered()
+            .into_iter()
+            .map(|o| Button {
+                label: cut(&o.label, MAX_LABEL),
+                url: choose(&o.value),
+                style: o.style.to_owned(),
+                data: String::new(),
+            })
+            .collect(),
         None => vec![Button {
             label: via.button.clone(),
             url: link.to_owned(),
-            style: "primary",
+            style: "primary".to_owned(),
+            data: String::new(),
         }],
     };
     let to = render(&via.to, "to")?.trim().to_owned();
@@ -284,11 +460,7 @@ fn link_text(text: &str) -> String {
 pub(crate) fn action(messenger: Messenger, kind: &str, m: &Message) -> (&'static str, Json) {
     let mut inputs = match messenger {
         Messenger::Slack => {
-            let elements: Vec<Json> = m
-                .buttons
-                .iter()
-                .map(|b| json!({ "type": "button", "text": { "type": "plain_text", "text": b.label }, "url": b.url, "style": b.style }))
-                .collect();
+            let elements: Vec<Json> = m.buttons.iter().enumerate().map(|(i, b)| b.slack(i)).collect();
             let words = if m.body.is_empty() {
                 format!("*{}*", slack_text(&m.title))
             } else {
@@ -307,11 +479,7 @@ pub(crate) fn action(messenger: Messenger, kind: &str, m: &Message) -> (&'static
             )
         }
         Messenger::Telegram => {
-            let row: Vec<Json> = m
-                .buttons
-                .iter()
-                .map(|b| json!({ "text": b.label, "url": b.url }))
-                .collect();
+            let row: Vec<Json> = m.buttons.iter().map(Button::telegram).collect();
             (
                 "send",
                 json!({ "chat_id": m.to, "text": plain(m), "buttons": [row] }),
@@ -329,11 +497,7 @@ pub(crate) fn action(messenger: Messenger, kind: &str, m: &Message) -> (&'static
             )
         }
         Messenger::Discord => {
-            let row: Vec<Json> = m
-                .buttons
-                .iter()
-                .map(|b| json!({ "type": 2, "style": 5, "label": b.label, "url": b.url }))
-                .collect();
+            let row: Vec<Json> = m.buttons.iter().map(Button::discord).collect();
             (
                 "send_message",
                 json!({
@@ -408,6 +572,18 @@ pub(crate) fn action(messenger: Messenger, kind: &str, m: &Message) -> (&'static
                 json!({ "card": card, "text": m.title, "space": m.to }),
             )
         }
+        // Reply buttons, when it is answered in the chat (their titles at most 20 characters, the text 1,024).
+        Messenger::WhatsApp if m.buttons.iter().any(|b| !b.data.is_empty()) => {
+            let buttons: Vec<Json> = m
+                .buttons
+                .iter()
+                .map(|b| json!({ "id": b.data, "title": cut(&b.label, 20) }))
+                .collect();
+            (
+                "send_buttons",
+                json!({ "to": m.to, "text": cut(&plain(m), 1_024), "buttons": buttons }),
+            )
+        }
         Messenger::WhatsApp => ("send", json!({ "to": m.to, "text": with_links(m) })),
         // E-mail is not an app's action: see `email`.
         Messenger::Email => ("", Json::Null),
@@ -451,16 +627,58 @@ pub(crate) fn email(m: &Message) -> (String, String) {
     (with_links(m), html)
 }
 
-/// Sends the question of a form step or an approval whose page is at `link`: what the messenger answered.
-pub(crate) async fn send(
+/// Asks the question of a form step or an approval whose page is at `link`: the message sent - its buttons pressed in
+/// the chat, when it answers there and the run is one that waits - and what the messenger answered.
+pub(crate) async fn ask(
     effects: &dyn Effects,
     files: &crate::files::RunFiles,
     via: &Via,
     form: &crate::forms::Form,
-    link: &str,
+    asking: &Asking<'_>,
+    env: &Env<'_>,
+) -> Result<(Message, Value), String> {
+    let link = asking.link;
+    let mut m = message(via, form, link, env)?;
+    let token = link
+        .rsplit_once("/waits/")
+        .map(|(_, t)| t)
+        .filter(|t| crate::waits::is_token(t));
+    if let (true, Some(approval), Some(waits), Some(token)) =
+        (via.in_chat, &form.approval, effects.waits(), token)
+    {
+        let presses = waits.presses(token, via.change).await?;
+        m.buttons = in_chat::buttons(approval, &presses);
+    }
+    // The files it is about: uploaded with it where they fit, a link to each other one.
+    let attached = if via.files.is_empty() {
+        files::Attached::default()
+    } else {
+        let kind = effects.credential(&via.credential)?.kind;
+        let named = files::named(effects, files, via, env).await?;
+        files::attached(effects, via, &kind, named, asking).await
+    };
+    if !attached.lines.is_empty() {
+        let lines = attached.lines.join("\n");
+        m.body = if m.body.trim().is_empty() {
+            lines
+        } else {
+            format!("{}\n\n{lines}", m.body)
+        };
+    }
+    let answer = send(effects, files, via, &m, (link, &attached.uploads), env).await?;
+    Ok((m, answer))
+}
+
+/// Sends `m`, the question of a form step or an approval whose page is at `link`: what the messenger answered.
+async fn send(
+    effects: &dyn Effects,
+    files: &crate::files::RunFiles,
+    via: &Via,
+    m: &Message,
+    (link, uploads): (&str, &[files::Upload]),
     env: &Env<'_>,
 ) -> Result<Value, String> {
-    let m = message(via, form, link, env)?;
+    let m = m.clone();
     let credential = effects.credential(&via.credential)?;
     if via.messenger == Messenger::Email {
         if !matches!(credential.kind.as_str(), "smtp" | "test") {
@@ -476,6 +694,8 @@ pub(crate) async fn send(
                 .filter(|a| !a.is_empty())
                 .map(str::to_owned)
                 .collect();
+        // Its own message id, so a reminder or the word that it was decided goes in the same conversation.
+        let message_id = follow::message_id(&credential, link);
         let request = crate::run::EmailRequest {
             credential,
             to,
@@ -485,7 +705,9 @@ pub(crate) async fn send(
             subject: m.subject.clone(),
             text: Some(text),
             html: Some(html),
-            attachments: Vec::new(),
+            attachments: uploads.iter().map(|u| u.data.clone()).collect(),
+            message_id,
+            in_reply_to: None,
         };
         return effects.email(request).await;
     }
@@ -498,7 +720,28 @@ pub(crate) async fn send(
             app.name, credential.kind
         ));
     }
+    if m.buttons.iter().any(|b| !b.data.is_empty()) && credential.kind.ends_with("_webhook") {
+        return Err(format!(
+            "via: {} is a webhook: a button answered in the chat needs a bot's credential",
+            via.credential
+        ));
+    }
     let (name, inputs) = action(via.messenger, &credential.kind, &m);
+    if uploads.is_empty() {
+        return run_action(effects, files, (app, &via.credential), name, inputs, env).await;
+    }
+    files::send_with(effects, files, (app, via), (name, inputs), (&m, uploads), env).await
+}
+
+/// Runs an app's action with these inputs, through the credential named: what it answered.
+pub(crate) async fn run_action(
+    effects: &dyn Effects,
+    files: &crate::files::RunFiles,
+    (app, credential): (&'static crate::app_files::AppDef, &str),
+    name: &str,
+    inputs: Json,
+    env: &Env<'_>,
+) -> Result<Value, String> {
     let mut given = Vec::new();
     if let Json::Object(fields) = inputs {
         for (k, v) in fields {
@@ -508,8 +751,9 @@ pub(crate) async fn send(
     let defined = crate::model::Defined {
         app,
         action: name.to_owned(),
-        credential: via.credential.clone(),
+        credential: credential.to_owned(),
         inputs: given,
+        sending: None,
     };
     crate::run::defined::run(effects, files, &defined, env)
         .await

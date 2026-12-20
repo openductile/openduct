@@ -12,13 +12,25 @@
 # https://maps.googleapis.com/maps/api/geocode/json with address, components, region, language and key; a status
 # other than OK or ZERO_RESULTS, with error_message, on an answer of 200). Refusals of the Routes API come as
 # {error: {code, message, status}}.
+# Places: from Google's Places API (New) pages, read 2026-12-19:
+# https://developers.google.com/maps/documentation/places/web-service/text-search (POST
+# https://places.googleapis.com/v1/places:searchText with textQuery, includedType, languageCode, regionCode,
+# locationBias as a circle of up to 50,000 m - a restriction takes a rectangle only - pageSize 1 to 20 and pageToken;
+# at most 60 places over its pages, every other field the same on each page; X-Goog-FieldMask is required and its
+# fields set the price: id alone is Essentials, name, address, location, types, status and the Maps link are Pro,
+# phone, website, rating, count of ratings and opening hours are Enterprise), .../nearby-search (POST
+# /v1/places:searchNearby with locationRestriction.circle, includedTypes, maxResultCount 1 to 20, rankPreference
+# POPULARITY or DISTANCE, no pages), .../place-details (GET /v1/places/{id}, the mask's fields without "places."),
+# .../policies and section 15 of https://cloud.google.com/maps-platform/terms/maps-service-terms (a place's id may
+# be kept; its latitude and longitude for 30 days; other content is not to be stored; "Google Maps" named as the
+# source where it is shown; never on another map).
 format: 2
 app: google_maps
 name: Google Maps
 category: data
-description: "Addresses found on the map, routes with travel times (in traffic, too) and the best order for several stops, and travel times between many places at once."
+description: "Addresses found on the map, places by trade and area with their ratings and contact details, routes with travel times (in traffic, too) and the best order for several stops, and travel times between many places at once."
 docs: https://developers.google.com/maps/documentation/routes
-hosts: [routes.googleapis.com, maps.googleapis.com]
+hosts: [routes.googleapis.com, maps.googleapis.com, places.googleapis.com]
 base_url: https://routes.googleapis.com
 sign_in:
   - id: google_maps
@@ -139,3 +151,164 @@ actions:
         'duration_seconds': has(e.duration) ? int(double(e.duration.replace('s', ''))) : 0,
         'duration_minutes': has(e.duration) ? int(double(e.duration.replace('s', '')) / 60.0 + 0.5) : 0})
     output: { origin_index: number, destination_index: number, found: boolean, distance_meters: number, duration_seconds: number, duration_minutes: number }
+  search_places:
+    label: Search places
+    description: >-
+      The places Google Maps finds for words such as "plumbers in Leeds": each with its id, name, address, position,
+      types and Maps link, and - when asked - its website, phone, rating and opening hours; up to 60.
+      It runs on your own Google Maps key, and what `fields` asks for sets what Google charges. Google's terms let you keep a place's id for good and its latitude and longitude for 30 days; read the rest again when you need it rather than storing it, name Google Maps as the source where you show it, and never show it on another map.
+    method: POST
+    base_url: https://places.googleapis.com
+    path: /v1/places:searchText
+    page_in: body
+    headers:
+      X-Goog-FieldMask: '{{ "places.id" & Concat(ForAll(If(CountRows(Coalesce(input.fields, [])) = 0, ["name", "address", "location", "types", "status", "maps_url"], input.fields) As f, Switch(Lower(f), "name", ",places.displayName", "address", ",places.formattedAddress", "location", ",places.location", "types", ",places.types", "status", ",places.businessStatus", "maps_url", ",places.googleMapsUri", "website", ",places.websiteUri", "phone", ",places.nationalPhoneNumber,places.internationalPhoneNumber", "rating", ",places.rating", "ratings", ",places.userRatingCount", "hours", ",places.regularOpeningHours", "")), Value, "") & ",nextPageToken" }}'
+    inputs:
+      - { name: query, label: "What to look for, as you would type it into Google Maps (plumbers in Leeds)", required: true }
+      - { name: type, label: "Only places of this type, as Google names it (such as plumber, cafe, dentist)" }
+      - { name: near, label: "Prefer places around this point: latitude,longitude (such as 53.8008,-1.5491)" }
+      - { name: radius, label: "How far around it, in metres (5000 when empty, up to 50000)", kind: number }
+      - { name: language, label: "The language of the answer (such as en or de)" }
+      - { name: region, label: "The country the search is made from (two letters, such as gb)" }
+      - { name: max, label: "At most this many places (20 when empty, up to 60)", kind: number }
+      - name: fields
+        label: "What to ask for about each place: name, address, location, types, status, maps_url (these when empty), website, phone, rating, ratings, hours"
+        kind: list
+        description: "What is asked for sets what Google charges for the request: name, address, location, types, status and maps_url are its Pro price; website, phone, rating, ratings (how many) and hours its Enterprise price. The id always comes."
+    refuse: "has(input.fields) && input.fields != null && input.fields.exists(f, !(lowerAscii(string(f)) in ['id', 'name', 'address', 'location', 'types', 'status', 'maps_url', 'website', 'phone', 'rating', 'ratings', 'hours'])) ? 'fields takes id, name, address, location, types, status, maps_url, website, phone, rating, ratings, hours: not ' + input.fields.filter(f, !(lowerAscii(string(f)) in ['id', 'name', 'address', 'location', 'types', 'status', 'maps_url', 'website', 'phone', 'rating', 'ratings', 'hours'])).map(f, string(f)).join(', ') : null"
+    send:
+      textQuery: "{{ input.query }}"
+      includedType: "{{ input.type }}"
+      locationBias: '{{ If(IsBlank(input.near), Blank(), { circle: { center: { latitude: Value(Trim(Index(Split(input.near, ","), 1))), longitude: Value(Trim(Index(Split(input.near, ","), 2))) }, radius: Min(Max(Value(Coalesce(input.radius, 5000)), 1), 50000) } }) }}'
+      languageCode: "{{ input.language }}"
+      regionCode: "{{ input.region }}"
+      pageSize: '{{ Min(Max(Value(Coalesce(input.max, 20)), 1), 20) }}'
+    error: >-
+      status == 403 && type(value) == map && has(value.error) && has(value.error.status) && value.error.status == 'PERMISSION_DENIED'
+        ? 'the Places API (New) is not enabled for this key, or the key may not use it. Google says: ' + value.error.message
+        : null
+    items: >-
+      has(value.places) ? value.places.map(p, {
+        'id': p.id,
+        'name': has(p.displayName) ? p.displayName.text : null,
+        'address': has(p.formattedAddress) ? p.formattedAddress : null,
+        'lat': has(p.location) ? p.location.latitude : null,
+        'lng': has(p.location) ? p.location.longitude : null,
+        'types': has(p.types) ? p.types : [],
+        'status': has(p.businessStatus) ? p.businessStatus : null,
+        'maps_url': has(p.googleMapsUri) ? p.googleMapsUri : null,
+        'website': has(p.websiteUri) ? p.websiteUri : null,
+        'phone': has(p.nationalPhoneNumber) ? p.nationalPhoneNumber : null,
+        'phone_international': has(p.internationalPhoneNumber) ? p.internationalPhoneNumber : null,
+        'rating': has(p.rating) ? p.rating : null,
+        'ratings': has(p.userRatingCount) ? p.userRatingCount : null,
+        'hours': has(p.regularOpeningHours) && has(p.regularOpeningHours.weekdayDescriptions)
+          ? p.regularOpeningHours.weekdayDescriptions : []}) : []
+    # Google gives 20 a page and 60 in all: the second and third pages ask only for what is still wanted.
+    next: >-
+      !has(value.nextPageToken) || value.nextPageToken == '' || !has(input.max) || input.max == null ? null
+        : page == null
+          ? (int(input.max) > 20 ? {'pageToken': value.nextPageToken, 'pageSize': int(input.max) >= 40 ? 20 : int(input.max) - 20} : null)
+          : (int(input.max) > 40 && int(page.pageSize) == 20 ? {'pageToken': value.nextPageToken, 'pageSize': int(input.max) >= 60 ? 20 : int(input.max) - 40} : null)
+    max_pages: 3
+    output: { id: text, name: text, address: text, lat: number, lng: number, types: list, status: text, maps_url: text, website: text, phone: text, phone_international: text, rating: number, ratings: number, hours: list }
+  nearby_places:
+    label: Find places near a point
+    description: >-
+      The places within a distance of a point, of the types given: the best known first, or the nearest; up to 20.
+      It runs on your own Google Maps key, and what `fields` asks for sets what Google charges. Google's terms let you keep a place's id for good and its latitude and longitude for 30 days; read the rest again when you need it rather than storing it, name Google Maps as the source where you show it, and never show it on another map.
+    method: POST
+    base_url: https://places.googleapis.com
+    path: /v1/places:searchNearby
+    headers:
+      X-Goog-FieldMask: '{{ "places.id" & Concat(ForAll(If(CountRows(Coalesce(input.fields, [])) = 0, ["name", "address", "location", "types", "status", "maps_url"], input.fields) As f, Switch(Lower(f), "name", ",places.displayName", "address", ",places.formattedAddress", "location", ",places.location", "types", ",places.types", "status", ",places.businessStatus", "maps_url", ",places.googleMapsUri", "website", ",places.websiteUri", "phone", ",places.nationalPhoneNumber,places.internationalPhoneNumber", "rating", ",places.rating", "ratings", ",places.userRatingCount", "hours", ",places.regularOpeningHours", "")), Value, "") }}'
+    inputs:
+      - { name: near, label: "The point: latitude,longitude (such as 53.8008,-1.5491; Find an address on the map gives them)", required: true }
+      - { name: radius, label: "How far around it, in metres (1000 when empty, up to 50000)", kind: number }
+      - { name: types, label: "Only places of these types, as Google names them (such as cafe, bakery)", kind: list }
+      - { name: nearest_first, label: "The nearest first, not the best known", kind: boolean }
+      - { name: language, label: "The language of the answer (such as en or de)" }
+      - { name: region, label: "The country the search is made from (two letters, such as gb)" }
+      - { name: max, label: "At most this many places (20 when empty, which is the most)", kind: number }
+      - name: fields
+        label: "What to ask for about each place: name, address, location, types, status, maps_url (these when empty), website, phone, rating, ratings, hours"
+        kind: list
+        description: "What is asked for sets what Google charges for the request: name, address, location, types, status and maps_url are its Pro price; website, phone, rating, ratings (how many) and hours its Enterprise price. The id always comes."
+    refuse: "has(input.fields) && input.fields != null && input.fields.exists(f, !(lowerAscii(string(f)) in ['id', 'name', 'address', 'location', 'types', 'status', 'maps_url', 'website', 'phone', 'rating', 'ratings', 'hours'])) ? 'fields takes id, name, address, location, types, status, maps_url, website, phone, rating, ratings, hours: not ' + input.fields.filter(f, !(lowerAscii(string(f)) in ['id', 'name', 'address', 'location', 'types', 'status', 'maps_url', 'website', 'phone', 'rating', 'ratings', 'hours'])).map(f, string(f)).join(', ') : null"
+    send:
+      locationRestriction:
+        circle:
+          center:
+            latitude: '{{ Value(Trim(Index(Split(input.near, ","), 1))) }}'
+            longitude: '{{ Value(Trim(Index(Split(input.near, ","), 2))) }}'
+          radius: '{{ Min(Max(Value(Coalesce(input.radius, 1000)), 1), 50000) }}'
+      includedTypes: "{{ input.types }}"
+      rankPreference: '{{ If(input.nearest_first = true, "DISTANCE", Blank()) }}'
+      languageCode: "{{ input.language }}"
+      regionCode: "{{ input.region }}"
+      maxResultCount: '{{ Min(Max(Value(Coalesce(input.max, 20)), 1), 20) }}'
+    error: >-
+      status == 403 && type(value) == map && has(value.error) && has(value.error.status) && value.error.status == 'PERMISSION_DENIED'
+        ? 'the Places API (New) is not enabled for this key, or the key may not use it. Google says: ' + value.error.message
+        : null
+    items: >-
+      has(value.places) ? value.places.map(p, {
+        'id': p.id,
+        'name': has(p.displayName) ? p.displayName.text : null,
+        'address': has(p.formattedAddress) ? p.formattedAddress : null,
+        'lat': has(p.location) ? p.location.latitude : null,
+        'lng': has(p.location) ? p.location.longitude : null,
+        'types': has(p.types) ? p.types : [],
+        'status': has(p.businessStatus) ? p.businessStatus : null,
+        'maps_url': has(p.googleMapsUri) ? p.googleMapsUri : null,
+        'website': has(p.websiteUri) ? p.websiteUri : null,
+        'phone': has(p.nationalPhoneNumber) ? p.nationalPhoneNumber : null,
+        'phone_international': has(p.internationalPhoneNumber) ? p.internationalPhoneNumber : null,
+        'rating': has(p.rating) ? p.rating : null,
+        'ratings': has(p.userRatingCount) ? p.userRatingCount : null,
+        'hours': has(p.regularOpeningHours) && has(p.regularOpeningHours.weekdayDescriptions)
+          ? p.regularOpeningHours.weekdayDescriptions : []}) : []
+    output: { id: text, name: text, address: text, lat: number, lng: number, types: list, status: text, maps_url: text, website: text, phone: text, phone_international: text, rating: number, ratings: number, hours: list }
+  place:
+    label: Get a place
+    description: >-
+      One place by its id (as a search or Find an address on the map gives it): its name, address, position, types
+      and Maps link, and - when asked - its website, phone, rating and opening hours, as they are now.
+      It runs on your own Google Maps key, and what `fields` asks for sets what Google charges. Google's terms let you keep a place's id for good and its latitude and longitude for 30 days; read the rest again when you need it rather than storing it, name Google Maps as the source where you show it, and never show it on another map.
+    method: GET
+    base_url: https://places.googleapis.com
+    path: "/v1/places/{{ input.id }}"
+    headers:
+      X-Goog-FieldMask: '{{ "id" & Concat(ForAll(If(CountRows(Coalesce(input.fields, [])) = 0, ["name", "address", "location", "types", "status", "maps_url"], input.fields) As f, Switch(Lower(f), "name", ",displayName", "address", ",formattedAddress", "location", ",location", "types", ",types", "status", ",businessStatus", "maps_url", ",googleMapsUri", "website", ",websiteUri", "phone", ",nationalPhoneNumber,internationalPhoneNumber", "rating", ",rating", "ratings", ",userRatingCount", "hours", ",regularOpeningHours", "")), Value, "") }}'
+    inputs:
+      - { name: id, label: "The place's id (such as ChIJ...)", required: true }
+      - { name: language, label: "The language of the answer (such as en or de)" }
+      - { name: region, label: "The country it is read from (two letters, such as gb)" }
+      - name: fields
+        label: "What to ask for about each place: name, address, location, types, status, maps_url (these when empty), website, phone, rating, ratings, hours"
+        kind: list
+        description: "What is asked for sets what Google charges for the request: name, address, location, types, status and maps_url are its Pro price; website, phone, rating, ratings (how many) and hours its Enterprise price. The id always comes."
+    refuse: "has(input.fields) && input.fields != null && input.fields.exists(f, !(lowerAscii(string(f)) in ['id', 'name', 'address', 'location', 'types', 'status', 'maps_url', 'website', 'phone', 'rating', 'ratings', 'hours'])) ? 'fields takes id, name, address, location, types, status, maps_url, website, phone, rating, ratings, hours: not ' + input.fields.filter(f, !(lowerAscii(string(f)) in ['id', 'name', 'address', 'location', 'types', 'status', 'maps_url', 'website', 'phone', 'rating', 'ratings', 'hours'])).map(f, string(f)).join(', ') : null"
+    query: { languageCode: "{{ input.language }}", regionCode: "{{ input.region }}" }
+    error: >-
+      status == 403 && type(value) == map && has(value.error) && has(value.error.status) && value.error.status == 'PERMISSION_DENIED'
+        ? 'the Places API (New) is not enabled for this key, or the key may not use it. Google says: ' + value.error.message
+        : null
+    result: >-
+      {
+        'id': value.id,
+        'name': has(value.displayName) ? value.displayName.text : null,
+        'address': has(value.formattedAddress) ? value.formattedAddress : null,
+        'lat': has(value.location) ? value.location.latitude : null,
+        'lng': has(value.location) ? value.location.longitude : null,
+        'types': has(value.types) ? value.types : [],
+        'status': has(value.businessStatus) ? value.businessStatus : null,
+        'maps_url': has(value.googleMapsUri) ? value.googleMapsUri : null,
+        'website': has(value.websiteUri) ? value.websiteUri : null,
+        'phone': has(value.nationalPhoneNumber) ? value.nationalPhoneNumber : null,
+        'phone_international': has(value.internationalPhoneNumber) ? value.internationalPhoneNumber : null,
+        'rating': has(value.rating) ? value.rating : null,
+        'ratings': has(value.userRatingCount) ? value.userRatingCount : null,
+        'hours': has(value.regularOpeningHours) && has(value.regularOpeningHours.weekdayDescriptions)
+          ? value.regularOpeningHours.weekdayDescriptions : []}
+    output: { id: text, name: text, address: text, lat: number, lng: number, types: list, status: text, maps_url: text, website: text, phone: text, phone_international: text, rating: number, ratings: number, hours: list }

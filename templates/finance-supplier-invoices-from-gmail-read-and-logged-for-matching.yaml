@@ -1,0 +1,212 @@
+format: 2
+name: "Supplier invoices from Gmail, read and logged for matching"
+description: >-
+  One of four templates that match supplier invoices against delivery notes with nothing silently lost; the others
+  are "Delivery note photos from Google Drive, read and logged for matching", "A supplier invoice matched against
+  its delivery notes" and "Supplier documents: when one fails, mark it failed and say which file". Suppliers e-mail
+  their invoices - an XML e-invoice attached, or only a PDF - and each one gets a row in the data table
+  supplier_documents the moment it is picked up (received), moved on as it goes (read, then matched, mismatch or
+  needs review; failed when a run stops), so what did not make it is a filter, not a search. The invoice file is
+  kept in your Invoices folder in Google Drive, for the person who checks it. An XML invoice is read with ParseXML,
+  its fields taken in one marked step (UBL; change that step for another format); a PDF alone is read by a model,
+  which gives typed fields - with a second model as fallback when the first is busy or out of quota. The same
+  invoice twice (the same supplier and invoice number) is caught by the data table supplier_invoices and marked
+  needs review, never matched again. Each invoice read is then matched by "A supplier invoice matched against its
+  delivery notes". What reaches a model: only a PDF invoice that came without XML, whole; never the XML ones. Needs:
+  a Gmail credential called gmail, a Google Drive credential called google-drive, AI credentials called model and
+  second-model (its fallback), and the data tables supplier_documents (doc_key, kind, source, file_name, link,
+  supplier, supplier_key, number, order_ref, status, note and error as text, lines as JSON, at a datetime) and
+  supplier_invoices (supplier_key and invoice_number, text). Before it goes live, choose the matching workflow in the
+  Run a workflow step, and the failure workflow under When a run fails, also send it to.
+category: Finance
+# The e-mails it picks up: change the search to fit how your suppliers write.
+trigger:
+  gmail:
+    when: new_email
+    credential: gmail
+    q: "has:attachment (filename:xml OR filename:pdf) (invoice OR rechnung OR facture OR factura) -from:me"
+    every: 10m
+# on_failure: <the id of "Supplier documents: when one fails, mark it failed and say which file">
+# What a test runs on: an e-mail as the trigger gives it, with an XML e-invoice and its PDF.
+sample:
+  id: 18d2c0ffee5ba11a
+  thread_id: 18d2c0ffee5ba11a
+  from: Hillside Clay Works <invoices@hillside-clay.example>
+  to: accounts@pots.example
+  subject: Invoice HCW-2026-0412 for order PO-1188
+  date: "Fri, 11 Dec 2026 08:02:00 +0000"
+  snippet: Please find attached invoice HCW-2026-0412 for your order PO-1188.
+  labels: [INBOX, UNREAD]
+  message:
+    payload:
+      mimeType: multipart/mixed
+      parts:
+        - mimeType: text/plain
+          body: { size: 64 }
+        - mimeType: application/xml
+          filename: HCW-2026-0412.xml
+          body: { attachmentId: ANGjdJ_xml_example, size: 6120 }
+        - mimeType: application/pdf
+          filename: HCW-2026-0412.pdf
+          body: { attachmentId: ANGjdJ_pdf_example, size: 48211 }
+steps:
+  - name: settings
+    set:
+      # Change this to your own: the Drive folder the invoices are kept in (its id, the end of its address).
+      folder_id: '{{ "1Inv0ic3sIn" }}'
+  - name: mail
+    set:
+      # The attachments, one level down or two (a message inside a message).
+      files: >-
+        {{ ForAll(Filter(Flatten([Coalesce(value.message.payload.parts, []), Flatten(ForAll(Coalesce(value.message.payload.parts, []) As p,
+        Coalesce(p.parts, [])))]) As p, And(Not(IsBlank(p.filename)), Not(IsBlank(p.body.attachmentId)))) As p,
+        { name: p.filename, id: p.body.attachmentId, xml: Or(EndsWith(Lower(p.filename), ".xml"), EndsWith(Lower(Coalesce(p.mimeType, "")), "xml")),
+          pdf: EndsWith(Lower(p.filename), ".pdf") }) }}
+  - name: chosen
+    set:
+      # The XML e-invoice when there is one; the PDF otherwise.
+      file: "{{ Coalesce(First(Filter(steps.mail.files, xml)), First(Filter(steps.mail.files, pdf))) }}"
+      # The e-mail's row in the ledger.
+      key: '{{ "invoice:" & value.id }}'
+  # The ledger's row, taken the moment the e-mail is picked up - even one whose invoice file cannot be found.
+  - name: picked_up
+    table:
+      name: supplier_documents
+      action: upsert
+      key: doc_key
+      row:
+        doc_key: "{{ steps.chosen.key }}"
+        kind: invoice
+        source: email
+        file_name: '{{ Coalesce(steps.chosen.file.name, "e-mail: " & Left(Coalesce(value.subject, ""), 150)) }}'
+  - name: received
+    table:
+      name: supplier_documents
+      action: update
+      where: "{{ And(row.doc_key = steps.chosen.key, IsBlank(row.status)) }}"
+      set: { status: received, at: "{{ Now() }}" }
+  - name: no_file
+    if:
+      when: "{{ IsBlank(steps.chosen.file) }}"
+      then:
+        - name: told_no_file
+          table:
+            name: supplier_documents
+            action: update
+            where: { doc_key: "{{ steps.chosen.key }}" }
+            set: { status: needs review, note: "no XML or PDF invoice found among the attachments", at: "{{ Now() }}" }
+  - name: has_invoice
+    where: "{{ Not(IsBlank(steps.chosen.file)) }}"
+  - name: attachment
+    gmail: { action: get_attachment, credential: gmail, message_id: "{{ value.id }}", attachment_id: "{{ steps.chosen.file.id }}" }
+    retry: { attempts: 3, wait: 30s }
+  - name: as_file
+    convert:
+      format: base64
+      base64: '{{ Substitute(Substitute(steps.attachment.data, "-", "+"), "_", "/") }}'
+      name: "{{ steps.chosen.file.name }}"
+  - name: kept
+    google_drive:
+      action: upload_file
+      credential: google-drive
+      file: "{{ steps.as_file }}"
+      name: "{{ steps.chosen.file.name }}"
+      folder_id: "{{ steps.settings.folder_id }}"
+    retry: { attempts: 3, wait: 30s }
+  - name: content
+    set:
+      # An XML attachment's text; one that is not XML after all is left for a person (needs review).
+      xml: '{{ If(steps.chosen.file.xml, Base64Decode(Substitute(Substitute(steps.attachment.data, "-", "+"), "_", "/")), "") }}'
+  - name: read
+    if:
+      when: "{{ steps.chosen.file.xml }}"
+      then:
+        # THE XML MAPPING: an e-invoice in UBL 2.1 (Peppol BIS, XRechnung UBL). For another format - such as CII
+        # (Factur-X, ZUGFeRD) - change this one step, keeping the fields it gives: supplier, number, order_ref, lines.
+        - name: from_xml
+          set:
+            invoice: >-
+              {{ With({ d: If(StartsWith(Trim(steps.content.xml), "<"), ParseXML(steps.content.xml).Invoice, Blank()) },
+              { supplier: Coalesce(d.AccountingSupplierParty.Party.PartyName.Name, d.AccountingSupplierParty.Party.PartyLegalEntity.RegistrationName, ""),
+                number: Coalesce(d.ID, ""),
+                order_ref: Coalesce(d.OrderReference.ID, ""),
+                lines: ForAll(Flatten([Coalesce(d.InvoiceLine, [])]) As l,
+                  { code: Coalesce(l.Item.SellersItemIdentification.ID, l.Item.StandardItemIdentification.ID, ""),
+                    description: Coalesce(l.Item.Name, l.Item.Description, ""),
+                    quantity: Value(Coalesce(l.InvoicedQuantity.'#text', l.InvoicedQuantity, "0")),
+                    unit: Coalesce(l.InvoicedQuantity.'@unitCode', "") }) }) }}
+      else:
+        - name: from_pdf
+          extract:
+            credential: model
+            fallback: [second-model]
+            files: "{{ steps.as_file }}"
+            instructions: Read the supplier's invoice. Give each line as printed; leave a field empty when it is not on the invoice.
+            schema:
+              type: object
+              properties:
+                supplier: { type: string }
+                number: { type: string, description: "the invoice's own number" }
+                order_ref: { type: string, description: "the buyer's order number or reference the invoice names" }
+                lines:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      code: { type: string, description: "the product's code or article number, empty when none" }
+                      description: { type: string }
+                      quantity: { type: number }
+                      unit: { type: string, description: "as printed: pcs, kg, m ..." }
+                    required: [description, quantity]
+              required: [supplier, number, lines]
+          retry: { attempts: 2, wait: 1m }
+          # A PDF neither model could read is kept for a person (needs review, with why), not dropped.
+          on_error: continue
+  - name: invoice
+    set:
+      supplier: '{{ Trim(Coalesce(steps.from_xml.invoice.supplier, steps.from_pdf.json.supplier, "")) }}'
+      supplier_key: '{{ RegexReplace(Lower(Coalesce(steps.from_xml.invoice.supplier, steps.from_pdf.json.supplier, "")), "[^\p{L}\p{N}]+", "") }}'
+      number: '{{ Trim(Coalesce(steps.from_xml.invoice.number, steps.from_pdf.json.number, "")) }}'
+      order_ref: '{{ Upper(RegexReplace(Coalesce(steps.from_xml.invoice.order_ref, steps.from_pdf.json.order_ref, ""), "[^A-Za-z0-9]", "")) }}'
+      lines: "{{ Coalesce(steps.from_xml.invoice.lines, steps.from_pdf.json.lines, []) }}"
+  # The same supplier and invoice number twice: kept once, by one run at a time.
+  # The same supplier and invoice number seen before: updated, not inserted. Only for an invoice whose both were read.
+  - name: known
+    if:
+      when: "{{ And(Not(IsBlank(steps.invoice.supplier_key)), Not(IsBlank(steps.invoice.number))) }}"
+      then:
+        - name: first_time
+          table:
+            name: supplier_invoices
+            action: upsert
+            key: [supplier_key, invoice_number]
+            row: { supplier_key: "{{ steps.invoice.supplier_key }}", invoice_number: "{{ steps.invoice.number }}" }
+  - name: logged
+    table:
+      name: supplier_documents
+      action: update
+      where: { doc_key: "{{ steps.chosen.key }}" }
+      set:
+        link: "{{ steps.kept.webViewLink }}"
+        supplier: "{{ steps.invoice.supplier }}"
+        supplier_key: "{{ steps.invoice.supplier_key }}"
+        number: "{{ steps.invoice.number }}"
+        order_ref: "{{ steps.invoice.order_ref }}"
+        lines: "{{ steps.invoice.lines }}"
+        status: >-
+          {{ If(Or(IsBlank(steps.invoice.number), IsBlank(steps.invoice.order_ref), IsEmpty(steps.invoice.lines)), "needs review",
+          If(Coalesce(steps.first_time.updated, 0) > 0, "needs review", "read")) }}
+        note: >-
+          {{ If(Coalesce(steps.first_time.updated, 0) > 0, "the same invoice was received before: not matched again",
+          If(Not(IsBlank(steps.from_pdf.error)), "could not be read: " & Left(steps.from_pdf.error, 300),
+          If(Or(IsBlank(steps.invoice.number), IsBlank(steps.invoice.order_ref), IsEmpty(steps.invoice.lines)),
+          "no invoice number, order reference or lines could be read", ""))) }}
+        at: "{{ Now() }}"
+  - name: can_match
+    where: >-
+      {{ And(Coalesce(steps.first_time.updated, 0) = 0, Not(IsBlank(steps.invoice.number)), Not(IsBlank(steps.invoice.order_ref)),
+      Not(IsEmpty(steps.invoice.lines))) }}
+  - name: matched
+    run_workflow:
+      workflow: finance-supplier-invoice-matched-against-its-delivery-notes
+      input: '{{ { order_ref: steps.invoice.order_ref } }}'

@@ -405,9 +405,13 @@ async fn checked(state: &State, call: &Call, given: &str, need: Role) -> Result<
             created: token.created,
             updated: token.created,
             deleted: None,
+            links: Vec::new(),
+            two_factor: None,
+            two_factor_pending: None,
         },
         workspace,
         role,
+        custom: None,
     })
 }
 

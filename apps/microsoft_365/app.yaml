@@ -2,6 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # The SharePoint actions and triggers: written by hand from Microsoft Graph's v1.0 reference
 # (https://github.com/microsoftgraph/microsoft-graph-docs-contrib at 951930b591f9, CC BY 4.0), read 2026-11-27.
+# add_event's attendees, key and online meeting: from Graph's "Create event" and the event resource
+# (https://learn.microsoft.com/en-us/graph/api/user-post-events and .../resources/event), read 2026-12-19: the server
+# sends invitations to all attendees when the event is made and this cannot be set; transactionId is an identifier
+# of the client's "for the server to avoid redundant POST operations in case of client retries"; isOnlineMeeting with
+# onlineMeetingProvider teamsForBusiness gives onlineMeeting.joinUrl.
 format: 2
 app: microsoft_365
 name: Microsoft 365
@@ -61,7 +66,7 @@ actions:
     method: POST
     path: /me/sendMail
     inputs:
-      - { name: to, label: "To: an email address", required: true }
+      - { name: to, label: "To: an email address", required: true, recipient: email }
       - { name: subject, label: Subject, required: true }
       - { name: text, label: The message, required: true }
     send:
@@ -83,10 +88,15 @@ actions:
     query: { startDateTime: "{{ input.from }}", endDateTime: "{{ input.to }}", "$top": "100" }
     items: value.value
     next: "value['@odata.nextLink']"
-    output: &event { id: text, subject: text, start: record, end: record, location: record, organizer: record, attendees: list, webLink: text }
+    output: &event { id: text, subject: text, start: record, end: record, location: record, organizer: record, attendees: list, webLink: text, onlineMeeting: record, transactionId: text }
   add_event:
     label: Add a calendar event
-    description: A new event in the signed-in calendar, with its title, start, end and time zone.
+    description: >-
+      A new event in the signed-in calendar, with its title, start, end and time zone, what it is about, where, and
+      the people asked to it. Microsoft e-mails an invitation to everyone listed when the event is made, and that
+      cannot be turned off: list people only when they should be told. Give the same key for the same booking: it
+      is sent as the event's transaction id, which Microsoft uses to keep a request made twice from adding a
+      second event. With online_meeting the event gets a Teams link.
     write: true
     method: POST
     path: /me/events
@@ -95,10 +105,21 @@ actions:
       - { name: start, label: "Starts (such as 2026-11-20T10:00:00)", required: true }
       - { name: end, label: "Ends (such as 2026-11-20T11:00:00)", required: true }
       - { name: time_zone, label: "Its time zone (such as Eastern Standard Time, or UTC)", required: true }
+      - { name: description, label: What it is about }
+      - { name: location, label: Where it is }
+      - { name: attendees, label: "Who is asked: a list of emails. Microsoft e-mails each an invitation at once", kind: list, recipient: attendees }
+      - { name: key, label: "A key of your own for this booking (an order number, a request's id): sent as the transaction id" }
+      - { name: online_meeting, label: "Add a Teams link", kind: boolean }
     send:
       subject: "{{ input.title }}"
+      body: '{{ If(IsBlank(input.description), Blank(), { contentType: "text", content: input.description }) }}'
       start: { dateTime: "{{ input.start }}", timeZone: "{{ input.time_zone }}" }
       end: { dateTime: "{{ input.end }}", timeZone: "{{ input.time_zone }}" }
+      location: '{{ If(IsBlank(input.location), Blank(), { displayName: input.location }) }}'
+      attendees: '{{ If(CountRows(Coalesce(input.attendees, [])) = 0, Blank(), ForAll(input.attendees As e, { emailAddress: { address: e }, type: "required" })) }}'
+      transactionId: "{{ input.key }}"
+      isOnlineMeeting: '{{ If(input.online_meeting = true, true, Blank()) }}'
+      onlineMeetingProvider: '{{ If(input.online_meeting = true, "teamsForBusiness", Blank()) }}'
     output: *event
   add_excel_row:
     label: Add a row to an Excel table
@@ -647,7 +668,7 @@ actions:
     method: POST
     path: /invitations
     inputs:
-      - { name: email, label: "Their email", required: true }
+      - { name: email, label: "Their email", required: true, recipient: email }
       - { name: redirect_url, label: "Where they land once they accept (such as https://myapps.microsoft.com)", required: true }
       - { name: display_name, label: Their name }
       - { name: send_email, label: "Send them the invitation email", kind: boolean }

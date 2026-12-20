@@ -29,6 +29,7 @@ mod api;
 mod ask;
 mod html;
 mod pg; // vector stores
+pub(crate) mod retrievers;
 pub(crate) mod split;
 mod sql;
 mod store;
@@ -59,7 +60,7 @@ const MODEL_WAIT: Duration = Duration::from_secs(60);
 #[derive(Debug, Clone)]
 pub enum Retrieval {
     Split(Split),
-    Store(Store),
+    Store(Box<Store>),
     Ask(Box<Ask>),
 }
 
@@ -166,6 +167,12 @@ pub struct Search {
     /// The lowest score a piece found may have.
     pub min_score: Option<f64>,
     pub rerank: Option<Rerank>,
+    /// How many other wordings of the query a model writes, each searched too (0: none).
+    pub queries: usize,
+    /// Each passage found cut by a model to the sentences that answer the query.
+    pub compress: bool,
+    /// The model that rewords and cuts, when the search does either.
+    pub helper: Option<retrievers::Helper>,
 }
 
 /// What a `vector_store` step does.
@@ -182,7 +189,7 @@ pub enum StoreAction {
         /// A document added again loses the pieces it no longer has.
         replace: bool,
     },
-    Search(Search),
+    Search(Box<Search>),
     /// Every piece of these documents (a source, or a list of them).
     Delete {
         sources: Compiled,

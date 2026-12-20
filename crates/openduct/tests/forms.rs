@@ -310,8 +310,10 @@ fn an_approval_waits_across_a_crash_and_takes_one_answer_from_its_page() {
     until(20, "nothing waiting any more", || {
         waiting(&studio, &signed, &id).is_empty()
     });
-    let (status, _) = page(&studio, "GET", &path, &[], None);
-    assert_eq!(status, 404, "a one-time address is gone once used");
+    // A late press: never an address that seems never to have been; closed, with nothing taken.
+    let (status, html) = page(&studio, "GET", &path, &[], None);
+    assert_eq!(status, 200, "{html}");
+    assert!(html.contains("This request is closed"), "{html}");
     stop(running);
 }
 

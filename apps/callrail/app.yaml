@@ -1,0 +1,149 @@
+# Copyright 2026 Ductile AI, Inc
+# SPDX-License-Identifier: Apache-2.0
+# CallRail: written by hand from CallRail's API v3 reference (https://apidocs.callrail.com/, read 2026-12-19; its
+# changelog's last entry is December 3, 2026): Authorization (an API key as "Token token=..."), Offset Pagination
+# (page, per_page; page, per_page, total_pages, total_records in the answer), Relative Pagination (calls only:
+# relative_pagination=true, answered with next_page and has_next_page), Field Selection (fields=), Filtering by
+# Date (date_range, "recent" by default: the last 7 days; start_date and end_date), Listing All Calls ({calls}),
+# Listing All Accounts ({accounts}), Retrieving a Single Call, Listing All Conversations ({conversations}) and Send a Text Message under Text
+# Messages, Listing All Leads ({leads}), Listing All Companies ({companies}), and the refusal {"error": "..."}.
+# Labels and descriptions are our own words.
+format: 2
+app: callrail
+name: CallRail
+category: phone
+description: "CallRail call tracking: the calls a business got with who called and from which campaign, its text conversations, its leads and companies, and a text sent to a customer."
+docs: https://apidocs.callrail.com/
+hosts: [api.callrail.com]
+base_url: https://api.callrail.com/v3
+sign_in:
+  - id: callrail
+    label: An API key
+    fields:
+      - { name: api_key, label: "An API key of your CallRail user", secret: true }
+      - { name: account_id, label: "The account's id: the number after /a/ in CallRail's address in your browser, or the ACC... id List accounts gives" }
+    headers: { Authorization: "Token token={{ credential.api_key }}" }
+error: "status >= 400 && type(value) == map && has(value.error) ? string(value.error) : null"
+check: list_accounts
+default_action: list_calls
+actions:
+  list_calls:
+    label: List calls
+    description: >-
+      The account's calls, newest first, every page - of the last 7 days unless you give a date range or dates -
+      each with the caller, the tracking number, how long it lasted, and its source, tags and lead status.
+    method: GET
+    path: "/a/{{ credential.account_id }}/calls.json"
+    inputs:
+      - { name: date_range, label: "A standard range: recent (the last 7 days, when empty), today, yesterday, last_7_days, ..." }
+      - { name: start_date, label: "From this day or time on, such as 2026-12-01 (instead of a range)" }
+      - { name: end_date, label: "Up to this day or time, such as 2026-12-19" }
+      - { name: company_id, label: "Only calls to one company's numbers (COM...)" }
+      - { name: direction, label: "Only inbound or outbound calls" }
+      - { name: answer_status, label: "Only answered, missed or voicemail calls" }
+      - { name: lead_status, label: "Only good_lead, not_a_lead or not_scored calls" }
+      - { name: fields, label: "Fields to add to each call, separated by commas", description: "CallRail gives a call's source, tags, note and many more only when asked. When empty: source, source_name, tags, lead_status, company_id, company_name." }
+    query:
+      date_range: "{{ input.date_range }}"
+      start_date: "{{ input.start_date }}"
+      end_date: "{{ input.end_date }}"
+      company_id: "{{ input.company_id }}"
+      direction: "{{ input.direction }}"
+      answer_status: "{{ input.answer_status }}"
+      lead_status: "{{ input.lead_status }}"
+      fields: '{{ Coalesce(input.fields, "source,source_name,tags,lead_status,company_id,company_name") }}'
+      relative_pagination: "true"
+      per_page: "250"
+    items: "has(value.calls) ? value.calls : []"
+    next: "has(value.has_next_page) && value.has_next_page == true && has(value.next_page) ? value.next_page : null"
+    max_pages: 20
+    output: &call { id: text, answered: boolean, direction: text, duration: number, start_time: text, customer_name: text, customer_phone_number: text, customer_city: text, customer_state: text, customer_country: text, tracking_phone_number: text, business_phone_number: text, voicemail: boolean, recording: text, recording_duration: text, recording_player: text, source: text, source_name: text, tags: list, lead_status: text, company_id: text, company_name: text }
+  get_call:
+    label: Look up a call
+    description: "A call by its id: who called, which tracking number, how long, its recording, and its source, tags and lead status."
+    method: GET
+    path: "/a/{{ credential.account_id }}/calls/{{ input.call_id }}.json"
+    inputs:
+      - { name: call_id, label: "The call's id (CAL...)", required: true }
+      - { name: fields, label: "Fields to add, separated by commas", description: "When empty: source, source_name, tags, lead_status, company_id, company_name." }
+    query:
+      fields: '{{ Coalesce(input.fields, "source,source_name,tags,lead_status,company_id,company_name") }}'
+    output: *call
+  list_text_messages:
+    label: List text conversations
+    description: The account's text conversations, the one with the newest message first, every page, each with the customer, the tracking numbers and its two latest messages.
+    method: GET
+    path: "/a/{{ credential.account_id }}/text-messages.json"
+    inputs:
+      - { name: company_id, label: "Only one company's conversations (COM...)" }
+      - { name: date_range, label: "A standard range: recent (the last 7 days, when empty), today, yesterday, ..." }
+      - { name: state, label: "Only active, archived, spam or inbox conversations" }
+    query:
+      company_id: "{{ input.company_id }}"
+      date_range: "{{ input.date_range }}"
+      state: "{{ input.state }}"
+      per_page: "100"
+    items: "has(value.conversations) ? value.conversations : []"
+    next: "has(value.page) && has(value.total_pages) && value.page < value.total_pages ? {'page': string(value.page + 1)} : null"
+    max_pages: 10
+    output: &conversation { id: text, company_id: text, customer_name: text, customer_phone_number: text, initial_tracking_number: text, current_tracking_number: text, initial_tracker_id: text, current_tracker_id: text, last_message_at: text, state: text, company_time_zone: text, recent_messages: list }
+  send_text_message:
+    label: Send a text message
+    description: >-
+      A text of up to 140 characters to a customer's US or Canadian number, from one of a company's tracking
+      numbers. CallRail allows it for person-to-person messages only, never bulk; it gives the conversation back.
+    write: true
+    method: POST
+    path: "/a/{{ credential.account_id }}/text-messages.json"
+    inputs:
+      - { name: company_id, label: "The company it is sent for (COM...)", required: true }
+      - { name: customer_phone_number, label: "The customer's phone number", required: true, recipient: phone }
+      - { name: tracking_number, label: "The tracking number it is sent from (may be left empty in a conversation that exists)" }
+      - { name: content, label: "The message, up to 140 characters", required: true }
+      - { name: media_url, label: "A public address of a JPEG, PNG or GIF picture to attach (up to 5 MB)" }
+    send:
+      company_id: "{{ input.company_id }}"
+      customer_phone_number: "{{ input.customer_phone_number }}"
+      tracking_number: "{{ input.tracking_number }}"
+      content: "{{ input.content }}"
+      media_url: "{{ input.media_url }}"
+    output: *conversation
+  list_leads:
+    label: List leads
+    description: The account's leads, newest first, every page, each with its name, phone, email and company - or the one with a phone number or an email.
+    method: GET
+    path: "/a/{{ credential.account_id }}/leads.json"
+    inputs:
+      - { name: company_id, label: "Only one company's leads (COM...)" }
+      - { name: phone_number, label: "Only the lead with exactly this phone number, such as +14045551234" }
+      - { name: email, label: "Only the lead with exactly this email" }
+    query:
+      company_id: "{{ input.company_id }}"
+      phone_number: "{{ input.phone_number }}"
+      email: "{{ input.email }}"
+      per_page: "100"
+    items: "has(value.leads) ? value.leads : []"
+    next: "has(value.page) && has(value.total_pages) && value.page < value.total_pages ? {'page': string(value.page + 1)} : null"
+    max_pages: 10
+    output: { id: text, name: text, phone: text, email: text, created_at: text, company_id: text, company_name: text }
+  list_companies:
+    label: List companies
+    description: The account's companies, each with its id, name, status and time zone - only active or disabled ones if you say.
+    method: GET
+    path: "/a/{{ credential.account_id }}/companies.json"
+    inputs:
+      - { name: status, label: "Only active or disabled companies" }
+    query:
+      status: "{{ input.status }}"
+      per_page: "100"
+    items: "has(value.companies) ? value.companies : []"
+    next: "has(value.page) && has(value.total_pages) && value.page < value.total_pages ? {'page': string(value.page + 1)} : null"
+    max_pages: 10
+    output: { id: text, name: text, status: text, time_zone: text, created_at: text, disabled_at: text, dni_active: boolean, script_url: text, lead_scoring_enabled: boolean, form_capture: boolean }
+  list_accounts:
+    label: List accounts
+    description: The CallRail accounts the key can reach, each with its id and name.
+    method: GET
+    path: /a.json
+    items: "has(value.accounts) ? value.accounts : []"
+    output: { id: text, name: text, outbound_recording_enabled: boolean, hipaa_account: boolean }

@@ -190,6 +190,27 @@ describe("a repeat step", () => {
   });
 });
 
+describe("rounds of changes", () => {
+  const rounds: Step[] = [
+    {
+      name: "video",
+      rounds: { max: 4, steps: [{ name: "render", http: { url: "https://x/render" } }, { name: "ok", approval: { title: "Post it?" } }] },
+    },
+  ];
+
+  it("keep their steps at their places and box them, the way back taken when a change is asked", () => {
+    expect(stepAt(rounds, { list: [0, "steps"], index: 1 })?.name).toBe("ok");
+    const added = insertAt(rounds, { list: [0, "steps"], index: 1 }, { name: "caption", set: {} });
+    expect(listAt(added, [0, "steps"]).map((s) => s.name)).toEqual(["render", "caption", "ok"]);
+    expect((added[0]!.rounds as { max: number }).max).toBe(4);
+    expect(added[0]!.repeat).toBeUndefined();
+    const laid = layout({ name: "Shorts", trigger: { webhook: {} }, steps: rounds });
+    expect(laid.nodes.find((n) => n.kind === "loop-box")?.label).toBe("rounds of changes");
+    expect(laid.edges.find((e) => e.back)?.label).toBe("a change asked");
+    expect(summaryOf("rounds", rounds[0]!)).toBe("until approved, 4 rounds at most");
+  });
+});
+
 describe("a branch's name and its +", () => {
   it("stand on the branch's own line, over its step, never on the bar the branches share", async () => {
     const { edgePlaces } = await import("./Canvas");

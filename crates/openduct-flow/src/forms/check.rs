@@ -57,19 +57,13 @@ pub fn check(form: &Form, given: &[(String, Given)]) -> Result<Json, Problems> {
             Given::Text(t) if n == "_decision" => Some(t.as_str()),
             _ => None,
         });
-        match decision {
-            Some("approve" | "reject") => {
-                let approved = decision == Some("approve");
-                answers.insert("approved".to_owned(), Json::Bool(approved));
-                answers.insert(
-                    "decision".to_owned(),
-                    json!(if approved { "approved" } else { "rejected" }),
-                );
+        let chosen = decision.and_then(|d| approval.chosen(d));
+        match &chosen {
+            Some(chosen) => {
+                answers.insert("approved".to_owned(), Json::Bool(chosen.approved));
+                answers.insert("decision".to_owned(), json!(chosen.decision));
             }
-            _ => problems.push((
-                String::new(),
-                format!("Choose {} or {}.", approval.approve, approval.reject),
-            )),
+            None => problems.push((String::new(), format!("Choose {}.", approval.choose_among()))),
         }
         let comment = given
             .iter()
@@ -84,10 +78,21 @@ pub fn check(form: &Form, given: &[(String, Given)]) -> Result<Json, Problems> {
                 format!("At most {MAX_DESCRIPTION} characters."),
             ));
         }
+        let rule = chosen.as_ref().map_or(super::Comment::No, |c| c.comment);
+        if rule == super::Comment::Must && comment.is_empty() {
+            let name = chosen.as_ref().map(|c| c.decision.as_str()).unwrap_or_default();
+            problems.push((
+                "_comment".to_owned(),
+                format!("Say what to change: {name} needs a comment."),
+            ));
+        }
         answers.insert(
             "comment".to_owned(),
-            json!(if approval.comment { comment } else { "" }),
+            json!(if rule == super::Comment::No { "" } else { comment }),
         );
+        // Approve with changes: the fields whose answer is not what they held to start with.
+        let changed = edited(form, &Json::Object(answers.clone()));
+        answers.insert("edited".to_owned(), json!(changed));
     }
     if problems.is_empty() {
         Ok(Json::Object(answers))
@@ -297,6 +302,36 @@ pub(crate) fn accepts(accept: &str, name: &str, content_type: &str) -> bool {
     })
 }
 
+/// An answer as text, to compare with what its field held to start with: line ends as `\n`, the ends trimmed.
+fn as_compared(value: &Json) -> String {
+    let text = match value {
+        Json::Null => String::new(),
+        Json::String(s) => s.clone(),
+        Json::Array(items) => items
+            .iter()
+            .map(|i| i.as_str().map_or_else(|| i.to_string(), str::to_owned))
+            .collect::<Vec<_>>()
+            .join(","),
+        other => other.to_string(),
+    };
+    text.replace("\r\n", "\n").trim().to_owned()
+}
+
+/// The names of the fields whose answer differs from their `default` (what the page showed to start with): an edited
+/// draft says so, and a log can tell "sent" from "sent with changes" with no comparison of its own. A file is never
+/// one; a field cleared is.
+pub fn edited(form: &Form, answers: &Json) -> Vec<String> {
+    form.fields
+        .iter()
+        .filter(|f| f.kind != FieldKind::File)
+        .filter(|f| {
+            let given = answers.get(&f.name).map(as_compared).unwrap_or_default();
+            given != as_compared(&Json::String(f.default.clone()))
+        })
+        .map(|f| f.name.clone())
+        .collect()
+}
+
 /// The answer a test run or a preview stands in with: each field's default, or a sample of its kind.
 pub fn sample(form: &Form) -> Json {
     let mut out = Map::new();
@@ -323,8 +358,17 @@ pub fn sample(form: &Form) -> Json {
     }
     if let Some(approval) = &form.approval {
         out.insert("approved".to_owned(), json!(true));
-        out.insert("decision".to_owned(), json!("approved"));
+        // The first answer offered: approve, or the first choice.
+        let first = approval.offered().first().and_then(|o| approval.chosen(&o.value));
+        out.insert(
+            "decision".to_owned(),
+            json!(first.map_or_else(|| "approved".to_owned(), |c| c.decision)),
+        );
+        if !approval.about.is_empty() {
+            out.insert("about".to_owned(), json!(approval.about));
+        }
         out.insert("comment".to_owned(), json!(""));
+        out.insert("edited".to_owned(), json!([]));
         // Who answered: the first of those named, or nobody known.
         out.insert(
             "answered_by".to_owned(),
@@ -332,6 +376,72 @@ pub fn sample(form: &Form) -> Json {
         );
     }
     Json::Object(out)
+}
+
+#[cfg(test)]
+mod edited_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    #[test]
+    fn edited_names_a_field_changed_or_cleared_and_not_one_unchanged() {
+        let field = |name: &str, default: &str| Field {
+            name: name.to_owned(),
+            label: name.to_owned(),
+            kind: FieldKind::LongText,
+            required: false,
+            help: String::new(),
+            placeholder: String::new(),
+            options: Vec::new(),
+            min: None,
+            max: None,
+            max_length: None,
+            max_size: None,
+            accept: String::new(),
+            default: default.to_owned(),
+        };
+        let form = Form {
+            title: "Reply to Ada?".to_owned(),
+            description: String::new(),
+            fields: vec![
+                field("kept", "Hi Ada,\nthanks"),
+                field("changed", "Our price is 40"),
+                field("cleared", "PS"),
+            ],
+            button: String::new(),
+            thanks: String::new(),
+            redirect: String::new(),
+            password: String::new(),
+            rate_limit: 0,
+            approval: Some(super::super::Approval::plain("Send", "Drop", false)),
+        };
+        let text = |n: &str, v: &str| (n.to_owned(), Given::Text(v.to_owned()));
+        let answers = check(
+            &form,
+            &[
+                // A browser sends a long text's line ends as \r\n: still unchanged.
+                text("kept", "Hi Ada,\r\nthanks"),
+                text("changed", "Our price is 35"),
+                text("cleared", ""),
+                text("_decision", "approve"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(answers["edited"], json!(["changed", "cleared"]));
+        let untouched = check(
+            &form,
+            &[
+                text("kept", "Hi Ada,\nthanks"),
+                text("changed", "Our price is 40"),
+                text("cleared", "PS"),
+                text("_decision", "reject"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(untouched["edited"], json!([]));
+        assert_eq!(sample(&form)["edited"], json!([]));
+    }
 }
 
 #[cfg(test)]
@@ -509,7 +619,7 @@ mod tests {
         let yes = check(&form, &texts(&[("_decision", "approve"), ("_comment", " fine ")])).unwrap();
         assert_eq!(
             yes,
-            json!({ "approved": true, "decision": "approved", "comment": "fine" })
+            json!({ "approved": true, "decision": "approved", "comment": "fine", "edited": [] })
         );
         let no = check(&form, &texts(&[("_decision", "reject")])).unwrap();
         assert_eq!(no["decision"], "rejected");
@@ -519,6 +629,59 @@ mod tests {
         assert!(
             form.approval.unwrap().may_answer(None),
             "naming nobody, anyone with the page answers"
+        );
+    }
+
+    #[test]
+    fn an_approval_s_own_choices_each_keep_their_comment_rule_and_what_it_is_about_is_in_its_sample() {
+        let names: Vec<(String, Value)> = vec![("version".to_owned(), Value::from_json(&json!(3)))];
+        let env = Env {
+            value: &Value::Null,
+            message: &Value::Null,
+            names: &names,
+        };
+        let settings = json!({
+            "title": "Post this video?",
+            "choices": ["Post it", { "name": "Change", "comment": "required" }, { "name": "Drop", "comment": false }],
+            "about": "version {{ version }}",
+        });
+        let form = spec(settings, Use::Approval).unwrap().render(&env).unwrap();
+        let post = check(&form, &texts(&[("_decision", "1"), ("_comment", "ignored")])).unwrap();
+        assert_eq!(
+            (
+                post["approved"].clone(),
+                post["decision"].clone(),
+                post["comment"].clone()
+            ),
+            (json!(true), json!("Post it"), json!(""))
+        );
+        let change = check(
+            &form,
+            &texts(&[("_decision", "2"), ("_comment", "a shorter hook")]),
+        )
+        .unwrap();
+        assert_eq!(
+            (
+                change["approved"].clone(),
+                change["decision"].clone(),
+                change["comment"].clone()
+            ),
+            (json!(false), json!("Change"), json!("a shorter hook"))
+        );
+        let said = check(&form, &texts(&[("_decision", "2")])).unwrap_err();
+        assert_eq!(
+            said[0],
+            (
+                "_comment".to_owned(),
+                "Say what to change: Change needs a comment.".to_owned()
+            )
+        );
+        let wrong = check(&form, &texts(&[("_decision", "approve")])).unwrap_err();
+        assert_eq!(wrong[0].1, "Choose Post it, Change or Drop.");
+        let sample = sample(&form);
+        assert_eq!(
+            (sample["decision"].clone(), sample["about"].clone()),
+            (json!("Post it"), json!("version 3"))
         );
     }
 

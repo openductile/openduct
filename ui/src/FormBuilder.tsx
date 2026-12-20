@@ -176,8 +176,9 @@ export function FormPreview(props: {
   description?: string;
   fields: FormField[];
   button?: string;
-  approval?: { approve?: string; reject?: string; comment?: boolean };
+  approval?: { approve?: string; reject?: string; comment?: boolean; choices?: (string | { name: string })[] };
 }) {
+  const choices = (props.approval?.choices ?? []).map((c) => (typeof c === "string" ? c : c.name));
   return (
     <div className="form-preview" aria-label="Preview of the form">
       <h3>{props.title || "Untitled form"}</h3>
@@ -225,14 +226,20 @@ export function FormPreview(props: {
           </div>
         );
       })}
-      {props.approval?.comment && (
+      {(props.approval?.comment || props.approval?.choices?.some((c) => typeof c !== "string")) && (
         <div className="fp-field">
           <span className="fp-label">Comment (optional)</span>
           <textarea disabled />
         </div>
       )}
       <div className="fp-actions">
-        {props.approval ? (
+        {props.approval && choices.length ? (
+          choices.map((c, i) => (
+            <button type="button" disabled key={c} className={i === 0 ? "fp-approve" : i === choices.length - 1 ? "fp-reject" : ""}>
+              {c}
+            </button>
+          ))
+        ) : props.approval ? (
           <>
             <button type="button" disabled className="fp-approve">
               {props.approval.approve || "Approve"}
@@ -316,6 +323,43 @@ export function FormTriggerSettings(props: { settings: Fields; address?: string 
   );
 }
 
+/** A step's reminders as the box shows them: each one's `after`, apart by commas - or none to show, when one says more
+ * (where it goes, its words, a formula), which the workflow file holds as it is. */
+export function remindersShown(remind: unknown): string | undefined {
+  if (!Array.isArray(remind)) return "";
+  const plain = remind.every((r) => r && typeof r === "object" && Object.keys(r).length === 1 && typeof (r as Fields).after === "string" && !String((r as Fields).after).includes("{{"));
+  return plain ? remind.map((r) => String((r as Fields).after)).join(", ") : undefined;
+}
+
+/** What the reminders box gives: a reminder for each while, or none. */
+export function remindersOf(text: string | undefined): Fields[] | undefined {
+  const each = (text ?? "").split(",").map((a) => a.trim()).filter(Boolean);
+  return each.length ? each.map((after) => ({ after })) : undefined;
+}
+
+/** Reminders before it expires, and whether its waits count working hours. */
+function Reminders(props: { fields: Fields; set: (k: string, v: unknown) => void }) {
+  const shown = remindersShown(props.fields.remind);
+  return (
+    <div className="ff-pair">
+      {shown === undefined ? (
+        <p className="hint">Its reminders say where they go or what they say: they are set in the workflow file.</p>
+      ) : (
+        <Line label="Remind after" value={shown} placeholder="4h, 24h (in its thread, before it expires)" onChange={(v) => props.set("remind", remindersOf(v))} />
+      )}
+      <label className="check">
+        <input
+          type="checkbox"
+          aria-label="Working hours only"
+          checked={props.fields.hours === "business"}
+          onChange={(e) => props.set("hours", e.target.checked ? "business" : undefined)}
+        />{" "}
+        Count working hours only (the workspace's variable working_hours)
+      </label>
+    </div>
+  );
+}
+
 /** How long a step waits for its answer, and what then. */
 function Timeout(props: { fields: Fields; set: (k: string, v: unknown) => void }) {
   return (
@@ -330,6 +374,30 @@ function Timeout(props: { fields: Fields; set: (k: string, v: unknown) => void }
       </label>
     </div>
   );
+}
+
+/** An approval's own choices as the box writes them: names apart by commas, a `*` after one that needs a comment. */
+export function choicesOf(text: string | undefined): (string | { name: string; comment: string })[] | undefined {
+  const each = (text ?? "")
+    .split(",")
+    .map((c) => c.trim())
+    .filter(Boolean)
+    .map((c) => (c.endsWith("*") ? { name: c.slice(0, -1).trim(), comment: "required" } : c));
+  return each.length ? each : undefined;
+}
+
+/** The box's words for an approval's choices: undefined when one says more than the box writes (the file holds it). */
+export function choicesText(choices: unknown): string | undefined {
+  if (!Array.isArray(choices)) return "";
+  const each = choices.map((c) => {
+    if (typeof c === "string") return c;
+    const o = (c ?? {}) as Record<string, unknown>;
+    const keys = Object.keys(o).filter((k) => k !== "name");
+    if (typeof o.name !== "string" || keys.some((k) => k !== "comment")) return undefined;
+    if (o.comment === undefined) return o.name;
+    return o.comment === "required" ? `${o.name}*` : undefined;
+  });
+  return each.every((c) => c !== undefined) ? each.join(", ") : undefined;
 }
 
 /** What the approvers box holds as the step has it: a formula as it is, addresses apart by commas as a list. */
@@ -354,7 +422,7 @@ export function FormStepBody(props: { kind: "form" | "approval"; fields: Fields;
     <div className="form-builder">
       <Line label="Title" value={f.title} placeholder={approval ? 'Refund {{ value.amount }}?' : "A few details"} onChange={(v) => set("title", v)} />
       <Line label="Description" value={f.description} long onChange={(v) => set("description", v)} />
-      {approval && (
+      {approval && !f.choices && (
         <div className="ff-pair">
           <Line label="Approve button" value={f.approve} placeholder="Approve" onChange={(v) => set("approve", v)} />
           <Line label="Reject button" value={f.reject} placeholder="Reject" onChange={(v) => set("reject", v)} />
@@ -362,6 +430,25 @@ export function FormStepBody(props: { kind: "form" | "approval"; fields: Fields;
             <input type="checkbox" checked={!!f.comment} onChange={(e) => set("comment", e.target.checked)} /> Ask for a comment
           </label>
         </div>
+      )}
+      {approval &&
+        (choicesText(f.choices) === undefined ? (
+          <p className="hint">Its choices say more than this box writes: they are set in the workflow file.</p>
+        ) : (
+          <Line
+            label="Its own choices (instead of approve and reject; the first approves, a * asks for a comment)"
+            value={choicesText(f.choices)}
+            placeholder="none - or Post it, Change*, Drop"
+            onChange={(v) => set("choices", choicesOf(v))}
+          />
+        ))}
+      {approval && (
+        <Line
+          label="What it is about (shown small, kept with the answer)"
+          value={f.about}
+          placeholder="none - or version {{ steps.render.version }}"
+          onChange={(v) => set("about", v)}
+        />
       )}
       {approval && (
         <Line
@@ -375,12 +462,14 @@ export function FormStepBody(props: { kind: "form" | "approval"; fields: Fields;
       <AfterSending settings={f} set={set} />
       <AskVia via={f.via} approval={approval} onChange={(v) => set("via", v)} />
       <Timeout fields={f} set={set} />
+      <Reminders fields={f} set={set} />
       <p className="hint">
         The run waits here. Its form's one-time address is <code>{"{{ links.<this step> }}"}</code>: send it in a step before this one (an e-mail, a
         message). Its answers are <code>steps.&lt;this step&gt;.&lt;field&gt;</code>
         {approval ? (
           <>
-            , and <code>.approved</code>, <code>.decision</code>, <code>.comment</code>, <code>.answered_by</code> (who pressed the button, when signed in)
+            , and <code>.approved</code>, <code>.decision</code>, <code>.comment</code>, <code>.answered_by</code> (who pressed the button, when signed in),{" "}
+            <code>.edited</code> (the fields changed from what they held to start with)
           </>
         ) : null}
         ; <code>.timed_out</code> says no answer came. A test run or a preview does not wait: it takes a sample answer.
@@ -389,7 +478,7 @@ export function FormStepBody(props: { kind: "form" | "approval"; fields: Fields;
         title={String(f.title ?? "")}
         description={String(f.description ?? "")}
         fields={fieldsOf(f)}
-        approval={approval ? { approve: f.approve as string, reject: f.reject as string, comment: !!f.comment } : undefined}
+        approval={approval ? { approve: f.approve as string, reject: f.reject as string, comment: !!f.comment, choices: choicesOf(choicesText(f.choices)) } : undefined}
       />
     </div>
   );

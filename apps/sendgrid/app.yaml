@@ -2,7 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SendGrid: made by `openduct app from-openapi` from Twilio SendGrid's own API descriptions
 # (https://github.com/twilio/sendgrid-oai at 51a0dee5a218, MIT licence: mail, contacts, lists, templates,
-# suppressions and email validation, merged into one), then finished by hand.
+# suppressions and email validation, merged into one), then finished by hand. email_event and send_batch: by hand from
+# SendGrid's Event Webhook and Mail Send pages, read 2026-12-14 (events posted as a JSON array, signed with ECDSA
+# over the X-Twilio-Email-Event-Webhook-Timestamp header and the body; up to 1,000 personalizations a send).
 format: 2
 app: sendgrid
 name: SendGrid
@@ -14,12 +16,16 @@ base_url: "https://api.sendgrid.com"
 sign_in:
   - id: sendgrid
     label: "An API key"
-    fields: [{ name: token, label: "The API key (SG....)", secret: true }]
+    fields:
+      - { name: token, label: "The API key (SG....)", secret: true }
+      - &event_key { name: webhook_public_key, label: "The Event Webhook's verification key, for email events (Settings → Mail Settings → Event Webhook → Signed Event Webhook)", secret: true, optional: true }
     headers: { Authorization: "Bearer {{ credential.token }}" }
   - id: sendgrid_eu
     label: "An API key of an EU subuser (data kept in the EU)"
     base_url: "https://api.eu.sendgrid.com"
-    fields: [{ name: token, label: "The EU subuser's API key (SG....)", secret: true }]
+    fields:
+      - { name: token, label: "The EU subuser's API key (SG....)", secret: true }
+      - *event_key
     headers: { Authorization: "Bearer {{ credential.token }}" }
 error: "has(value.errors) && size(value.errors) > 0 ? value.errors.map(e, e.message).join('; ') : null"
 default_action: send_email
@@ -28,10 +34,11 @@ actions:
     label: "Send an email"
     description: "One email to one or more people: your own words, or one of your dynamic templates filled with the values given."
     write: true
+    sends: email
     method: POST
     path: "/v3/mail/send"
     inputs:
-      - { name: to, label: "To: email addresses, separated by commas", required: true }
+      - { name: to, label: "To: email addresses, separated by commas", required: true, recipient: email }
       - { name: from, label: "From: an address of a sender you verified in SendGrid", required: true }
       - { name: from_name, label: "The sender's name, as people see it" }
       - { name: subject, label: "Subject (a template may set its own)" }
@@ -39,12 +46,14 @@ actions:
       - { name: html, label: "The message, as HTML" }
       - { name: template_id, label: "Or a dynamic template's id (d-...)" }
       - { name: template_data, label: "The template's values, as a record", kind: record }
-      - { name: cc, label: "Cc: email addresses, separated by commas" }
-      - { name: bcc, label: "Bcc: email addresses, separated by commas" }
+      - { name: cc, label: "Cc: email addresses, separated by commas", recipient: email }
+      - { name: bcc, label: "Bcc: email addresses, separated by commas", recipient: email }
       - { name: reply_to, label: "Replies go to this address" }
       - { name: categories, label: "Categories to find it by in the statistics, separated by commas" }
       - { name: send_at, label: "Send later: when, in seconds since 1970 (up to 72 hours ahead)", kind: number }
       - { name: unsubscribe_group, label: "The unsubscribe group it belongs to (its number)", kind: number }
+      - { name: custom_args, label: "Details of your own sent back with each of its events (a record of texts)", kind: record }
+      - { name: attachments, label: "Files, each a record of filename, content (in Base64) and type", kind: list }
     send:
       personalizations:
         - to: '{{ If(IsBlank(input.to), Blank(), ForAll(Split(input.to, ",") As e, { email: TrimEnds(e) })) }}'
@@ -60,9 +69,40 @@ actions:
       categories: '{{ If(IsBlank(input.categories), Blank(), ForAll(Split(input.categories, ",") As c, TrimEnds(c))) }}'
       send_at: "{{ input.send_at }}"
       asm: { group_id: "{{ input.unsubscribe_group }}" }
+      custom_args: "{{ input.custom_args }}"
+      attachments: "{{ input.attachments }}"
     # SendGrid answers 202 with nothing more: the email is queued to be sent.
     result: "{'sent': true}"
     output: { sent: boolean }
+  send_batch:
+    label: "Send an email to many, each their own"
+    description: >-
+      One email to up to 1,000 people in one call, each getting their own copy filled with their own values (a dynamic
+      template's, or the substitutions of your words): each a record of email, name and data.
+    write: true
+    method: POST
+    path: "/v3/mail/send"
+    inputs:
+      - { name: recipients, label: "The people, each a record of email, name and data (the template's values for them)", required: true, kind: list }
+      - { name: from, label: "From: an address of a sender you verified in SendGrid", required: true }
+      - { name: from_name, label: "The sender's name, as people see it" }
+      - { name: subject, label: "Subject (a template may set its own)" }
+      - { name: template_id, label: "A dynamic template's id (d-...)" }
+      - { name: text, label: "Or the message, as plain text" }
+      - { name: html, label: "Or the message, as HTML" }
+      - { name: categories, label: "Categories to find it by in the statistics, separated by commas" }
+      - { name: custom_args, label: "Details of your own sent back with each of its events (a record of texts)", kind: record }
+    refuse: "size(input.recipients) > 1000 ? 'at most 1,000 people a send' : null"
+    send:
+      personalizations: '{{ ForAll(input.recipients As r, { to: [If(IsBlank(r.name), { email: r.email }, { email: r.email, name: r.name })], dynamic_template_data: r.data }) }}'
+      from: { email: "{{ input.from }}", name: "{{ input.from_name }}" }
+      subject: "{{ input.subject }}"
+      content: '{{ If(And(Not(IsMissing(input.text)), (input.text <> Blank())), If(IsBlank(input.text), Blank(), [{ type: "text/plain", value: input.text }] + If(And(Not(IsMissing(input.html)), (input.html <> Blank())), If(IsBlank(input.html), Blank(), [{ type: "text/html", value: input.html }]), [])), If(And(Not(IsMissing(input.html)), (input.html <> Blank())), If(IsBlank(input.html), Blank(), [{ type: "text/html", value: input.html }]), Blank())) }}'
+      template_id: "{{ input.template_id }}"
+      categories: '{{ If(IsBlank(input.categories), Blank(), ForAll(Split(input.categories, ",") As c, TrimEnds(c))) }}'
+      custom_args: "{{ input.custom_args }}"
+    result: "{'sent': true, 'to': size(input.recipients)}"
+    output: { sent: boolean, to: number }
   add_or_update_contact:
     label: "Add or update a contact"
     description: "A marketing contact, found by its email address: added if new, its fields changed if not, and put on lists. SendGrid takes it in a moment, not at once."
@@ -70,7 +110,7 @@ actions:
     method: PUT
     path: "/v3/marketing/contacts"
     inputs:
-      - { name: email, label: "Email address", required: true }
+      - { name: email, label: "Email address", required: true, recipient: email }
       - { name: first_name, label: "First name" }
       - { name: last_name, label: "Last name" }
       - { name: list_ids, label: "Lists to put it on: their ids, separated by commas" }
@@ -243,7 +283,7 @@ actions:
     method: POST
     path: "/v3/validations/email"
     inputs:
-      - { name: email, label: "The email address", required: true }
+      - { name: email, label: "The email address", required: true, recipient: email }
       - { name: source, label: "A word saying where it came from, such as signup" }
     send: { email: "{{ input.email }}", source: "{{ input.source }}" }
     result: value.result
@@ -329,7 +369,7 @@ actions:
     path: "/v3/asm/groups/{{ input.group_id }}/suppressions"
     inputs:
       - { name: group_id, label: "The group's number", required: true }
-      - { name: emails, label: "Email addresses, separated by commas", required: true }
+      - { name: emails, label: "Email addresses, separated by commas", required: true, recipient: email }
     send: { recipient_emails: '{{ If(IsBlank(input.emails), Blank(), ForAll(Split(input.emails, ",") As e, TrimEnds(e))) }}' }
     output: { recipient_emails: list }
   remove_from_unsubscribe_group:
@@ -340,7 +380,7 @@ actions:
     path: "/v3/asm/groups/{{ input.group_id }}/suppressions/{{ input.email }}"
     inputs:
       - { name: group_id, label: "The group's number", required: true }
-      - { name: email, label: "The email address", required: true }
+      - { name: email, label: "The email address", required: true, recipient: email }
     result: "{'removed': true}"
     output: { removed: boolean }
 triggers:
@@ -369,3 +409,41 @@ triggers:
       id: "item.email + '@' + string(item.created)"
       cursor: "size(items) == 0 ? (cursor == null ? int(timestamp(input.now)) : cursor) : math.greatest(items.map(i, i.created))"
       every: 5m
+  email_event:
+    label: "An email delivered, bounced, complained about or unsubscribed from (as it happens)"
+    description: >-
+      Each event of the emails sent through SendGrid as its Event Webhook posts them, signed and checked, in one shape:
+      event (delivered, delayed, bounced, soft_bounced, complained, unsubscribed, opened, clicked or other), to,
+      message_id, provider, reason, at; and SendGrid's own as record. Several come in one call, each a run.
+    inputs:
+      - { name: events, label: "Only these, separated by commas: processed, delivered, deferred, bounce, dropped, spamreport, unsubscribe, group_unsubscribe, open, click", description: "all of them when empty" }
+    webhook:
+      signature:
+        header: x-twilio-email-event-webhook-signature
+        algorithm: ecdsa_p256_sha256
+        encoding: base64
+        time_header: x-twilio-email-event-webhook-timestamp
+        signed: "{time}{body}"
+      secret: webhook_public_key
+      id: "item.record.sg_event_id"
+      events: >-
+        value.filter(e, input.events == null || input.events == '' || input.events.contains(e.event)).map(e,
+        {'event': e.event == 'delivered' ? 'delivered'
+          : e.event == 'deferred' ? 'delayed'
+          : e.event == 'bounce' ? ('type' in e && e.type == 'blocked' ? 'soft_bounced' : 'bounced')
+          : e.event == 'dropped' ? ('reason' in e && e.reason.contains('Bounced') ? 'bounced' : ('reason' in e && e.reason.contains('Spam') ? 'complained' : ('reason' in e && e.reason.contains('Unsubscribed') ? 'unsubscribed' : 'other')))
+          : e.event == 'spamreport' ? 'complained'
+          : e.event in ['unsubscribe', 'group_unsubscribe'] ? 'unsubscribed'
+          : e.event == 'open' ? 'opened'
+          : e.event == 'click' ? 'clicked'
+          : e.event == 'processed' ? 'sent'
+          : 'other',
+         'to': e.email,
+         'message_id': 'sg_message_id' in e ? e.sg_message_id : '',
+         'provider': 'sendgrid',
+         'reason': 'reason' in e ? e.reason : ('response' in e ? e.response : ''),
+         'at': string(timestamp(int(e.timestamp))),
+         'record': e})
+      setup: >-
+        In SendGrid, Settings → Mail Settings → Event Webhook: the workflow's address as the URL, the events to send,
+        and Signed Event Webhook on; copy its verification key into the credential's Event Webhook verification key.

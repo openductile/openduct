@@ -1,0 +1,110 @@
+format: 2
+name: One team chat over many models with LibreChat, routed and limited per person
+description: >-
+  One chat page for the whole team, answered through your LibreChat server. A message goes to the team's usual
+  model, or to another when it starts with its name (@local-llama3.1 summarise this...). Each model is an agent you
+  made in LibreChat's Agent Builder; one with local in its name is answered by the model on your own machine, every
+  other goes out through OpenRouter. Each call is counted in a table: a person past their calls for the day is told
+  so and nothing is sent, and when your OpenRouter key has no credit left for its period, outside models are held
+  back and the local one is offered. Each conversation carries on in LibreChat where it left off. Email addresses and phone numbers in a
+  message are masked before any model reads it. Needs: a
+  LibreChat credential called librechat (an Agent API key, and an agent in LibreChat for each model), an
+  OpenRouter credential called openrouter, and a data table called team_chat (columns day, person, session,
+  route, model, conversation, parent).
+category: AI
+trigger:
+  chat:
+    texts: { title: Team chat, welcome: "Ask anything. Start with @model-name to choose a model.", placeholder: "e.g. @local-llama3.1 summarise this note" }
+    history: 0
+# What a test runs on: a message as the chat gives it.
+sample:
+  message: "@local-llama3.1 Give me three subject lines for the January open-day invitation."
+  session: 9c4e2a7f-1b3d-4f5a-8e6c-0d2b4f6a8c1e
+  history: []
+  person: { name: Sam, email: sam@example.com }
+steps:
+  - name: settings
+    set:
+      # Change these to your own: the usual model, the models the team may name, each with the id of its agent in
+      # LibreChat (agent_..., under Advanced Settings in the Agent Builder), and how many calls a person gets in a day.
+      usual: '{{ "openai/gpt-4o-mini" }}'
+      allowed: '{{ ["openai/gpt-4o-mini", "anthropic/claude-sonnet-4.5", "local-llama3.1"] }}'
+      agents: >-
+        {{ [{ model: "openai/gpt-4o-mini", agent: "agent_gpt4omini0001" },
+            { model: "anthropic/claude-sonnet-4.5", agent: "agent_sonnet45000001" },
+            { model: "local-llama3.1", agent: "agent_localllama0001" }] }}
+      calls_a_day: "{{ 60 }}"
+  - where: '{{ Len(Trim(Coalesce(value.message, ""))) > 0 }}'
+  # The model named at the start, if any, and the text without it.
+  - name: asked
+    set:
+      named: '{{ Coalesce(regex_extract(Trim(value.message), "^@([A-Za-z0-9._:/-]+)", 1), "") }}'
+      text: '{{ Trim(regex_replace(Trim(value.message), "^@[A-Za-z0-9._:/-]+\s*", "")) }}'
+      person: '{{ Coalesce(value.person.email, value.person.name, value.session) }}'
+      day: '{{ format_time(now(), "%Y-%m-%d") }}'
+  - name: choice
+    set:
+      model: '{{ If(steps.asked.named in steps.settings.allowed, steps.asked.named, steps.settings.usual) }}'
+  - name: agent
+    set:
+      id: '{{ First(Filter(steps.settings.agents, row -> row.model = steps.choice.model)).agent }}'
+  # The route: a local model stays on your machine, any other goes out through OpenRouter.
+  - name: route
+    set:
+      endpoint: '{{ With({ model: steps.choice.model }, if(contains(lower(model), "local"), "ollama", "openrouter")) }}'
+  - name: today
+    table:
+      name: team_chat
+      action: count
+      where: '{{ And(row.day = steps.asked.day, row.person = steps.asked.person) }}'
+  - name: key
+    if:
+      when: '{{ steps.route.endpoint = "openrouter" }}'
+      then:
+        - name: left
+          openrouter: { action: key_info, credential: openrouter }
+          retry: { attempts: 2, wait: 5s }
+          on_error: continue
+  - name: gate
+    set:
+      why: >-
+        {{ If(Coalesce(steps.today.count, 0) >= steps.settings.calls_a_day, "You have used today's " & steps.settings.calls_a_day & " calls. They are back tomorrow.",
+        If(And(steps.route.endpoint = "openrouter", Not(IsBlank(steps.left.limit)), Coalesce(steps.left.limit_remaining, 1) <= 0),
+        "The team's budget for outside models is used up for now. Start your message with @local-llama3.1 to use the model on our own machine.", "")) }}
+  - name: held
+    if:
+      when: "{{ Not(IsBlank(steps.gate.why)) }}"
+      then:
+        - respond: { status: 200, body: { text: "{{ steps.gate.why }}" } }
+        - stop: {}
+  - name: masked
+    guard:
+      text: "{{ Left(steps.asked.text, 12000) }}"
+      mask: personal
+  # Where this conversation left off in LibreChat, if it has started.
+  - name: thread
+    table: { name: team_chat, action: get, where: { session: "{{ value.session }}" }, sort: -id, limit: 1 }
+  - name: answer
+    librechat:
+      action: respond
+      credential: librechat
+      model: "{{ steps.agent.id }}"
+      input: "{{ steps.masked.text }}"
+      # The answer before in this chat, so the agent goes on from it.
+      previous_response_id: "{{ First(steps.thread).parent }}"
+    retry: { attempts: 2, wait: 10s }
+  - name: counted
+    table:
+      name: team_chat
+      action: insert
+      row:
+        day: "{{ steps.asked.day }}"
+        person: "{{ steps.asked.person }}"
+        session: "{{ value.session }}"
+        route: "{{ steps.route.endpoint }}"
+        model: "{{ steps.choice.model }}"
+        conversation: "{{ steps.agent.id }}"
+        parent: "{{ steps.answer.id }}"
+  - name: reply
+    set:
+      text: '{{ Coalesce(First(First(Filter(Coalesce(steps.answer.output, []), part -> part.type = "message")).content).text, "The model gave no answer. Try again, or name another model.") }}'

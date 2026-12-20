@@ -20,6 +20,9 @@ bounces, **Template Engine** (read) for templates. Copy the key (it starts `SG.`
   `api.eu.sendgrid.com`. SendGrid's descriptions name that address for sending, templates and suppressions; contacts,
   lists and address checks are described at the global address only.
 
+For **An email event**, the Event Webhook's verification key: **Settings → Mail Settings → Event Webhook**, with
+**Signed Event Webhook** on; it is a public key, kept in the credential as the others are.
+
 **Check an email address** needs SendGrid's separate Email Address Validation key (a Pro or Premier plan); give it
 in a credential of its own.
 
@@ -27,7 +30,11 @@ in a credential of its own.
 
 - **Send an email** (`send_email`, the default): to one or more addresses, with cc, bcc and a reply address; plain
   text, HTML or both - or a dynamic template (`d-...`) with its values. It may be sent later (`send_at`) and belong
-  to an unsubscribe group. The from address must be a sender verified in SendGrid.
+  to an unsubscribe group, carry files (`attachments`) and details of your own sent back with each of its events
+  (`custom_args`). The from address must be a sender verified in SendGrid. Marked as sending email: an `email` step
+  `via: sendgrid` uses it (docs/studio/email-and-messengers.md).
+- **Send an email to many, each their own** (`send_batch`): one template, or your own words, to up to 1,000 people
+  in one call, each with their own values.
 - **Add or update a contact** (`add_or_update_contact`): found by its email, added or changed, put on lists; SendGrid
   takes it in a moment and answers with the job's id.
 - **Find contacts by email address** (`find_contacts_by_email`), **Search contacts** (`search_contacts`: SendGrid's
@@ -52,14 +59,15 @@ in a credential of its own.
 - **Someone unsubscribed from everything** (`new_unsubscribe`), asked every 5 minutes: each address added to the
   global unsubscribe list since the poll before.
 - **An email bounced** (`new_bounce`), asked every 5 minutes: each address added to the bounce list, with why.
+- **An email delivered, bounced, complained about or unsubscribed from** (`email_event`), as it happens: each event
+  the Event Webhook posts (several in one call, each a run), its ECDSA signature over the timestamp and the body
+  checked with the verification key; in the shape every provider's delivery event has - `event`, `to`,
+  `message_id`, `provider`, `reason`, `at` - and SendGrid's own as `record`. A bounce SendGrid calls `blocked` comes
+  as `soft_bounced`. Made in SendGrid's pages, with the workflow's address.
 
 ## Not done
 
-- SendGrid's **Event Webhook** (delivered, opened, clicked, ... for every email) as a trigger: SendGrid signs its
-  deliveries with an ECDSA key pair (it keeps the private key and shows the public one), not with a shared secret,
-  and OpenDuct's webhook triggers check shared-secret signatures only. Until that is there, the two polls above cover
-  unsubscribes and bounces.
-- Attachments, inbound mail (Inbound Parse posts multipart forms), single sends and segments, senders and domains,
+- Inbound mail (Inbound Parse posts multipart forms), single sends and segments, senders and domains,
   statistics, subusers: 48 more operations of the merged description.
 - A contact's own suppression groups, and contacts by phone or external id.
 
@@ -68,7 +76,9 @@ in a credential of its own.
 Not run against a live account; tested against recorded exchanges.
 
 Recorded exchanges built from SendGrid's API descriptions and reference (`tests/`): what each request sends and an
-answer of the documented shape, a refusal in SendGrid's own words, and the two polls (first poll, a later one).
+answer of the documented shape, a refusal in SendGrid's own words, and the two polls (first poll, a later one). Added
+2026-12-14: a send to many, and the Event Webhook - a bounce, a delivery and an open not asked for in one call, signed
+with a made-up P-256 key by openssl, and one signed with another key, refused.
 
 ```sh
 openduct app check apps/sendgrid --bar 80

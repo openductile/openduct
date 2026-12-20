@@ -30,6 +30,7 @@ Every example on this page was run before it was written down, on this order:
 - [Text](#text) · [Numbers](#numbers) · [Choosing](#choosing) · [Blanks](#blanks) · [Dates](#dates)
 - [Lists and tables](#lists-and-tables)
 - [The lower-case names](#the-lower-case-names) · [XML and compressed text](#xml-and-compressed-text)
+- [Matching what people type](#matching-what-people-type) · [Numbers and dates as a document writes them](#numbers-and-dates-as-a-document-writes-them) · [Links, and text a spreadsheet would run](#links-and-text-a-spreadsheet-would-run)
 - [Every function](#every-function) · [What catches people out](#what-catches-people-out)
 - [Workflows made before formulas](#workflows-made-before-formulas)
 - [What is not there yet](#what-is-not-there-yet)
@@ -256,6 +257,82 @@ only as far as it is safe to: a DOCTYPE is passed over unread, and a document is
 `text()`; nothing found is blank, one thing is itself, and several are a list. `Compress` gives gzip as Base64 text, and
 `Decompress` never gives back more than a text may hold, whatever the compressed text claims.
 
+## Matching what people type
+
+People type a name without its accent, with a letter missed, or with two letters swapped. Three functions match what
+was typed to what a list holds, with no model:
+
+- `unaccent(text)` takes the accents off: Latin, Greek and Cyrillic letters lose their marks (`ß` is `ss`, `æ` is
+  `ae`, `ø` is `o`); other scripts stay as they are.
+- `similarity(a, b)` says how alike two texts are, from 0 to 1: the share of their three-letter pieces that both
+  have, accents and case aside (the measure of PostgreSQL's `pg_trgm`). A blank is like nothing.
+- `edit_distance(a, b)` counts the fewest slips of the keyboard between two texts: a letter added, left out or
+  mistyped, or two neighbours swapped. It minds the letters as written, so lower the case and take the accents off
+  first when they should not count; texts of up to 1,000 letters.
+
+| Formula | Gives |
+|---|---|
+| `{{ unaccent("Dipirona Sódica") }}` | `"Dipirona Sodica"` |
+| `{{ similarity("dipirona sodica", "Dipirona Sódica") }}` | `1` |
+| `{{ similarity("word", "words") }}` | `0.571429` |
+| `{{ edit_distance("teh", "the") }}` | `1` |
+| `{{ edit_distance(lower(unaccent("Sam Lée")), lower(trim(customer.name))) }}` | `0` |
+| `{{ find(lines, l -> similarity(l.sku, "totte") > 0.4).sku }}` | `"TOTE"` |
+
+To rank a whole list by them and take the best, the [match step](studio/data-steps.md#finding-the-row-people-meant)
+does it in one step.
+
+## Numbers and dates as a document writes them
+
+`1.250,00` is 1250 on a German invoice, and `1,250.00` is the same amount on an American one; `03/04/2026` is 3 April
+or 4 March. A formula says which, or finds out from the page:
+
+- `value(text, style)` reads a number in the style given: `"1,234.56"`, `"1.234,56"`, `"1 234,56"`, `"1'234.56"`, or
+  a language (`"de-DE"`). A currency's sign or code around it is left out; brackets, or a minus before or after, make
+  it negative. A text that does not fit the style is refused, never guessed at.
+- `number_style(text)` finds the style from a page's own text, as `{style, sure, examples}`. `sure` is false when
+  its numbers disagree or none of them settles it.
+- `amounts_in(text, style)` gives every number the text writes, read in the style, each once; the parts of dates and
+  times of day are left out. It tells whether a number a model read is one the page really writes.
+- `date_order(text)` finds whether a page's numeric dates put the day or the month first, as
+  `{order, sure, examples}`: `day_first`, `month_first` or `unknown`. Dates with the year first are not looked at.
+- `DateValue(text, order)` reads a date written in numbers as `"day_first"` or `"month_first"`, with `/`, `.` or `-`
+  between its parts; a year of two digits is of this century.
+
+| Formula | Gives |
+|---|---|
+| `{{ value("€ 1.250,00", "1.234,56") }}` | `1250` |
+| `{{ value("1.250", "1,234.56") }}` | `1.25` |
+| `{{ value("(1 250,50)", "1 234,56") }}` | `-1250.5` |
+| `{{ number_style("Gesamt 1.487,50 EUR").style }}` | `"1.234,56"` |
+| `{{ number_style("Total 1,487.50 USD").sure }}` | `true` |
+| `{{ amounts_in("Netto 1.250,00 MwSt 237,50", "1.234,56") }}` | `[1250, 237.5]` |
+| `{{ contains(amounts_in("Netto 1.250,00 MwSt 237,50", "1.234,56"), 1.25) }}` | `false` |
+| `{{ date_order("due 25/04/2026").order }}` | `"day_first"` |
+| `{{ date_order("due 03/04/2026").sure }}` | `false` |
+| `{{ Text(DateValue("03/04/2026", "day_first"), "yyyy-MM-dd") }}` | `"2026-04-03"` |
+| `{{ Text(DateValue("03/04/2026", "month_first"), "yyyy-MM-dd") }}` | `"2026-03-04"` |
+
+Indian grouping (`1,23,456.78`) reads in the point style: grouping marks are dropped and the decimal mark decides.
+
+## Links, and text a spreadsheet would run
+
+`links_in(text)` gives the web addresses (`http://`, `https://`) a text holds, in order, each as
+`{url, start, length, byte_start, byte_end}`: where it starts in characters (the first is 1) and how long it is, and
+where it is in the text's UTF-8 bytes (the first is 0, the end not included), as a service that marks links in plain
+text counts them. A full stop, a comma or a closing bracket after an address is not part of it; at most 100.
+
+`spreadsheet_safe(value)` makes plain any text a spreadsheet would run as a formula - one starting with `=` or `@`,
+or with `+` or `-` when it is not an amount - by putting a `'` in front, which the sheet hides. Lists and records
+are gone through. Use it on what comes from outside before it is written to a sheet.
+
+| Formula | Gives |
+|---|---|
+| `{{ Index(links_in("Read https://example.com/a."), 1).url }}` | `"https://example.com/a"` |
+| `{{ Index(links_in("Read https://example.com/a."), 1).start }}` | `6` |
+| `{{ CountRows(links_in("https://a.example and http://b.example/x, both")) }}` | `2` |
+| `{{ spreadsheet_safe(["=IMPORTXML(A1)", "-12.50", "Ada"]) }}` | `["'=IMPORTXML(A1)", "-12.50", "Ada"]` |
+
 ## Every function
 
 | Kind | Functions |
@@ -271,7 +348,7 @@ only as far as it is safe to: a DOCTYPE is passed over unread, and a document is
 | Encodings | `JSON`, `ParseJSON`, `Base64Encode`, `Base64Decode`, `EncodeUrl`, `DecodeUrl`, `HtmlEncode`, `HtmlDecode`, `GUID`, `Compress`, `Decompress`, `CanonicalJSON` |
 | Digests and codes | `Hash`, `Md5`, `Hmac`, `RandomText`, `Totp` |
 | XML | `ParseXML`, `XPath`, `ToXML` |
-| The lower-case names | `format_time`, `parse_time`, `add_time`, `diff_time`, `trunc_time`, `from_unix`, `to_unix`, `contains`, `starts_with`, `ends_with`, `replace`, `substring`, `pad_left`, `pad_right`, `join`, `title`, `fixed`, `ceil`, `floor`, `to_number`, `to_text`, `case`, `regex_match`, `regex_extract`, `regex_replace`, `is_null`, `get`, `pick`, `omit`, `merge`, `keys`, `values`, `unique`, `reverse`, `find` (with a rule), `to_json`, `parse_json`, `canonical_json`, `sha256`, `hmac_sha256`, `uuid`, `url_encode`, `url_decode` |
+| The lower-case names | `format_time`, `parse_time`, `add_time`, `diff_time`, `trunc_time`, `from_unix`, `to_unix`, `contains`, `starts_with`, `ends_with`, `replace`, `substring`, `pad_left`, `pad_right`, `join`, `title`, `fixed`, `ceil`, `floor`, `to_number`, `to_text`, `case`, `regex_match`, `regex_extract`, `regex_replace`, `is_null`, `get`, `pick`, `omit`, `merge`, `keys`, `values`, `unique`, `reverse`, `find` (with a rule), `to_json`, `parse_json`, `canonical_json`, `sha256`, `hmac_sha256`, `uuid`, `url_encode`, `url_decode`, `unaccent`, `similarity`, `edit_distance`, `number_style`, `amounts_in`, `date_order`, `links_in`, `spreadsheet_safe` |
 
 A function that is not there yet is refused by name when the workflow is saved, never while it runs:
 *OpenDuct does not have IfError yet*.

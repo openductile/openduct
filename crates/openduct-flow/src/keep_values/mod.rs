@@ -124,6 +124,8 @@ pub fn in_history(run: Json) -> Json {
 pub fn said_of(kind: &Json) -> String {
     let what = match (kind["kind"].as_str(), kind["status"].as_u64()) {
         (Some("answered"), Some(code)) => format!("answered {code}"),
+        (Some(MAY_HAVE_ARRIVED), Some(code)) => format!("answered {code}: {MAY_HAVE_ARRIVED}"),
+        (Some(MAY_HAVE_ARRIVED), None) => MAY_HAVE_ARRIVED.to_owned(),
         (Some("timed out"), _) => "timed out".to_owned(),
         (Some("unreachable"), _) => "could not be reached".to_owned(),
         (Some("refused"), _) => "refused".to_owned(),
@@ -143,12 +145,17 @@ pub fn failing(error: &str) -> String {
     }
 }
 
+/// The kind of an error whose request changes something and may have arrived ([`crate::delivery`]).
+pub const MAY_HAVE_ARRIVED: &str = "may have arrived";
+
 /// A failed step's or run's error, as Keep nothing keeps it: its kind, and an answer's status code - never its words,
 /// which can quote what a service said. The kinds are fixed words; the status is a number read from "answered 500".
 pub fn error_kind(error: &str) -> Json {
     let lower = error.to_ascii_lowercase();
     let status = answered_status(&lower);
-    let kind = if status.is_some() {
+    let kind = if lower.contains(crate::delivery::MAY_HAVE_ARRIVED_SAID) {
+        MAY_HAVE_ARRIVED
+    } else if status.is_some() {
         "answered"
     } else if lower.contains("timed out") || lower.contains("took longer") || lower.contains("timeout") {
         "timed out"
@@ -236,6 +243,19 @@ mod tests {
         assert!(said("refused: not allowed").starts_with("refused; "));
         assert!(said("the run was stopped").starts_with("stopped; "));
         assert!(said("Order A-1 has no customer").starts_with("failed; "));
+        // A write whose request may have arrived says so, its status kept when it was answered.
+        assert!(
+            said("no answer in time from a@x.example - the request was sent and may have arrived")
+                .starts_with("may have arrived; ")
+        );
+        assert_eq!(
+            error_kind("answered 502: bad gateway - the request was sent and may have arrived"),
+            json!({ "kind": "may have arrived", "status": 502 })
+        );
+        assert!(
+            said("answered 504 - the request was sent and may have arrived")
+                .starts_with("answered 504: may have arrived; ")
+        );
         for error in ["timed out waiting for a@x.example", "Order A-1 has no customer"] {
             let text = said(error);
             assert!(!text.contains("a@x.example") && !text.contains("A-1"), "{text}");

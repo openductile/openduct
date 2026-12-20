@@ -27,7 +27,7 @@ const OPS = ["=", "!=", "<", "<=", ">", ">=", "contains", "starts_with", "ends_w
 
 /** A table step's settings each action takes. */
 const SETTINGS: Record<string, string[]> = {
-  get: ["where", "match", "sort", "limit", "offset"],
+  get: ["where", "match", "sort", "limit", "offset", "nearest", "vectors"],
   count: ["where", "match"],
   insert: ["row", "rows"],
   update: ["where", "match", "set"],
@@ -98,6 +98,57 @@ function Which(props: { fields: Fields; required: boolean; columns: string[]; pu
   );
 }
 
+type NearestFields = { column?: string; to?: unknown; limit?: number; min_score?: number };
+
+/** The rows nearest a vector, by meaning: the vector column, the vector (a formula), how many, the least score. */
+function Nearest(props: { fields: Fields; vectors: string[]; setBody: (v: unknown) => void }) {
+  const n = props.fields.nearest as NearestFields | undefined;
+  const turn = (on: boolean) => {
+    const next: Fields = { ...props.fields };
+    delete next.nearest;
+    if (on) {
+      for (const k of ["sort", "limit", "offset"]) delete next[k];
+      next.nearest = { column: props.vectors[0] ?? "embedding", to: "{{ steps.vector.embedding }}", limit: 5 };
+    }
+    props.setBody(next);
+  };
+  const put = (k: keyof NearestFields, v: unknown) => {
+    const next: NearestFields = { ...n, [k]: v };
+    if (v === undefined) delete next[k];
+    props.setBody({ ...props.fields, nearest: next });
+  };
+  return (
+    <>
+      <label className="check">
+        <input type="checkbox" checked={n !== undefined} onChange={(e) => turn(e.target.checked)} />
+        Nearest by meaning (the rows whose vector is nearest another)
+      </label>
+      {n && (
+        <>
+          <div className="row">
+            <label>
+              Vector column
+              <input aria-label="Vector column" list="table-vectors" data-plain value={n.column ?? ""} onChange={(e) => put("column", e.target.value)} />
+            </label>
+            <label className="narrow">
+              At most
+              <input type="number" min={1} max={1000} value={String(n.limit ?? "")} placeholder="5" onChange={(e) => put("limit", e.target.value === "" ? undefined : Number(e.target.value))} />
+            </label>
+            <label className="narrow">
+              Least score
+              <input type="number" min={-1} max={1} step={0.05} value={String(n.min_score ?? "")} placeholder="any" onChange={(e) => put("min_score", e.target.value === "" ? undefined : Number(e.target.value))} />
+            </label>
+          </div>
+          <Expr label="Compared with (a vector: an Embed text step's embedding)" value={String(n.to ?? "")} onChange={(v) => put("to", v)} />
+          <p className="hint">
+            Nearest first, each with its score: 1 for the same meaning, about 0 for unrelated. The rows the condition above keeps are the ones compared.
+          </p>
+        </>
+      )}
+    </>
+  );
+}
+
 function TableBody(props: { fields: Fields; setBody: (v: unknown) => void }) {
   const { fields } = props;
   const [tables, setTables] = useState<TableSummary[]>([]);
@@ -124,11 +175,17 @@ function TableBody(props: { fields: Fields; setBody: (v: unknown) => void }) {
     props.setBody(kept);
   };
   const columns = tables.find((t) => t.name === fields.name)?.columns.map((c) => c.name) ?? [];
+  const vectors = tables.find((t) => t.name === fields.name)?.columns.filter((c) => c.type === "vector").map((c) => c.name) ?? [];
   const named = String(fields.name ?? "");
   return (
     <>
       <datalist id="table-columns">
         {columns.map((c) => (
+          <option key={c} value={c} />
+        ))}
+      </datalist>
+      <datalist id="table-vectors">
+        {vectors.map((c) => (
           <option key={c} value={c} />
         ))}
       </datalist>
@@ -158,7 +215,14 @@ function TableBody(props: { fields: Fields; setBody: (v: unknown) => void }) {
       </div>
       {columns.length > 0 && <p className="hint">Its columns: {columns.join(", ")}.</p>}
       {["get", "count", "update", "delete"].includes(action) && <Which fields={fields} required={action === "update" || action === "delete"} columns={columns} put={put} />}
-      {action === "get" && (
+      {action === "get" && <Nearest fields={fields} vectors={vectors} setBody={props.setBody} />}
+      {action === "get" && (vectors.length > 0 || fields.vectors !== undefined) && (
+        <label className="check">
+          <input type="checkbox" checked={fields.vectors === true} onChange={(e) => put("vectors", e.target.checked ? true : undefined)} />
+          With their vectors (left out unless asked for: each is hundreds of numbers)
+        </label>
+      )}
+      {action === "get" && fields.nearest === undefined && (
         <div className="row">
           <Text label="Sorted by" value={Array.isArray(fields.sort) ? (fields.sort as string[]).join(", ") : String(fields.sort ?? "")} onChange={(v) => put("sort", v ? v.split(",").map((s) => s.trim()).filter(Boolean) : undefined)} placeholder="-score, name (- for highest first)" />
           <label className="narrow">
