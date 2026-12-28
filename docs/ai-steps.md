@@ -575,6 +575,88 @@ shape refuse the text:
 - One repair turn per call; summarise makes at most 40 piece calls, and a few more to combine their notes.
 - A step's result, as any step's, is at most 4 MiB.
 
+## When an AI step gets stuck
+
+A step that asks a model - Ask AI, classify, sentiment, extract, summarise, triage, an agent - can fail, or give an
+answer no one can use. Each case below says what is seen, why, and what to do, and what to look at first in the
+step's record: its `transcript` (every message sent and the model's answers), `metrics.repairs` (1 when the model was
+asked again) and `usage` (the tokens in and out).
+
+### The answer misses its schema twice
+
+**Seen:** the step fails with "the model's answer does not meet the schema, even asked again", and what was wrong
+(`$.amount: number or null, not a text`); an agent's, with "the agent's answer is not the JSON asked for".
+**Why:** the model was asked once more, told what was wrong, and missed again ([answers held to a
+schema](#answers-held-to-a-schema)). An answer cut off at `max_tokens` misses its schema too, and the error says so;
+an answer that is no JSON at all is often a refusal (below). **Look first at** the `transcript`: the two answers, and
+what the model was told between them. **What to do:** say in the instruction what each field holds and when it is
+null; loosen the schema where it asks more than the task does (a `pattern`, an `enum` the text does not use); raise
+`max_tokens` when the answer was cut off; try another model on kept cases.
+
+### The answer is valid but no use
+
+**Seen:** the step ends well, but its answer is vague, puts a value in the wrong field, or picks the same category
+for everything. **Why:** the schema checks the shape of the answer, never whether it is right. **Look first at** the
+`transcript`: what the model was given. A field it fills wrongly is often one the instruction never named.
+**What to do:** a clearer instruction, with what each field is for and an example; categories each with a description
+of what belongs in it; and a kept case for each answer that was wrong, so a change is checked against them before it
+is saved.
+
+### The model refuses
+
+**Seen:** the step fails with "the model gave no text", or a schema step's two answers are no JSON; with a fallback,
+`metrics.fallback` says "it refused to answer". **Why:** the service's content filter, or the model itself, turned
+the request down. **Look first at** the `transcript`, for the model's own words, and at what the step sent it.
+**What to do:** say what the task is for in the instruction; send only the part of the text the task needs; give the
+step a [fallback model](#a-fallback-model), which is asked when the first refuses.
+
+### A time or cost limit stops it
+
+**Seen:** "(timeout)", "no answer in time", "(max_total_tokens)", "(max_cost)", "budget.per_run" or
+"budget.per_day", or "the model reached max_tokens (...) before it wrote any of its answer". **Why:** the step, or the
+workflow's budget, said how much it may take, and it reached that. **Look first at** `usage`: how many tokens went
+in, and how many came out. **What to do:** send less (a shorter text, fewer files, an agent's tools that answer with
+less); raise the limit where the task needs it ([limits](#limits), an agent's in
+[AI agents](studio/ai-agents.md), the budget in [what models cost](studio/cost.md#holding-what-models-cost-to-a-most));
+or a faster or cheaper model, tried on kept cases first.
+
+### An agent runs out of turns or plans
+
+**Seen:** "the agent did not finish in 10 turns (max_turns)", or "the agent may make no new plan ...
+(plan.replans: 1)". **Why:** the agent kept calling tools without coming to an answer, or its plan failed
+more often than it may make a new one. **Look first at** the record's turns: the same tool called again and again
+with the same arguments, a tool that fails each time, or an answer the model never gives. **What to do:** say in the
+instruction when it is done and what to answer; give each tool a description of what it is for and what it gives;
+fix a tool that fails; raise `max_turns` or `replans` only when the task needs more steps. An agent tried on
+[its recorded turns](studio/ai-agents.md#trying-an-agent-without-a-model) shows the loop without asking a model.
+
+### Masked values confuse the model
+
+**Seen:** the answer speaks of `[email 1]`, or takes `[email 1]` and `[email 2]` for one person. **Why:** the values
+were [masked before the model was asked](#what-is-masked-before-a-model-is-asked): the model sees each as a
+placeholder. **Look first at** the step's `masked`: how many values of each kind its calls masked
+(`masked: {email: 2}`). The values themselves are never kept. **What to do:** say in the instruction that a bracketed
+placeholder stands for a value the step puts back; leave out of the request what the task does not need; and where
+the task needs a value itself, see what masking leaves as it is ([what is not masked](#what-is-not-masked)).
+
+### A local model is too small for the task
+
+**Seen:** a model on this machine misses its schema, loses the thread of a long text, or gives the same answer
+whatever it is given, where a larger model does not. **Why:** a small model holds less of a text at once and follows
+a long instruction less well. **Look first at** `usage` against the model's context length, and at the `transcript`.
+**What to do:** a shorter text (summarise in pieces), one task a step, fewer fields to extract; or a larger model as
+the step's [fallback](#a-fallback-model). Run the kept cases on both before changing.
+
+### The ways out
+
+- **A clearer instruction**, or **a looser schema**: [answers held to a schema](#answers-held-to-a-schema).
+- **A fallback model**, asked when the first is down, busy or refuses: [a fallback model](#a-fallback-model).
+- **Another model, tried on kept cases** before it is chosen: `openduct workflow compare-models`
+  ([the same cases, another model](studio/cases.md#the-same-cases-another-model)).
+- **The failed run kept as a case** (**Keep as a case** on its page), and **replayed on the fixed version**, sending
+  nothing: [keep this run as a case](studio/cases.md#keep-this-run-as-a-case) and
+  [replaying a kept run](studio/cases.md#replaying-a-kept-run).
+
 ## Services
 
 An AI credential starts from one of these, and any service that speaks the chat completions API (or the messages
