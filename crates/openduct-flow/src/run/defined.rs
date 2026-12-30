@@ -44,7 +44,8 @@ async fn send(
     effects.http(request).await
 }
 
-/// The step's inputs, each worked out for this run.
+/// The step's inputs, each worked out for this run; those the action marks `one_line` on one line, for every request
+/// it makes.
 pub(super) fn inputs(d: &Defined, env: &Env<'_>) -> Result<Value, String> {
     let mut inputs = Record::new();
     for (name, tree) in &d.inputs {
@@ -53,7 +54,11 @@ pub(super) fn inputs(d: &Defined, env: &Env<'_>) -> Result<Value, String> {
             super::tree(tree, env).map_err(|e| format!("{name}: {e}"))?,
         );
     }
-    Ok(Value::record(inputs))
+    let inputs = Value::record(inputs);
+    match d.app.action(Some(&d.action)) {
+        Some((_, action)) => crate::app_files::one_line::given(d.app, action, &inputs),
+        None => Ok(inputs),
+    }
 }
 
 /// The step's result: what the action gave, the records of every page of a list, or (a preview) what would be sent.

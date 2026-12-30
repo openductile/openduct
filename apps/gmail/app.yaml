@@ -36,20 +36,25 @@ actions:
     method: POST
     path: /users/me/messages/send
     inputs:
-      - { name: to, label: "To (addresses, separated by commas)", required: true, recipient: email }
-      - { name: subject, label: Subject, required: true }
+      - { name: to, label: "To (addresses, separated by commas)", required: true, recipient: email, one_line: true }
+      - { name: subject, label: Subject, required: true, one_line: joined }
       - { name: text, label: The message, required: true }
-      - { name: thread_id, label: "The thread it answers (threadId, from Read an email)" }
-      - { name: in_reply_to, label: "The Message-ID header of the email it answers" }
+      - { name: thread_id, label: "The thread it answers (threadId, from Read an email)", one_line: true }
+      - { name: in_reply_to, label: "The Message-ID header of the email it answers", one_line: true }
     # The message as mail is written (RFC 5322), in Base64 for addresses (as Gmail takes it); given the thread and the
-    # Message-ID it answers, a reply in that thread.
+    # Message-ID it answers, a reply in that thread. Each header is one line: its input is marked one_line. A subject
+    # with letters outside ASCII is written as encoded words (RFC 2047), a line each: nine characters a word, so none is
+    # cut in two and no line is longer than the 76 characters allowed, however many bytes a character takes.
     send:
       threadId: "{{ input.thread_id }}"
       raw: >-
-        {{ If(Or(IsBlank(input.to), IsBlank(input.subject), IsBlank(input.text)), Blank(),
-           Substitute(Substitute(Base64Encode("To: " & input.to & Char(13) & Char(10) & "Subject: " & input.subject & Char(13) & Char(10) &
-             If(IsBlank(input.in_reply_to), "", "In-Reply-To: " & input.in_reply_to & Char(13) & Char(10) & "References: " & input.in_reply_to & Char(13) & Char(10)) &
-             "Content-Type: text/plain; charset=UTF-8" & Char(13) & Char(10) & Char(13) & Char(10) & input.text), "+", "-"), "/", "_")) }}
+        {{ If(Or(IsBlank(input.to), IsBlank(input.subject), IsBlank(input.text)), Blank(), With({ n: Char(13) & Char(10) },
+           Substitute(Substitute(Base64Encode("To: " & input.to & n & "Subject: " &
+             If(regex_match(input.subject, "[^ -~]"),
+               Concat(Sequence(RoundUp(Len(input.subject) / 9, 0)) As i, "=?UTF-8?B?" & Base64Encode(Mid(input.subject, i * 9 - 8, 9)) & "?=", n & " "),
+               input.subject) & n &
+             If(IsBlank(input.in_reply_to), "", "In-Reply-To: " & input.in_reply_to & n & "References: " & input.in_reply_to & n) &
+             "Content-Type: text/plain; charset=UTF-8" & n & n & input.text), "+", "-"), "/", "_"))) }}
   find_emails:
     label: Find emails
     method: GET
@@ -68,11 +73,11 @@ actions:
     method: POST
     path: /users/me/drafts
     inputs:
-      - { name: to, label: "To (addresses, separated by commas)", required: true, recipient: email }
-      - { name: subject, label: Subject, required: true }
+      - { name: to, label: "To (addresses, separated by commas)", required: true, recipient: email, one_line: true }
+      - { name: subject, label: Subject, required: true, one_line: joined }
       - { name: text, label: The message, required: true }
-      - { name: thread_id, label: "The thread it answers (threadId, from Read an email)" }
-      - { name: in_reply_to, label: "The Message-ID header of the email it answers" }
+      - { name: thread_id, label: "The thread it answers (threadId, from Read an email)", one_line: true }
+      - { name: in_reply_to, label: "The Message-ID header of the email it answers", one_line: true }
       - name: attachments
         label: "Files attached to it: each read by an Extract from a file step as base64 (its name, type and base64)"
         description: >-
@@ -82,12 +87,16 @@ actions:
     # With files: a multipart/mixed message (RFC 2046), the text and each file in Base64 lines of 76 characters
     # (RFC 2045), between boundaries made from the message itself; the whole of it base64url in raw, as
     # users.drafts.create and the Message resource say (developers.google.com/workspace/gmail/api, read 2026-12-04).
+    # A file's name and type are written on one line, without the quotes and backslashes that would end them early.
     send:
       message:
         threadId: "{{ input.thread_id }}"
         raw: >-
           {{ If(Or(IsBlank(input.to), IsBlank(input.subject), IsBlank(input.text)), Blank(),
-             Substitute(Substitute(Base64Encode("To: " & input.to & Char(13) & Char(10) & "Subject: " & input.subject & Char(13) & Char(10) &
+             Substitute(Substitute(Base64Encode("To: " & input.to & Char(13) & Char(10) & "Subject: " &
+               If(regex_match(input.subject, "[^ -~]"),
+                 Concat(Sequence(RoundUp(Len(input.subject) / 9, 0)) As i, "=?UTF-8?B?" & Base64Encode(Mid(input.subject, i * 9 - 8, 9)) & "?=", Char(13) & Char(10) & " "),
+                 input.subject) & Char(13) & Char(10) &
                If(IsBlank(input.in_reply_to), "", "In-Reply-To: " & input.in_reply_to & Char(13) & Char(10) & "References: " & input.in_reply_to & Char(13) & Char(10)) &
                If(CountRows(Coalesce(input.attachments, [])) = 0,
                  "Content-Type: text/plain; charset=UTF-8" & Char(13) & Char(10) & Char(13) & Char(10) & input.text,
@@ -96,9 +105,9 @@ actions:
                    "--" & b & n & "Content-Type: text/plain; charset=UTF-8" & n & "Content-Transfer-Encoding: base64" & n & n &
                    regex_replace(Base64Encode(input.text), "(.{76})", "$1" & n) & n &
                    Concat(input.attachments As a,
-                     "--" & b & n & "Content-Type: " & If(IsBlank(a.type), "application/octet-stream", a.type) &
-                     "; name=" & Char(34) & Substitute(Coalesce(a.name, "file"), Char(34), "") & Char(34) & n &
-                     "Content-Disposition: attachment; filename=" & Char(34) & Substitute(Coalesce(a.name, "file"), Char(34), "") & Char(34) & n &
+                     "--" & b & n & "Content-Type: " & If(IsBlank(a.type), "application/octet-stream", regex_replace(a.type, "[\r\n\x22\\]", "")) &
+                     "; name=" & Char(34) & regex_replace(Coalesce(a.name, "file"), "[\r\n\x22\\]", "") & Char(34) & n &
+                     "Content-Disposition: attachment; filename=" & Char(34) & regex_replace(Coalesce(a.name, "file"), "[\r\n\x22\\]", "") & Char(34) & n &
                      "Content-Transfer-Encoding: base64" & n & n &
                      regex_replace(regex_replace(Substitute(Substitute(Coalesce(a.base64, a.data), "-", "+"), "_", "/"), "\s", ""), "(.{76})", "$1" & n) & n, "") &
                    "--" & b & "--" & n))), "+", "-"), "/", "_")) }}

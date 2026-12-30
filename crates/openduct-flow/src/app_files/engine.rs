@@ -193,7 +193,7 @@ pub(super) fn request_at(
     let sign_in = sign_in_of(app, credential)?;
     // An input the action needs that came empty (a value the event did not have) is not sent as nothing - an
     // address such as /forms//responses - but said; and what the action refuses of its inputs is not sent at all.
-    super::refuse::before_sending(app, action, &sign_in.id, inputs)?;
+    let inputs = &super::refuse::before_sending(app, action, &sign_in.id, inputs)?;
     let names = Names {
         input: inputs.clone(),
         credential: signed_credential(sign_in, credential).map_err(|e| format!("{}: {e}", app.name))?,

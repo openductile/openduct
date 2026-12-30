@@ -34,6 +34,7 @@ mod login; // a token asked for with a name and a password
 pub(crate) mod mcp_action; // app generator
 mod none_found; // a refusal that means a list is empty
 pub mod oauth;
+pub(crate) mod one_line; // an input its service reads as one line
 pub mod poll; // app triggers
 pub mod quality; // app generator
 pub(crate) mod query; // lists and records in an action's query

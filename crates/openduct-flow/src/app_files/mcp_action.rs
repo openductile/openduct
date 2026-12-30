@@ -126,7 +126,7 @@ pub(super) fn arguments(
     inputs: &Value,
 ) -> Result<Json, String> {
     let sign_in = super::engine::sign_in_of(app, credential)?;
-    super::refuse::before_sending(app, action, &sign_in.id, inputs)?;
+    let inputs = &super::refuse::before_sending(app, action, &sign_in.id, inputs)?;
     let value = match &action.send {
         Some(tree) => super::engine::tree_value(tree, &names(sign_in, credential, inputs))?,
         None => inputs.clone(),

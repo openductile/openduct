@@ -26,7 +26,9 @@ keeps working for everything else.
 
 - **Send an email** (`send_email`): to one or more addresses, a subject and the text (plain text); a reply in its
   thread when given the thread and the Message-ID it answers (the reply added 2026-12-03, tested with a recorded
-  exchange only).
+  exchange only). The subject goes on one line: a line break in it becomes a space, in a draft too. An address, a
+  Message-ID or a thread's id with a line break in it is refused, and nothing is sent. A subject with letters outside
+  ASCII is written as mail headers want it, in encoded words (added 2026-12-27, tested with recorded exchanges only).
 - **Find emails** (`find_emails`): as Gmail searches (`from:shop@example.com newer_than:7d`); every page.
 - **Read an email** (`read_email`).
 - **Search emails** (`search_emails`): the newest emails a search finds, at most as many as asked (10 unless said,
@@ -53,7 +55,8 @@ keeps working for everything else.
   connected again to make drafts. Tested with a recorded exchange only. With `attachments` - each file read by an
   Extract from a file step with `format: base64` (its `name`, `type` and `base64`), or an attachment's URL-safe `data`
   from Read an attachment - the files are attached to the draft (a multipart/mixed message); together up to about
-  500 KB, since a formula's answer is at most 1 MiB (added 2026-12-04, tested with a recorded exchange only).
+  500 KB, since a formula's answer is at most 1 MiB (added 2026-12-04, tested with a recorded exchange only). Line
+  breaks, quotes and backslashes are left out of a file's name and type.
 
 ## Triggers
 

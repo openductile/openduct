@@ -124,6 +124,18 @@ actions:
   because it cannot tell whom that action reaches. `openduct app check` fails such an app when an
   input of a write action looks like a recipient (`to`, `cc`, `bcc`, `chat_id`, `phone`, `recipient`...) and none is
   marked. In other apps it says so in its to-do list, for an action named `send...`.
+- <a id="one-line-inputs"></a>**An input its service reads as one line** says what becomes of a line break in it. It is
+  settled before the request is made, whoever gave the value - a form, an e-mail, an agent:
+
+  | Setting | A line break in it | For |
+  |---|---|---|
+  | `one_line: true` | The step is refused, and nothing is sent | What names something: an address, a message's id |
+  | `one_line: joined` | It becomes one space; one at the start or the end is left out | Words a person wrote: a subject |
+
+  A header that mail folds over several lines, each after the first beginning with a space, is one line, and is read
+  as one. Mark each input your action writes into a line of its own making, such as a header of a message:
+  `"Subject: " & input.subject & Char(13) & Char(10)`. The message's text, after the empty line, is not meant: line
+  breaks belong there.
 - **A list action** follows `max_pages` pages (10 unless it says, 1 to 100).
 
 - **A field is text, with formulas between `{{` and `}}`**, as everywhere in OpenDuct (`/orders/{{ input.id }}`); the

@@ -6,6 +6,16 @@ All notable changes to OpenDuct are recorded here. The format follows
 
 ## [Unreleased]
 
+### Security
+
+- **An e-mail's subject and addresses stay on one line.** A line break in a subject given to the Gmail app could add a
+  header to the message, such as a hidden recipient, when the subject held text from outside: a form, a webhook, an
+  e-mail. The Gmail app and the `email` step now send a line break in a subject as a space (the `email` step refused
+  it before), and the Gmail app refuses one in an address, a Message-ID or a thread's id and sends nothing. A file's
+  name cannot add a header to a draft either. Subjects with letters outside ASCII are written as mail headers want
+  them. An app of your own says which of its inputs are one line with `one_line`
+  ([apps](docs/apps.md#one-line-inputs)).
+
 ### Added
 
 - **The formula guide covers the newer functions.** Matching what people type (`unaccent`, `similarity`,

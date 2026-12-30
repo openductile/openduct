@@ -11,16 +11,18 @@ use openduct_expr::{Env, Value};
 
 use super::definition::{Action, AppDef};
 
-/// The step's `inputs` checked for `action` of `app`, with a credential of the sign-in `sign_in`: an error in plain
-/// words, naming the app and the action, when it is refused.
+/// The step's `inputs` checked for `action` of `app`, with a credential of the sign-in `sign_in`: the inputs its
+/// request is made of (those it marks `one_line` on one line, see [`super::one_line`]), or an error in plain words,
+/// naming the app and the action, when it is refused.
 pub(super) fn before_sending(
     app: &AppDef,
     action: &Action,
     sign_in: &str,
     inputs: &Value,
-) -> Result<(), String> {
+) -> Result<Value, String> {
+    let inputs = super::one_line::given(app, action, inputs)?;
     for input in action.inputs.iter().filter(|i| i.required) {
-        let given = match inputs {
+        let given = match &inputs {
             Value::Record(r) => r.get(&input.name),
             _ => None,
         };
@@ -43,7 +45,7 @@ pub(super) fn before_sending(
         .and_then(|(_, o)| o.refuse.as_ref())
         .or(action.refuse.as_ref());
     let Some(refuse) = refuse else {
-        return Ok(());
+        return Ok(inputs);
     };
     let names = vec![("input".to_owned(), inputs.clone())];
     let env = Env {
@@ -59,7 +61,7 @@ pub(super) fn before_sending(
     })?;
     let words = crate::template::as_text(&said);
     if matches!(said, Value::Null) || words.trim().is_empty() {
-        return Ok(());
+        return Ok(inputs);
     }
     Err(format!("{}'s {}: {}", app.name, action.label, words.trim()))
 }

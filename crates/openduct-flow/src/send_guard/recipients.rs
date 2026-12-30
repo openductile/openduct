@@ -181,6 +181,13 @@ fn domain(text: &str) -> Option<String> {
     (d.contains('.') && !d.contains(char::is_whitespace) && !d.contains('@')).then_some(d)
 }
 
+/// Whom an app's input says it names (`recipient:`), read at `at`.
+pub(crate) fn marked(source: Option<&str>, at: &str) -> Result<Option<Kind>, String> {
+    source
+        .map(|r| Kind::read(r).ok_or_else(|| format!("{at}: recipient is {KINDS}")))
+        .transpose()
+}
+
 /// A workspace's test list: the phone numbers, e-mail addresses and domains, and chats its runs may reach.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Allowed {

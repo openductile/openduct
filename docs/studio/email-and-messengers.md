@@ -81,10 +81,10 @@ steps:
 
 - **`via`.** The step becomes the provider's own app's send (`send_email`, or `send_with_template` for a Postmark
   template; Resend's `create_email`; [Amazon SES](../../apps/amazon_ses/README.md)'s `send_email`), with the same
-  inputs: `to`, `cc`, `bcc`, `reply_to`, `subject`, `text`, `html`, `attachments`, and `from`. `template` and
-  `values` send one of the provider's templates; `stream` picks its stream (Postmark, SES); `tags` are kept with the
-  message and come back with its events. What a provider cannot do is refused when the workflow is read, not when it
-  runs:
+  inputs: `to`, `cc`, `bcc`, `reply_to`, `subject`, `text`, `html`, `attachments`, and `from`. A subject is one
+  line: a line break in it is sent as a space. `template` and `values` send one of the provider's templates;
+  `stream` picks its stream (Postmark, SES); `tags` are kept with the message and come back with its events. What a
+  provider cannot do is refused when the workflow is read, not when it runs:
 
   | Provider | Its limits |
   | --- | --- |

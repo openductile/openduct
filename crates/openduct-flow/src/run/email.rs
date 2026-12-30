@@ -373,7 +373,8 @@ impl Run<'_> {
             cc: list(mail.cc.as_ref(), "cc")?,
             bcc: list(mail.bcc.as_ref(), "bcc")?,
             reply_to: optional(mail.reply_to.as_ref(), "reply_to")?.filter(|r| !r.trim().is_empty()),
-            subject: render(&mail.subject, "subject")?,
+            // One line: a line break in it (a form's, say) is a space, and the message goes.
+            subject: crate::app_files::one_line::joined(&render(&mail.subject, "subject")?),
             text: optional(mail.text.as_ref(), "text")?,
             html: optional(mail.html.as_ref(), "html")?,
             // files
