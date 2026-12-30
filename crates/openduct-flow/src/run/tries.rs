@@ -37,7 +37,9 @@ impl Run<'_> {
             let did = crate::agent::partial::Slot::default();
             let watch = Watch::default();
             let tried = crate::agent::partial::kept(&did, delivery::watched(&watch, self.once(step, scope)));
-            match crate::masking::counted(tally, tried).await {
+            let tried = crate::masking::counted(tally, tried).await;
+            // A secret the run was handed is in no error it says ([`crate::unsaid`]).
+            match tried.map_err(crate::unsaid::said) {
                 Ok(Done::Value(result)) => {
                     if result.size() > MAX_RESULT {
                         return Err(fail(format!("a result of more than {MAX_RESULT} bytes")));

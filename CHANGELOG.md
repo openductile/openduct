@@ -15,6 +15,13 @@ All notable changes to OpenDuct are recorded here. The format follows
   name cannot add a header to a draft either. Subjects with letters outside ASCII are written as mail headers want
   them. An app of your own says which of its inputs are one line with `one_line`
   ([apps](docs/apps.md#one-line-inputs)).
+- **A failed run's error holds none of its secrets.** An error could quote a key: in the address of a request nobody
+  answered, or in what a service said back. It then went where the error went: a chat, a kept run, CatchErr, a log
+  stream. What a run was handed - a credential's secret fields, a token fetched or renewed on the way, what signed a
+  request - now shows as `•••` in all of them, and an address is said without its query
+  ([what an error never says](docs/studio/runs.md#what-an-error-never-says)). **What to do after the
+  update:** runs kept before it are not changed, and a run's values are kept unless you chose otherwise. Where a
+  failed run's error shows a key, or was sent to a chat or a log stream with one, change that key.
 
 ### Added
 

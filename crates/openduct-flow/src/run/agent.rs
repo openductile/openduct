@@ -59,6 +59,7 @@ impl StepTool<'_, '_> {
         let done = loop {
             let watch = crate::delivery::Watch::default();
             let tried = crate::delivery::watched(&watch, self.run.once(step, &scope)).await;
+            let tried = tried.map_err(crate::unsaid::said);
             let sent = watch.outcome();
             if let Some(sent) = sent {
                 crate::delivery::note(sent);

@@ -110,6 +110,7 @@ impl Tick {
     /// A failed poll (`what`: `poll`, or a renewal) in the workflow's history, as a failed run is: why, and when -
     /// `trigger` saying which.
     pub(super) async fn say_failed(&self, what: &str, trigger: Json, error: &str, started: Instant) {
+        let error = &crate::unsaid::said(error.to_owned());
         let id = match self.name() {
             Some(name) => format!("{what}-{name}-{}", self.slot),
             None => format!("{what}-{}", self.slot),

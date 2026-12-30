@@ -109,13 +109,27 @@ pub(super) fn said(method: &str, read: bool, delivery: Delivery) {
     });
 }
 
-/// A request's failure, with each of its causes, as a step's error says it.
+/// Why `url` is not sent to: it does not read as an address.
+pub(super) fn not_an_address(url: &str, why: &str) -> String {
+    format!("{:?} is not a URL: {why}", crate::unsaid::address(url))
+}
+
+/// Why `url` is not sent to: it is of another kind.
+pub(super) fn not_http(url: &str) -> String {
+    format!("{:?}: only http and https addresses", crate::unsaid::address(url))
+}
+
+/// A request's failure, with each of its causes, as a step's error says it: its address without its query, where a
+/// key often is ([`crate::unsaid::address`]).
 pub(super) fn describe(e: &reqwest::Error) -> String {
     let mut text = e.to_string();
     let mut source = std::error::Error::source(e);
     while let Some(s) = source {
         text = format!("{text}: {s}");
         source = s.source();
+    }
+    if let Some(url) = e.url() {
+        text = text.replace(url.as_str(), &crate::unsaid::address(url.as_str()));
     }
     if e.is_timeout() {
         format!("no answer in time ({text})")

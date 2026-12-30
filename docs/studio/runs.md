@@ -51,6 +51,26 @@ fixed.
   aside, without that workflow saying so. Its `trigger` has `workflow`, `run`, `error`, `error_kind` and
   `may_send_twice`.
 
+### What an error never says
+
+An error may quote what a service answered, and it goes to many places: `trigger.error` and the chat it is posted in, a
+kept run, CatchErr, the log streams. The secrets the run was handed are taken out of it first, each shown as `•••`:
+
+- the secret fields of every credential it used, a token fetched or renewed on the way, and what signed a request
+  (`Authorization`, `X-Api-Key` and the like), also when it was typed into the step;
+- as they are, and as an address, a form, JSON or Base64 writes them, or cut short.
+
+An address OpenDuct names in an error is said without its query (`https://api.example.com/v1/items`). The host, the path,
+the status and the service's own words stay. A credential's other fields (a user name, a region, the name of a key) stay
+too.
+
+- **A secret of fewer than 4 characters is not looked for.** It would be found in ordinary words. One that is an
+  ordinary word or number is taken out wherever it stands: a long one of its own reads better, and is safer.
+- **A step that ends well is not changed.** When a service gives a secret back in an answer that is no failure, the
+  steps after may need it (a step that signs in), so it is passed on, and kept with the run's values.
+- **A key typed into the body of a request is not known to be one.** Keep keys in
+  [credentials](credentials.md).
+
 ## A write is never repeated blindly
 
 Every request a step sends outside ends one of three ways, and a failed step says which:

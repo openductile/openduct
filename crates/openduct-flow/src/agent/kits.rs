@@ -281,14 +281,15 @@ impl<'e> McpServerTools<'e> {
         let listed = match session
             .tools()
             .await
-            .map_err(|e| format!("the MCP server at {url}: {e}"))?
+            .map_err(|e| format!("the MCP server at {}: {e}", crate::unsaid::address(&url)))?
         {
             Reached::NotSent(_) => return Ok(None),
             Reached::Answered(listed) => listed,
         };
         for name in def.include.iter().chain(&def.exclude) {
             if !listed.iter().any(|t| &t.name == name) {
-                return Err(format!("the MCP server at {url} offers no tool {name:?}"));
+                let at = crate::unsaid::address(&url);
+                return Err(format!("the MCP server at {at} offers no tool {name:?}"));
             }
         }
         let tools = listed
