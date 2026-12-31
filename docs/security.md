@@ -337,8 +337,8 @@ which workflow) and what is in it (bills of materials for `openduct`, `openduct-
 the [GitHub CLI](https://cli.github.com):
 
 ```sh
-gh attestation verify openduct-v0.3.0-x86_64-unknown-linux-gnu.tar.gz --repo openductile/openduct
-gh attestation verify oci://ghcr.io/openductile/openduct:v0.3.0 --repo openductile/openduct
+gh attestation verify openduct-v0.3.1-x86_64-unknown-linux-gnu.tar.gz --repo openductile/openduct
+gh attestation verify oci://ghcr.io/openductile/openduct:v0.3.1 --repo openductile/openduct
 ```
 
 A package that was changed after it was built, or built anywhere else, fails the check. The bills of materials are
