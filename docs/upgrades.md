@@ -59,7 +59,7 @@ it, so the release before can read everything while a rollback is still possible
 
 ## Workflows that behave differently
 
-### A write that may have arrived is not tried again (Unreleased)
+### A write that may have arrived is not tried again (0.3.1)
 
 Before, `retry: {attempts, wait}` tried a step again after any error but a credential that was missing or refused,
 a timeout included. A `POST` whose answer was lost on the way back - the post was made, the answer never came - was

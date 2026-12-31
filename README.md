@@ -308,7 +308,7 @@ more); the `-slim` image leaves them out. A build from source without the studio
 14 MB ([small devices](docs/guide/running.md#small-devices-and-edge-gateways)).
 
 ```sh
-V=v0.3.0
+V=v0.3.1
 T=x86_64-unknown-linux-gnu    # or aarch64-unknown-linux-gnu, aarch64-apple-darwin
 curl -fsSLO https://github.com/openductile/openduct/releases/download/$V/openduct-$V-$T.tar.gz
 curl -fsSLO https://github.com/openductile/openduct/releases/download/$V/openduct-$V-$T.tar.gz.sha256

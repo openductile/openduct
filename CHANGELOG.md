@@ -6,6 +6,8 @@ All notable changes to OpenDuct are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-30
+
 ### Security
 
 - **An e-mail's subject and addresses stay on one line.** A line break in a subject given to the Gmail app could add a
@@ -440,7 +442,7 @@ All notable changes to OpenDuct are recorded here. The format follows
   `answered`, `may_have_arrived`, `failed`), `error_status` and `may_send_twice`; the run's page shows the kind;
   CatchErr marks such records (`openduct-error-kind`, `openduct-may-send-twice`) and asks before running them again,
   and the API takes `"confirm_may_send_twice": true`. A case's `fails` takes the kind; Keep nothing keeps it as
-  *may have arrived*. See [upgrading](docs/upgrades.md#a-write-that-may-have-arrived-is-not-tried-again-unreleased)
+  *may have arrived*. See [upgrading](docs/upgrades.md#a-write-that-may-have-arrived-is-not-tried-again-031)
   for what to check ([runs](docs/studio/runs.md#a-write-is-never-repeated-blindly)).
 - **Search by meaning in data tables.** A column can now be a **vector**: an embedding, its length set on the
   column or by the first vector written. A vector of another length, an empty list, or one holding what is not a

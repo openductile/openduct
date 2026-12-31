@@ -26,7 +26,7 @@ the broker alone (`openduct serve`); `openduct start` runs the broker and the st
 ```
 
 ```text
-openduct 0.3.0
+openduct 0.3.1
 ```
 
 The commands below assume `openduct` is on your `PATH`. Otherwise, write `./target/release/openduct` instead.
