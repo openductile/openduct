@@ -194,3 +194,33 @@ fn a_mail_server_on_this_machines_own_network_is_refused_unless_allowed_and_a_pa
     };
     assert!(error.contains("only over TLS"), "{error}");
 }
+
+#[test]
+fn a_line_break_in_the_subject_is_a_space_and_the_message_goes() {
+    let (port, heard) = mail_server();
+    let workflow = WORKFLOW.replace(
+        "subject: 'Order {{ value.id }} is on its way'",
+        "subject: \"Order {{ value.id }}\\r\\nBcc: hidden@example.org\\n\"",
+    );
+    let record = go(&workflow, &effects(credential(port, &[]), true));
+    assert_eq!(record.outcome, Outcome::Done, "{}", record.to_json());
+    let told = heard.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(
+        told.contains("\r\nSubject: Order A-1 Bcc: hidden@example.org\r\n"),
+        "{told}"
+    );
+    assert!(!told.contains("RCPT TO:<hidden@example.org>"), "{told}");
+    // An address on two lines is still no address.
+    let wrong = go(
+        &WORKFLOW.replace(
+            "to: '{{ value.email }}, ops@example.com'",
+            "to: \"a@example.com\\r\\nBcc: b@example.com\"",
+        ),
+        &effects(credential(port, &[]), true),
+    );
+    assert!(
+        matches!(wrong.outcome, Outcome::Failed { .. }),
+        "{}",
+        wrong.to_json()
+    );
+}

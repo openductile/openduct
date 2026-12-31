@@ -9,8 +9,8 @@ server, or a **Sentry** project. It is set in **Settings**, under **Log streamin
 - **What an event holds.** An audit entry, whole, as the audit log keeps it (never a secret). A run: its
   workflow (id and name), workspace, run id, how it ended (`done`, `failed`, `skipped`, `waiting`), the step it
   stopped at, the error (at most 4,096 characters), how long it took and what started it - never its records, a
-  step's output or a file. A failed step's error may quote what a service answered, so send failed runs only where
-  that may go.
+  step's output or a file. A failed step's error may quote what a service answered, without the run's secrets
+  ([what an error never says](runs.md#what-an-error-never-says)), so send failed runs only where that may go.
 - **In order, tried again, bounded.** Each place has its own queue on each node, sent in order. An event that is
   not taken is tried 5 times, waiting 1, 2, 4 and 8 seconds, then counted as not sent and the next one goes. Up to
   1,000 events wait per place; past that, new ones are dropped and counted. The settings show, per place, what was

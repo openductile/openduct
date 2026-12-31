@@ -342,8 +342,20 @@ pub(crate) async fn run_resumed(
     run_with(workflow, event, effects, segment, Arc::default()).await
 }
 
-/// Runs `workflow` for `event`, its waits as `segment` says, holding its files in `files`.
+/// Runs `workflow` for `event`, its waits as `segment` says, holding its files in `files`; the secrets it is handed
+/// are not in what it says when something fails (crate::unsaid).
 pub(crate) async fn run_with(
+    workflow: &Workflow,
+    event: &Event,
+    effects: &dyn Effects,
+    segment: pause::Segment,
+    files: Arc<crate::files::RunFiles>,
+) -> RunRecord {
+    // On the heap: a run's state is large, and a run may start another.
+    crate::unsaid::within(Box::pin(run_of(workflow, event, effects, segment, files))).await
+}
+
+async fn run_of(
     workflow: &Workflow,
     event: &Event,
     effects: &dyn Effects,
@@ -407,6 +419,7 @@ pub(crate) async fn run_with(
             timed.unwrap_or_else(|_| Err((run.at.clone(), run.too_long())))
         }
     };
+    let ran = ran.map_err(|(at, error)| (at, crate::unsaid::said(error)));
     // A run that failed undoes the steps that had ended, as their `undo` says: run/undo.rs. Within the same caps: an
     // undo step that asks a model is held to them as every other.
     if let Err((at, error)) = &ran
@@ -627,6 +640,12 @@ impl Run<'_> {
     fn record(&mut self, step: &Step, attempts: u32, ms: u64, result: Value, error: Option<String>) {
         // A loop's own record, kept from before: its journal has it.
         let journaled = self.passed(step);
+        let error = error.map(crate::unsaid::said);
+        let result = if error.is_some() {
+            crate::unsaid::said_in(result)
+        } else {
+            result
+        };
         self.steps.insert(step.name.clone(), result.clone());
         self.records.push(StepRecord {
             name: step.name.clone(),

@@ -39,6 +39,7 @@ impl Run<'_> {
             let watch = crate::delivery::Watch::default();
             let asked = crate::ai_steps::run(ai, self.effects, &env, &self.files);
             let tried = crate::masking::counted(&tally, crate::delivery::watched(&watch, asked)).await;
+            let tried = tried.map_err(crate::unsaid::said);
             let sent = watch.outcome();
             match tried {
                 Ok(did) => break Ok(did),

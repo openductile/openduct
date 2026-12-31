@@ -126,6 +126,7 @@ pub(crate) async fn token(effects: &dyn Effects, key_file: &str, scope: &str) ->
         && let Some((token, until)) = held.get(&id)
         && *until > now + 60
     {
+        crate::unsaid::token(token);
         return Ok(token.clone());
     }
     let key = Key::parse(key_file)?;
@@ -157,6 +158,7 @@ pub(crate) async fn token(effects: &dyn Effects, key_file: &str, scope: &str) ->
             key.email, answer.status
         ));
     };
+    crate::unsaid::token(token);
     let lasts = i64::try_from(web::number(&got, "expires_in").unwrap_or(3600)).unwrap_or(3600);
     if let Ok(mut held) = kept().lock() {
         if held.len() >= MOST_KEPT {

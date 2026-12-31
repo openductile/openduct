@@ -253,6 +253,10 @@ pub fn check(app: &AppDef, text: &str, source: &str) -> Result<(), String> {
             None => Err(format!("{source}: {e}")),
         }
     };
+    let inputs = match super::one_line::given(app, action, &inputs) {
+        Ok(inputs) => inputs,
+        Err(e) => return refused(e),
+    };
     // No exchange: the action is refused before anything is sent (an input that came empty, a file it refuses).
     if t.exchanges.is_empty() {
         return match super::header_row::first_request(app, action, &credential, &inputs) {

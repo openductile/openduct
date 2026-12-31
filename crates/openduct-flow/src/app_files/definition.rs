@@ -157,6 +157,8 @@ struct InputFile {
     /// The send guard: true has the service tell the people the action names (a calendar's invitations).
     #[serde(default)]
     notifies: bool,
+    #[serde(default)]
+    one_line: Json, // what a line break in it comes to ([`super::one_line`])
 }
 
 #[derive(Deserialize)]
@@ -451,6 +453,7 @@ pub struct Input {
     pub recipient: Option<crate::send_guard::Kind>,
     /// It has the service tell the people named (a calendar's invitations): the send guard turns it off.
     pub notifies: bool,
+    pub one_line: Option<super::one_line::OneLine>, // what a line break in it comes to
 }
 
 /// What an action does differently for one sign-in.
@@ -776,16 +779,8 @@ fn inputs_from(files: Vec<InputFile>, at: &str) -> Result<Vec<Input>, String> {
                 i.name
             ));
         }
-        let recipient = match i.recipient.as_deref() {
-            None => None,
-            Some(r) => Some(crate::send_guard::Kind::read(r).ok_or_else(|| {
-                format!(
-                    "{at}.inputs.{}: recipient is {}",
-                    i.name,
-                    crate::send_guard::recipients::KINDS
-                )
-            })?),
-        };
+        let here = format!("{at}.inputs.{}", i.name);
+        let recipient = crate::send_guard::recipients::marked(i.recipient.as_deref(), &here)?;
         inputs.push(Input {
             name: i.name,
             label: i.label,
@@ -794,6 +789,7 @@ fn inputs_from(files: Vec<InputFile>, at: &str) -> Result<Vec<Input>, String> {
             kind,
             recipient,
             notifies: i.notifies,
+            one_line: super::one_line::OneLine::read(&i.one_line, &here)?,
         });
     }
     Ok(inputs)

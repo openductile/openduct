@@ -8,7 +8,7 @@
 use openduct_expr::Value;
 use serde_json::{Value as Json, json};
 
-use super::sending::describe;
+use super::sending::{describe, not_an_address, not_http};
 use super::{Live, MAX_ANSWER, literal_ip, private};
 use crate::delivery::Delivery;
 use crate::run::HttpRequest;
@@ -52,14 +52,15 @@ impl Live {
     /// The request `r` as it is sent.
     fn parts_request(&self, r: HttpRequest) -> Result<reqwest::RequestBuilder, String> {
         self.blocked()?;
-        let mut url = reqwest::Url::parse(&r.url).map_err(|e| format!("{:?} is not a URL: {e}", r.url))?;
+        let mut url = reqwest::Url::parse(&r.url).map_err(|e| not_an_address(&r.url, &e.to_string()))?;
         if !r.query.is_empty() {
             url.query_pairs_mut()
                 .extend_pairs(r.query.iter().map(|(k, v)| (k.as_str(), v.as_str())));
         }
         if !matches!(url.scheme(), "http" | "https") {
-            return Err(format!("{:?}: only http and https addresses", r.url));
+            return Err(not_http(&r.url));
         }
+        crate::unsaid::sent(&r.headers); // what signs it is not said again in an error
         if !self.allow_private && url.host_str().and_then(literal_ip).is_some_and(private) {
             return Err(format!(
                 "{} is on this machine's own network: start OpenDuct with --allow-private-network to let workflows \

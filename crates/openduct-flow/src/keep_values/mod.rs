@@ -138,6 +138,7 @@ pub fn said_of(kind: &Json) -> String {
 /// What a poll keeps of the error it failed with, to say a failure once until it changes: its first 500 characters,
 /// or in Keep nothing its kind (so a failure is said again only when its kind changes).
 pub fn failing(error: &str) -> String {
+    let error = &crate::unsaid::said(error.to_owned());
     if keeps() {
         error.chars().take(500).collect()
     } else {

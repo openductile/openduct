@@ -702,7 +702,7 @@ async fn send(
             cc: Vec::new(),
             bcc: Vec::new(),
             reply_to: None,
-            subject: m.subject.clone(),
+            subject: crate::app_files::one_line::joined(&m.subject),
             text: Some(text),
             html: Some(html),
             attachments: uploads.iter().map(|u| u.data.clone()).collect(),

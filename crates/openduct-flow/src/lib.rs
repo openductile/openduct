@@ -99,6 +99,7 @@ mod template;
 pub mod to_formulas; // a file written with {{ }}, as formulas
 mod tool; // MCP
 pub mod traces; // OpenTelemetry traces // OpenLineage
+pub mod unsaid; // the secrets a run was handed, taken out of what it says when something fails
 pub mod usage; // what a run used, and what runs are going: the installation's usage and activity
 pub mod variables; // a workspace's variables
 // forms-and-resume

@@ -358,7 +358,7 @@ async fn mail(
         cc: Vec::new(),
         bcc: Vec::new(),
         reply_to: None,
-        subject,
+        subject: crate::app_files::one_line::joined(&subject),
         text: Some(text),
         html: Some(html),
         attachments: Vec::new(),

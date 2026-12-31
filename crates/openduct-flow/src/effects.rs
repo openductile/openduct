@@ -452,13 +452,15 @@ impl Live {
     fn prepared(&self, r: HttpRequest) -> Result<(reqwest::RequestBuilder, sending::Whole, bool), String> {
         self.blocked()?;
         self.refuse_held(&r)?; // the send guard, for every way a request leaves
-        let mut url = reqwest::Url::parse(&r.url).map_err(|e| format!("{:?} is not a URL: {e}", r.url))?;
+        crate::unsaid::sent(&r.headers); // what signs it is not said again in an error
+        let mut url =
+            reqwest::Url::parse(&r.url).map_err(|e| sending::not_an_address(&r.url, &e.to_string()))?;
         if !r.query.is_empty() {
             url.query_pairs_mut()
                 .extend_pairs(r.query.iter().map(|(k, v)| (k.as_str(), v.as_str())));
         }
         if !matches!(url.scheme(), "http" | "https") {
-            return Err(format!("{:?}: only http and https addresses", r.url));
+            return Err(sending::not_http(&r.url));
         }
         if !self.allow_private && url.host_str().and_then(literal_ip).is_some_and(private) {
             return Err(format!(
@@ -831,7 +833,10 @@ impl Effects for Live {
     }
 
     fn registration(&self, app: &str) -> Option<Credential> {
-        self.secrets.as_ref()?.registration(app)
+        self.secrets
+            .as_ref()?
+            .registration(app)
+            .inspect(crate::unsaid::handed)
     }
 
     fn ledger(&self) -> Option<&dyn crate::budget::Ledger> {
@@ -859,7 +864,10 @@ impl Effects for Live {
 
     fn keep_credential<'a>(&'a self, name: &'a str, fields: BTreeMap<String, String>) -> Pending<'a> {
         match &self.secrets {
-            Some(s) => s.keep(name, fields),
+            Some(s) => {
+                crate::unsaid::kept(&fields);
+                s.keep(name, fields)
+            }
             None => Box::pin(async { Err("credentials cannot be changed here".to_owned()) }),
         }
     }

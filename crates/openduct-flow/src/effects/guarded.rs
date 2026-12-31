@@ -61,6 +61,7 @@ impl Live {
             let marked = self.secrets.as_ref().is_some_and(|s| s.production(name));
             crate::send_guard::accounts::refused(guard.environment_word(), name, &credential, marked)?;
         }
+        crate::unsaid::handed(&credential);
         Ok(credential)
     }
 }

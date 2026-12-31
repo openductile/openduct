@@ -302,6 +302,6 @@ pub(super) fn first_request_at(
         return super::engine::request_at(app, action, credential, inputs, &Value::Null, now);
     };
     let sign_in = super::engine::sign_in_of(app, credential)?;
-    super::refuse::before_sending(app, action, &sign_in.id, inputs)?;
-    super::engine::request_at(app, &h.read, credential, inputs, &Value::Null, now)
+    let inputs = super::refuse::before_sending(app, action, &sign_in.id, inputs)?;
+    super::engine::request_at(app, &h.read, credential, &inputs, &Value::Null, now)
 }

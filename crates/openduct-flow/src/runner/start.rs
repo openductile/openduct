@@ -88,7 +88,7 @@ impl Runner {
             topics: Arc::clone(&self.topics),
             slot,
         };
-        Some(if rows {
+        let work: Work = if rows {
             Box::pin(rows::tick(tick))
         } else if feed {
             Box::pin(feed_poll::tick(tick))
@@ -98,7 +98,9 @@ impl Runner {
             Box::pin(polling::tick(tick))
         } else {
             Box::pin(messaging::tick(tick))
-        })
+        };
+        // The secrets it is handed are not in what it says when it fails.
+        Some(Box::pin(crate::unsaid::within(work)))
     }
 }
 

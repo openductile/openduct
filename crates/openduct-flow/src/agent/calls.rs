@@ -266,7 +266,11 @@ async fn call_tool(
     let ms = millis(started.elapsed());
     let (result, error) = match outcome {
         Ok(v) => (v, None),
-        Err(e) => (json!({ "error": e }), Some(e)),
+        // A secret a tool's error says is not the model's to read, nor the record's to keep.
+        Err(e) => {
+            let e = crate::unsaid::said(e);
+            (json!({ "error": e }), Some(e))
+        }
     };
     let mut record = json!({
         "turn": turn, "tool": call.name, "arguments": shown(&arguments), "result": shown(&result), "ms": ms,
